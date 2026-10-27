@@ -1,20 +1,27 @@
-"""Minimal IB Gateway connection test. Confirms the API is live and can read account data.
-No orders are placed. Read-only check."""
-from ib_async import IB
+"""Minimal Client Portal Gateway connection test. Confirms IBeam has an
+authenticated session and the API can read account data. No orders are
+placed. Read-only check.
 
-ib = IB()
-ib.connect("127.0.0.1", 4002, clientId=7, timeout=15)
+The gateway serves a self-signed cert, so verify=False is expected here.
+"""
+import requests
 
-print("Connected:", ib.isConnected())
-print("Server version:", ib.client.serverVersion())
+BASE = "https://localhost:5000/v1/api"
 
-accounts = ib.managedAccounts()
-print("Managed accounts:", accounts)
+status = requests.get(f"{BASE}/iserver/auth/status", verify=False).json()
+print("Authenticated:", status.get("authenticated"))
+print("Connected:", status.get("connected"))
 
-summary = ib.accountSummary()
-for item in summary:
-    if item.tag in ("NetLiquidation", "TotalCashValue", "BuyingPower"):
-        print(f"{item.account} {item.tag}: {item.value} {item.currency}")
+if not status.get("authenticated"):
+    raise SystemExit("Not authenticated yet - check IBeam logs.")
 
-ib.disconnect()
-print("Disconnected cleanly.")
+accounts = requests.get(f"{BASE}/iserver/accounts", verify=False).json()
+print("Managed accounts:", accounts.get("accounts"))
+
+for account_id in accounts.get("accounts", []):
+    summary = requests.get(
+        f"{BASE}/portfolio/{account_id}/summary", verify=False
+    ).json()
+    for key in ("netliquidation", "totalcashvalue", "buyingpower"):
+        if key in summary:
+            print(f"{account_id} {key}: {summary[key].get('amount')} {summary[key].get('currency')}")

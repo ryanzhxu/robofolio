@@ -1,22 +1,12 @@
 services:
-  ib-gateway:
-    image: ghcr.io/gnzsnz/ib-gateway:stable
-    restart: unless-stopped
+  ibeam:
+    image: voyz/ibeam
+    container_name: ibeam
+    restart: 'no' # avoid retry loops tripping IBEAM_MAX_FAILED_AUTH
     environment:
-      TWS_USERID: ${TWS_USERID}
-      TWS_PASSWORD: ${TWS_PASSWORD}
-      TRADING_MODE: paper
-      TWS_SETTINGS_PATH: /home/ibgateway/Jts
-      TWS_ACCEPT_INCOMING: reject
-      TIME_ZONE: America/Toronto
-      READ_ONLY_API: "no"
-      VNC_SERVER_PASSWORD: ${VNC_SERVER_PASSWORD}
+      IBEAM_ACCOUNT: ${IBEAM_ACCOUNT}
+      IBEAM_PASSWORD: ${IBEAM_PASSWORD}
     ports:
-      - "127.0.0.1:4002:4002"
-      - "127.0.0.1:4001:4001"
-      - "127.0.0.1:5900:5900"
-    volumes:
-      - ib-gateway-data:/home/ibgateway
-
-volumes:
-  ib-gateway-data:
+      - "127.0.0.1:5000:5000"
+      - "127.0.0.1:5001:5001"
+    network_mode: bridge # required by clientportal.gw's IP whitelist
