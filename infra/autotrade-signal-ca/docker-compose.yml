@@ -6,6 +6,9 @@ services:
     environment:
       IBEAM_ACCOUNT: ${IBEAM_ACCOUNT}
       IBEAM_PASSWORD: ${IBEAM_PASSWORD}
+      IBEAM_DISABLE_DEV_SHM_USAGE: "True" # default 64MB /dev/shm crashes headless Chrome on this small box
+      IBEAM_PAGE_LOAD_TIMEOUT: 60 # free-tier VM is slow to render the login page
+    shm_size: '1gb'
     ports:
       - "127.0.0.1:5000:5000"
       - "127.0.0.1:5001:5001"
