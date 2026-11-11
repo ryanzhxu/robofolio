@@ -29,6 +29,27 @@ class TestFetchScreen(unittest.TestCase):
         self.assertEqual(captured["url"], "http://x/screen/opportunities")
         self.assertEqual(captured["payload"], {"universe": "SP500", "limit": 5})
 
+    def test_fetch_screen_returns_empty_list_when_results_key_is_absent(self):
+        out = signals.fetch_screen("http://x", "SP500", 5, poster=lambda *a, **k: {"notes": []})
+        self.assertEqual(out, [])
+
+    def test_fetch_screen_returns_empty_list_when_results_is_not_a_list(self):
+        out = signals.fetch_screen(
+            "http://x", "SP500", 5, poster=lambda *a, **k: {"results": "error: rate limited"}
+        )
+        self.assertEqual(out, [])
+
+    def test_fetch_screen_skips_a_row_missing_symbol(self):
+        payload = {
+            "results": [
+                {"rank": 1, "symbol": "AMZN"},
+                {"rank": 2},  # malformed: no symbol
+                {"rank": 3, "symbol": "AAPL"},
+            ]
+        }
+        out = signals.fetch_screen("http://x", "SP500", 5, poster=lambda *a, **k: payload)
+        self.assertEqual(out, ["AMZN", "AAPL"])
+
 
 class TestFetchEntry(unittest.TestCase):
     def test_fetch_entry_posts_symbol_to_the_entry_endpoint(self):

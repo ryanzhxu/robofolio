@@ -47,9 +47,22 @@ def _decimal_or_none(value: Any) -> Decimal | None:
 def fetch_screen(
     base: str, universe: str, limit: int, *, poster: Callable[..., Any] = http.post_json
 ) -> list[str]:
-    """Ranked candidate symbols from the screener, in the order returned."""
+    """Ranked candidate symbols from the screener, in the order returned.
+
+    A missing or non-list "results" yields an empty candidate list -- that is
+    a valid "nothing to consider today" outcome, not an error. A result row
+    with no usable "symbol" is skipped rather than failing the whole batch.
+    """
     body = poster(f"{base}/screen/opportunities", {"universe": universe, "limit": limit})
-    return [result["symbol"] for result in body["results"]]
+    results = body.get("results")
+    if not isinstance(results, list):
+        return []
+    symbols = []
+    for result in results:
+        symbol = result.get("symbol") if isinstance(result, dict) else None
+        if isinstance(symbol, str) and symbol:
+            symbols.append(symbol)
+    return symbols
 
 
 def fetch_entry(
