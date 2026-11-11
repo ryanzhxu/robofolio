@@ -1,7 +1,7 @@
 # Daily paper trading runner — design
 
 Date: 2026-11-11
-Status: draft, pending approval
+Status: complete, pending approval
 
 ## Intent
 
@@ -89,8 +89,21 @@ the session; it does not manage it.
 | Paper username | `ryanzhxu8paper` |
 | Paper account | `DUR304183` |
 | Account balance | ~1,000,000 CAD (paper default, not the allocation) |
-| **Strategy allocation** | **10,000** |
+| **Strategy allocation** | **10,000 USD** |
 | Kill switch | 10% drawdown from high-water mark |
+
+**The strategy's book is denominated in USD.** Every instrument in the
+screener universe is US-listed and quoted in USD, so keeping the book in USD
+removes FX from the experiment's accounting entirely — no rate to source, no
+conversion step in sizing, no drift between the budget's unit and the
+price's unit.
+
+The account's CAD base currency is therefore irrelevant to strategy
+accounting. It is not irrelevant to *settlement*: `autoFx` is `false` on
+these accounts, so IBKR may convert or borrow to fund USD purchases from a
+CAD cash balance. That affects the account, not the strategy's measured
+equity, but the builder should confirm the first live buy settles cleanly
+rather than rejecting for want of USD cash.
 
 The gap between account balance and allocation is the single most dangerous
 thing in this design. The account has a hundred times the capital the
@@ -332,12 +345,13 @@ account.
 
 ## What is left to the builder
 
-- Which screener endpoint and what candidate count. `/screen/opportunities`
-  is the obvious starting point but has not been evaluated for this purpose.
+- How many of the screener's 20 ranked results to take as candidates before
+  applying the 5-position cap.
 - Limit price offset and its bounds.
 - SQLite schema.
-- Reconciliation specifics between believed and actual positions.
-- Market-holiday determination.
+- Reconciliation specifics between believed and actual positions, including
+  tolerance for partial fills.
+- Market-holiday determination (the runner needs it; the monitor does not).
 - Log format, as long as a human can read a day's decisions without tooling.
 - Whether the first dry-run period needs a daily summary written anywhere
   the user will actually see it.
@@ -367,25 +381,79 @@ to repoint later.
 structurally cannot report the runner **not running** — which is the failure
 mode that matters most, given Oracle may reclaim the box.
 
-This needs a **dead-man's switch**, not a notifier: the runner checks in
-somewhere off-box on every exit path, and that external thing alerts when a
-check-in does not arrive. Channel not yet chosen.
+This needs a **dead-man's switch**, not a notifier.
 
-## Open questions for the user
+### What "dead" means
 
-- **Allocation currency.** Is the 10,000 CAD or USD? The account is
-  CAD-based; every screener universe is US-listed and quoted in USD, and the
-  API returns no currency field anywhere. Sizing `floor(2_000 / price)`
-  against a USD price while believing the budget is CAD overspends the
-  allocation by roughly 40%, which is anti-goal #1 directly.
-- **Candidate universe.** `screener_service/config/universes.yaml` is not
-  real index membership: `SP500` is 20 hand-written mega-caps, `NASDAQ100`
-  is 10, `RUSSELL2000` is 10, `WATCHLIST` and `CUSTOM` are empty. Screening
-  "the S&P 500" means re-screening the same 20 mega-caps daily. Accept that,
-  or supply a custom list?
-- **Dead-man's switch channel.** position-lens has Resend configured, but
-  reusing it crosses a repo boundary, and outbound mail alone does not solve
-  the did-not-run case.
+Three states, only one of which is death:
+
+| State | Meaning | Detected by |
+|---|---|---|
+| **Halted** | Kill switch tripped. Deliberate. | The runner reports it |
+| **Degraded** | Ran but declined to act — session down, signals unreachable | The runner reports it |
+| **Dead** | **Silence when speech was expected** | Absence of a check-in |
+
+Operationally: **no check-in received by a deadline on a day one was due.**
+Scheduled for 10:00 ET, nothing by 11:00 ET → dead. This catches exactly
+what self-reporting cannot: box reclaimed, cron never fired, VM wedged,
+process died before reaching any logging.
+
+### Implementation: healthchecks.io
+
+Free tier verified adequate: 20 checks (we need 2, one per box) and 100 log
+entries per check, which at one run per day is roughly 100 days of history.
+Email notification is included; SMS and phone calls are paid extras we do
+not need. Feasibility is trivial — the runner needs an outbound HTTPS
+request, nothing more.
+
+Mapping:
+- **start ping** when the run begins
+- **success ping** on any clean exit, including "did nothing"
+- **fail ping** on halt or degraded exit, so those arrive as explicit
+  signals rather than inferred from silence
+- **no ping** → healthchecks.io alerts on the missed window
+
+**The runner pings on every exit path, including days it deliberately does
+nothing.** This is what keeps the monitor from needing a market calendar: on
+a weekend or US holiday the runner still wakes, determines there is nothing
+to do, pings success with that reason, and exits. The schedule can then be a
+plain daily cron with no holiday logic on the monitoring side, and a missed
+holiday ping is still a real alert rather than a false one.
+
+A ping failing must never prevent the run from completing or block an exit.
+Monitoring is observation, not control.
+
+Healthchecks is also open source and self-hostable if the third-party
+dependency becomes unwanted later; not worth doing for v1.
+
+## Candidate universe
+
+`POST /screen/opportunities` with `universe: "SP500"`, taking the top-ranked
+results by `opportunity_score`.
+
+**The universe is 20 mega-caps, not the S&P 500.** Verified: requesting 100
+results returns exactly 20, the entire list in
+`screener_service/config/universes.yaml`:
+
+```
+BRK-B COST LLY HD PEP MA KO PG V AMZN
+AVGO AAPL JPM UNH MRK MSFT META XOM GOOGL NVDA
+```
+
+Accepted for v1 as a deliberate choice. The consequence must be stated
+whenever results are discussed: this experiment measures the signals'
+behaviour **on large-cap US equities**, re-ranked daily from a fixed basket
+of twenty. It cannot support a general claim about the signals, and it
+cannot surface anything about small caps, or about names entering and
+leaving a universe.
+
+Swapping to a custom list later is a one-line change to the request body
+(`/screen/custom` accepts explicit tickers), which is why accepting the
+narrow version now costs little.
+
+The screener self-reports its own provenance, which should be recorded with
+each run: *"Edge screen uses finance-query price data and heuristic scoring
+because the legacy backend runtime is retired."*
 
 ## Status note — market data
 
