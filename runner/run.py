@@ -62,7 +62,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable
 
-from runner import book, broker, calendar, decide, killswitch, signals, store
+from runner import book, broker, calendar, decide, killswitch, monitor, signals, store
 from runner.book import Book, Position
 from runner.config import Config, load_config
 
@@ -689,17 +689,11 @@ def _ping(cfg: Config, suffix: str) -> None:
     """Tell the dead-man's switch the run happened. Observation, not
     control: a ping must never raise and never block an exit.
 
-    `runner.monitor` is a separate deliverable; until it lands, pinging is
-    a no-op rather than an import error at startup.
+    `monitor.ping` already never raises and already returns False rather
+    than an exception, but this still ignores its result -- a failed ping
+    must not change what the caller does next.
     """
-    try:
-        from runner import monitor
-    except ImportError:
-        return
-    try:
-        monitor.ping(cfg.healthcheck_url, suffix)
-    except Exception:
-        pass
+    monitor.ping(cfg.healthcheck_url, suffix)
 
 
 def main(argv: list[str]) -> int:

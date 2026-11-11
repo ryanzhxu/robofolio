@@ -101,3 +101,90 @@ no longer GUI-blind.)
 3. Resolve the single-Gateway-session design question above.
 4. Open the second IBKR account and configure `autotrade-quant-ca`.
 5. Write the two trading algorithms.
+
+## Running the strategy
+
+The runner is a single short-lived process, `runner/run.py`, invoked once
+per day. It is `python3`-standard-library-only by design, so it runs
+against system Python with no virtualenv, locally or on a box.
+
+### Dry-run, locally
+
+```bash
+ROBOFOLIO_DRY_RUN=true \
+ROBOFOLIO_DB_PATH=/tmp/robofolio.db \
+python3 -m runner.run --once
+```
+
+`ROBOFOLIO_DB_PATH` is required — the runner refuses to run without
+durable state to write decisions to. Without a reachable IBKR gateway
+(there is none on a dev machine), the run exits through the degraded
+gate ("gateway session is not authenticated") with exit code 1 — that is
+the expected, correct result off the box, not a bug. It still writes a
+decision row and logs readably; it never reaches the order endpoint.
+
+### Dry-run, on the box
+
+After `deploy/install.sh` has put `runner/` on the box and installed the
+cron entry (see `deploy/robofolio.cron`), the box runs the same command
+automatically at 15:00 UTC, with its configuration sourced from `~/.env`.
+To run it by hand for a one-off check:
+
+```bash
+ssh ubuntu@<box> 'cd ~/robofolio && set -a && . ~/.env && set +a && python3 -m runner.run --once'
+```
+
+### Promoting dry-run to live
+
+`Config.dry_run` (`runner/config.py`) defaults to `True`. The **only** way
+to go live is setting `ROBOFOLIO_DRY_RUN` to exactly the string `"false"`
+in `~/.env` on the box. Any other value — unset, misspelled, `"False"`,
+`"0"` — stays in dry-run. This is deliberate: the failure mode of silently
+staying in dry-run is far safer than the failure mode of silently going
+live, so the check is an exact match on the one string that means "live,"
+not a loose truthy/falsy parse.
+
+Do not flip this switch until:
+- The dry-run's decision log has actually been read, over enough days to
+  judge whether the strategy's choices look sane (a human judgement call,
+  not a fixed timer).
+- `broker.live_positions`' field names are confirmed (see caveat 3 below).
+
+### Clearing a tripped halt
+
+The kill switch (`runner/killswitch.py`) is **deliberately sticky**: once
+drawdown reaches the configured limit, `trip()` writes `halt_flag` to the
+`state` table and nothing in this codebase ever clears it. Clearing it is
+a manual operator procedure on purpose, so a human has to look at *why* it
+tripped before trading resumes.
+
+To clear it, after you understand the cause:
+
+```bash
+sqlite3 "$ROBOFOLIO_DB_PATH" "DELETE FROM state WHERE key IN ('halt_flag', 'halt_reason');"
+```
+
+Clearing the halt without first understanding why it tripped defeats the
+mechanism — the kill switch exists precisely to stop trading until a human
+has done that, not to be cleared reflexively so the runner can resume.
+
+### Caveats that must travel with any results discussion
+
+1. **Dry-run fills are optimistic.** The shadow portfolio records a
+   simulated fill at the limit price it would have used, as if the order
+   always filled in full. Real fills can differ or not happen at all.
+2. **Opens are funded only from settled cash.** A close decided today
+   never funds a buy today, because a same-day DAY limit sell priced off
+   yesterday's close often does not fill. So a fully-invested book takes
+   **two runs** to rotate — sell today, buy next run — by design; the
+   alternative considered and rejected was funding opens from the
+   account's unallocated capital.
+3. **`broker.live_positions`' field names are unverified.** The endpoint
+   path (`/portfolio/{account_id}/positions/0`) is confirmed reachable,
+   but no open position has ever existed on either paper account to
+   confirm that its rows actually use `ticker` and `position` as field
+   names. Confirm this against a real, non-empty position before
+   promoting to live — see the live-mode fallback behavior described in
+   `runner/run.py`'s module docstring for what happens if the field names
+   are wrong (the submitted quantity stands and the discrepancy is logged
+   loudly, rather than the book being silently wiped).

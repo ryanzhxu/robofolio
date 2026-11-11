@@ -1,0 +1,31 @@
+# >>> robofolio managed block >>>
+# robofolio: daily paper trading runner.
+#
+# One line, installed into the box's own user crontab by deploy/install.sh.
+# This file is not itself live -- install.sh copies its content in,
+# verbatim, between these BEGIN/END markers, and uses the same markers to
+# find and replace the block on a re-run (see install.sh for the merge
+# logic). Do not remove either marker line.
+#
+# Fires at 15:00 UTC. The box's clock is UTC. 15:00 UTC is 10:00 ET during
+# EST (winter); during EDT (summer) it is 11:00 ET instead, because this
+# entry is a fixed UTC time and the box does not observe US DST. That drift
+# only changes *which wall-clock ET hour* the runner fires at -- it never
+# changes *which day* it trades, because the runner recomputes the correct
+# US Eastern calendar date itself from the real clock at run time
+# (runner/calendar.py's resolve_run_date), rather than trusting cron to
+# know what "today" means in ET.
+#
+# A plain daily cron with no market-calendar logic is deliberate: on a
+# weekend or holiday the runner still wakes, finds nothing to do, pings
+# healthchecks.io success with that reason, and exits -- see the
+# "Monitoring" section of the design doc. So this entry never needs to
+# skip a day, and a missed ping is always a real alert.
+#
+# ROBOFOLIO_* configuration and the IBEAM_* gateway secrets live in
+# ~/.env on the box already, outside this file and outside git, so that
+# `crontab -l` never shows a secret value. `set -a` exports every name
+# ~/.env defines (including ones with no "export" keyword) for the
+# duration of this one command only.
+0 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.run --once >> $HOME/robofolio/runner.log 2>&1
+# <<< robofolio managed block <<<
