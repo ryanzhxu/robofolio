@@ -13,29 +13,53 @@ read-only review — no trading capability by design) and from
 `finance-monorepo` (market research) — this is the only repo of the three
 allowed to place orders.
 
-## Status (as of 2026-10-26)
+## Status (as of 2026-11-11)
 
 ### Done
-- IBKR accounts: live account `U29789447` opened (Client Portal ->
-  Settings -> Trading -> "Open an Additional Account"), paper companion
-  username `ryanzhxu8paper` / account `DUR304183`.
-- Oracle Cloud Toronto infra: two free-tier boxes (`autotrade-quant-ca`,
-  `autotrade-signal-ca`), Docker + `ghcr.io/gnzsnz/ib-gateway:stable`,
+- **Both boxes live and authenticated**, each running `voyz/ibeam` against
+  the Client Portal Web API (migrated off IB Gateway/IBC, which hung on an
+  unreadable GUI dialog — see history below).
+
+  | Box | Paper username | Account | Capital |
+  |---|---|---|---|
+  | `autotrade-signal-ca` (40.233.110.191) | `ryanzhxu8paper` | `DUR304183` | 10,000 allocated |
+  | `autotrade-quant-ca` (192.18.155.102) | `ryanzhxupaperquant` | `DUR349510` | 10,000 allocated |
+
+  Both paper accounts hold ~1,000,000 of paper cash. The 10,000 allocation
+  is enforced **only by our own sizing logic**, never by the broker.
+- Parent live accounts: `U29789447` (signal), `U26461109` (quant). Both
+  unfunded and unused — they exist because paper accounts mirror a live
+  parent. Do not close them.
+- Session stability verified over 11 days, including an unattended
+  re-authentication with no 2FA prompt.
+- Order path verified via `whatif` preview on both accounts (`error: null`),
+  so Read-Only API is not blocking. No order has ever been placed.
+- Oracle Cloud Toronto infra: two free-tier `VM.Standard.E2.1.Micro` boxes,
   dedicated VCN, SSH (22) only inbound, API ports bound to `127.0.0.1` only.
-- Read-only connection-test script (`connection_test.py`, using `ib_async`
-  2.1.0) exists on `autotrade-signal-ca`, not yet run successfully end-to-end.
 
-### Key open finding
-IBKR links all accounts opened by one person under a single username/
-session — there is no support for two simultaneous independent Gateway
-logins. Only one Gateway session can be live at a time across both
-accounts. This breaks the original "two fully independent boxes" plan;
-revisit before opening the second (quant) account.
+### Known constraints
+- **No fractional shares on `DUR349510`** — confirmed by explicit permission
+  error. `U26461109` needs fractional trading permission enabled. Sizing
+  logic must not assume fractional support.
+- **Market data is unsettled.** Sharing was enabled 2026-11-11 but the two
+  accounts returned contradictory results afterwards. See the Status note in
+  `docs/superpowers/specs/2026-11-11-daily-paper-trading-runner-design.md`.
+- **~450MB free RAM per box** after IBeam. A background task was OOM-killed
+  here once. Strategy processes must be short-lived, not daemons.
 
-**Decision needed:** share a single Gateway session across both
-strategies (route orders by account ID), or keep two boxes provisioned as
-a cold-standby / dev-separation setup even though they can't both be live
-at once? Not yet decided.
+### Resolved: concurrent sessions work
+An earlier finding held that IBKR allows only one Gateway session per
+person, which would have forced both strategies to share one session. **That
+was wrong.** The constraint is one session *per username*, not per person.
+
+Verified empirically on 2026-11-11: both boxes authenticated
+**simultaneously**, each reporting `competing: false`, on different IBKR
+servers, each seeing only its own account. Separate paper usernames
+(`ryanzhxu8paper`, `ryanzhxupaperquant`) get fully independent sessions.
+
+So the original two-independent-boxes plan stands: each strategy gets its
+own box, session, account, capital, and kill switch. No session sharing and
+no cold-standby compromise needed.
 
 ### Current blocker
 `autotrade-signal-ca`'s IB Gateway container gets stuck on an unidentified
