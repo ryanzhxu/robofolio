@@ -1,0 +1,699 @@
+"""Orchestration: the one module allowed to import every other one.
+
+A run is a short-lived process that does nine things in a fixed order, and
+can stop at any of them:
+
+1. halt flag set            -> halted   (nothing else is read; fail closed)
+2. not a US trading day     -> skipped
+3. gateway not authenticated-> degraded (do not log in; that is IBeam's job)
+4. live only: the account the gateway reports is not the configured one
+                            -> halted
+5. live only: broker positions disagree with the believed book
+                            -> halted
+6. screen, assess held u screened, resolve a price per symbol
+7. equity -> high-water mark -> drawdown. A breach trips the halt *first*,
+   then best-effort flattens, then stops.
+8. per action: re-check the halt flag, place (live) or simulate (dry-run)
+9. every decision is written to the decisions table
+
+The ordering in step 7 is load-bearing: the halt is persisted before any
+flattening is attempted, so a broker error or a crash mid-flatten still
+leaves the strategy halted.
+
+Everything this run reaches outside the process arrives through `Deps`, a
+dataclass of callables -- including the clock and the logger -- so the whole
+orchestration is testable with no network and no real time.
+
+Two fail-closed rules run through all of it. First, any failure to
+determine equity (a missing price for a held symbol, a zero high-water
+mark) ends the run without trading: the kill switch's only input is that
+number, and trading while unable to compute it is the one failure the
+design calls unacceptable. Second, dry-run cannot reach the order endpoint
+at all -- the live branch is the only caller of `deps.place_order`, and it
+is guarded by `cfg.dry_run`.
+
+Fill quantities differ by mode, deliberately. The gateway's order response
+carries no fill information, so `OrderResult.filled_quantity` is 0 meaning
+"unknown at submission", not "confirmed zero". In live mode the broker is
+authoritative: after the run's orders are placed, `live_positions` is
+re-read and the book takes its quantities from that. When the broker
+reports nothing at all -- which is also what a wrong field name in that
+response would look like -- the submitted quantity stands and the
+discrepancy is logged loudly, because an empty read must never be mistaken
+for "every position closed". In dry-run the limit price is assumed to fill
+in full, which is optimistic and must be stated alongside any dry-run
+result.
+"""
+
+import datetime
+import os
+import sqlite3
+import sys
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Callable
+
+from runner import book, broker, calendar, decide, killswitch, signals, store
+from runner.book import Book, Position
+from runner.config import Config, load_config
+
+# The screener returns exactly 20 names for this universe; all of them are
+# assessed. Nothing is dropped before the decision stage, so a day's log
+# shows every candidate that was considered, and the 5-position cap in
+# `decide` is the only thing limiting how many can be opened.
+SCREEN_UNIVERSE = "SP500"
+SCREEN_LIMIT = 20
+
+# The state key holding the strategy's uninvested cash. The positions table
+# holds the rest of the book.
+UNINVESTED_KEY = "uninvested"
+
+# Paper fills are recorded without commission: the submission response does
+# not report one, and inventing a number would make the book wrong in a way
+# that looks precise. Flagged with the optimistic-fill caveat.
+COMMISSION = Decimal("0")
+
+# Symbol column used for rows that describe the run rather than a position.
+_RUN_SCOPE = "*"
+
+_CLEAN_STATUSES = ("ok", "skipped")
+
+
+def _stdout_log(message: str) -> None:
+    print(f"{calendar.now_et().isoformat(timespec='seconds')} {message}", flush=True)
+
+
+@dataclass(frozen=True)
+class Deps:
+    """Everything the run reaches outside its own process.
+
+    Only `log` and `now` have defaults. The outward calls are deliberately
+    required: a default would let a future field quietly do the wrong thing
+    in production wiring.
+    """
+
+    conn: sqlite3.Connection
+    authenticated: Callable[[], bool]
+    accounts: Callable[[], list[str]]
+    live_positions: Callable[[], dict[str, int]]
+    screen: Callable[[], list[str]]
+    entry: Callable[[str], signals.EntrySignal]
+    quote: Callable[[str], Decimal | None]
+    place_order: Callable[[str, str, int, Decimal, str], broker.OrderResult]
+    log: Callable[[str], None] = _stdout_log
+    now: Callable[[], datetime.datetime] = calendar.now_et
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    status: str  # "ok" | "skipped" | "halted" | "degraded"
+    actions_taken: int
+    detail: str
+
+
+def order_ref(run_date: datetime.date, symbol: str, side: str) -> str:
+    """The client-side order id. Stable for a (date, symbol, side), so a
+    re-run on the same day cannot place the same order twice."""
+    return f"{run_date.isoformat()}-{symbol}-{side}"
+
+
+def resolve_run_date() -> datetime.date:
+    """Today in New York -- never `date.today()`, which on a UTC box is the
+    wrong trading day for the last five hours of every evening."""
+    return calendar.now_et().date()
+
+
+def load_book(conn: sqlite3.Connection, cfg: Config) -> Book:
+    """Rebuild the book from the store's primitive rows.
+
+    `store` knows nothing about `book.Position`, which keeps it free of a
+    circular import; this module owns the conversion in both directions.
+    """
+    positions = tuple(
+        Position(
+            symbol=symbol,
+            quantity=int(quantity),
+            entry_price=Decimal(entry_price),
+            invalidation_level=None if invalidation is None else Decimal(invalidation),
+            opened_at=opened_at,
+        )
+        for symbol, quantity, entry_price, invalidation, opened_at in store.load_positions(conn)
+    )
+    stored_cash = store.get_state(conn, UNINVESTED_KEY)
+    uninvested = Decimal(stored_cash) if stored_cash is not None else cfg.allocation_usd
+    return Book(uninvested=uninvested, positions=positions)
+
+
+def save_book(conn: sqlite3.Connection, bk: Book) -> None:
+    store.save_positions(
+        conn,
+        [
+            (
+                p.symbol,
+                p.quantity,
+                str(p.entry_price),
+                None if p.invalidation_level is None else str(p.invalidation_level),
+                p.opened_at,
+            )
+            for p in bk.positions
+        ],
+    )
+    store.set_state(conn, UNINVESTED_KEY, str(bk.uninvested))
+
+
+def execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
+    """One day's run. Never raises: an unanticipated failure is a degraded
+    run, which by construction has placed no order -- every order lives
+    inside `_place_actions`, which handles its own failures."""
+    try:
+        return _execute(deps, cfg, today)
+    except Exception as exc:
+        detail = f"unhandled error: {exc!r}"
+        deps.log(f"run ended without completing: {detail}")
+        _record(deps, today, _RUN_SCOPE, "", "error", detail)
+        return RunOutcome("degraded", 0, detail)
+
+
+def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
+    mode = "dry-run" if cfg.dry_run else "live"
+    deps.log(f"run {today.isoformat()} starting in {mode} mode")
+
+    # 1. The halt flag. Read before anything else, and `is_halted` reports
+    #    unreadable state as halted, so a corrupt database stops the run
+    #    rather than reading as a fresh start.
+    if killswitch.is_halted(deps.conn):
+        return _stop(deps, today, "halted", "halt flag is set; only a human clears it")
+
+    # 2. Weekends and US market holidays.
+    if not calendar.is_trading_day(today):
+        return _stop(deps, today, "skipped", "not a US trading day")
+
+    # 3. The session. Never log in; a dead session means skip the run.
+    if not _safely(deps, "auth status check", deps.authenticated, False):
+        return _stop(deps, today, "degraded", "gateway session is not authenticated")
+
+    bk = load_book(deps.conn, cfg)
+    deps.log(f"book: {bk.uninvested} uninvested, holding {book.held_symbols(bk) or 'nothing'}")
+
+    # 4 and 5 are live-only. In dry-run the broker holds nothing by
+    # definition, so asserting against it would halt on day two.
+    if not cfg.dry_run:
+        outcome = _preflight(deps, cfg, bk, today)
+        if outcome is not None:
+            return outcome
+
+    # 6. Candidates, assessments, and a price per symbol.
+    try:
+        screened = deps.screen()
+    except Exception as exc:
+        return _stop(deps, today, "degraded", f"screener unreachable: {exc!r}")
+    deps.log(f"screened {len(screened)} candidates: {', '.join(screened) or 'none'}")
+
+    symbols = decide.assess_set(book.held_symbols(bk), screened)
+    entries: dict[str, signals.EntrySignal] = {}
+    prices: dict[str, Decimal] = {}
+    for symbol in symbols:
+        try:
+            entries[symbol] = deps.entry(symbol)
+        except Exception as exc:
+            # Partial signal data is worse than none: a held symbol whose
+            # assessment is unknown cannot be exited correctly, and the
+            # design forbids trading on stale signals.
+            return _stop(deps, today, "degraded", f"entry signal unreachable for {symbol}: {exc!r}")
+        price, source = _resolve_price(deps, entries[symbol])
+        if price is not None:
+            prices[symbol] = price
+        deps.log(f"{symbol}: {entries[symbol].assessment}, price {price} from {source}")
+
+    # 7. Equity, high-water mark, drawdown. Any failure here means the kill
+    #    switch has no input, so the run stops without trading.
+    try:
+        equity = book.equity(bk, prices)
+        high_water_mark = killswitch.update_high_water_mark(deps.conn, equity)
+        breached = killswitch.should_halt(equity, high_water_mark, cfg.drawdown_limit)
+    except Exception as exc:
+        return _stop(
+            deps,
+            today,
+            "degraded",
+            f"strategy equity could not be determined, refusing to trade: {exc!r}",
+        )
+    deps.log(f"equity {equity}, high-water mark {high_water_mark}")
+
+    if breached:
+        reason = (
+            f"drawdown {killswitch.drawdown(equity, high_water_mark)} reached the "
+            f"{cfg.drawdown_limit} limit (equity {equity}, high-water mark {high_water_mark})"
+        )
+        killswitch.trip(deps.conn, reason)  # persisted before anything is attempted
+        deps.log(f"KILL SWITCH TRIPPED: {reason}")
+        _record(deps, today, _RUN_SCOPE, "", "halted", reason)
+        flattened = _safely(
+            deps,
+            "flattening open positions",
+            lambda: _flatten(deps, cfg, bk, prices, today),
+            0,
+        )
+        return RunOutcome("halted", flattened, reason)
+
+    # 8. Decide, then place. Decisions are made against a projection of the
+    #    book so the position cap and "already held" hold within one run;
+    #    the real book only moves on a fill.
+    actions = _decide_all(deps, cfg, bk, entries, prices, symbols, today)
+    return _place_actions(deps, cfg, bk, entries, actions, today)
+
+
+def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOutcome | None:
+    """Live-mode account assertion and position reconciliation.
+
+    Neither condition trips the sticky halt flag, because neither heals on
+    its own: the next run re-reads the same accounts and the same broker
+    positions and halts again. They are logged and reported as `halted`, so
+    the monitor raises them, and a human fixes the cause rather than also
+    having to clear a flag.
+    """
+    accounts = deps.accounts()
+    if accounts != [cfg.account_id]:
+        return _stop(
+            deps,
+            today,
+            "halted",
+            f"account assertion failed: gateway reports {accounts}, configured for {cfg.account_id!r}",
+        )
+
+    reported = {s: q for s, q in deps.live_positions().items() if q != 0}
+    believed = {p.symbol: p.quantity for p in bk.positions}
+    if reported != believed:
+        return _stop(
+            deps,
+            today,
+            "halted",
+            f"position reconciliation failed: broker holds {reported}, book believes {believed}",
+        )
+    return None
+
+
+def _resolve_price(deps: Deps, signal: signals.EntrySignal) -> tuple[Decimal | None, str]:
+    """Price for a decision, preferring an IBKR quote, and the source of it.
+
+    These paper accounts may have no market-data entitlement, in which case
+    the quote is absent and the fallback is `/entry.current_price` -- the
+    last daily close, which is frequently away from the market. Which source
+    was used is logged for every symbol, so a day where nothing filled is
+    explainable.
+    """
+    quoted = _safely(deps, f"ibkr quote for {signal.symbol}", lambda: deps.quote(signal.symbol), None)
+    if quoted is not None:
+        return quoted, "ibkr_quote"
+    if signal.current_price is not None:
+        return signal.current_price, "entry_current_price"
+    return None, "no price available"
+
+
+def _decide_all(
+    deps: Deps,
+    cfg: Config,
+    bk: Book,
+    entries: dict[str, signals.EntrySignal],
+    prices: dict[str, Decimal],
+    symbols: list[str],
+    today: datetime.date,
+) -> list[decide.Action]:
+    """Every decision for the day, logged, in symbol order.
+
+    `projected` carries each accepted decision forward so the next symbol
+    sees the cap and the holdings this run would create. It is never
+    persisted -- the book itself only changes on a fill.
+
+    An open is also dropped if the projected uninvested cash will not cover
+    it. The 5-position cap alone does not bound spending: after realised
+    losses the book holds less than its allocation, while `size_position`
+    still sizes every open at the full per-position amount, so five opens
+    can commit more cash than the strategy has. Spending cash the strategy
+    does not hold means borrowing the account's other ~990,000 -- trading
+    beyond the allocation, which the design names as the failure that voids
+    the whole experiment.
+    """
+    projected = bk
+    actions: list[decide.Action] = []
+    opened_at = deps.now().isoformat(timespec="seconds")
+    for symbol in symbols:
+        signal = entries[symbol]
+        action = decide.decide(signal, projected, cfg, prices.get(symbol))
+        if action.kind == "open":
+            cost = action.limit_price * action.quantity
+            if cost > projected.uninvested:
+                reason = (
+                    f"insufficient uninvested allocation: {cost} needed, "
+                    f"{projected.uninvested} available"
+                )
+                deps.log(f"{symbol}: open dropped, {reason}")
+                action = decide.Action(symbol, "none", 0, None, reason)
+        _record(deps, today, symbol, signal.assessment, action.kind, action.reason)
+        if action.kind == "none":
+            continue
+        deps.log(f"{symbol}: {action.kind} {action.quantity} @ {action.limit_price} -- {action.reason}")
+        projected = _apply_fill(projected, action, action.quantity, signal.invalidation_level, opened_at)
+        actions.append(action)
+    return actions
+
+
+def _apply_fill(
+    bk: Book,
+    action: decide.Action,
+    quantity: int,
+    invalidation_level: Decimal | None,
+    opened_at: str,
+) -> Book:
+    """Move the book by a fill of `quantity` at the action's limit price."""
+    if quantity <= 0:
+        return bk
+    if action.kind == "open":
+        return book.apply_buy(
+            bk, action.symbol, quantity, action.limit_price, COMMISSION, invalidation_level, opened_at
+        )
+    return book.apply_sell(bk, action.symbol, quantity, action.limit_price, COMMISSION)
+
+
+def _place_actions(
+    deps: Deps,
+    cfg: Config,
+    bk: Book,
+    entries: dict[str, signals.EntrySignal],
+    actions: list[decide.Action],
+    today: datetime.date,
+) -> RunOutcome:
+    """Place or simulate every action, then persist the resulting book."""
+    opened_at = deps.now().isoformat(timespec="seconds")
+    submitted: list[tuple[decide.Action, str]] = []
+    held_before = {p.symbol: p.quantity for p in bk.positions}
+    provisional: dict[str, int] = {}
+    taken = 0
+    errors: list[str] = []
+    halted_mid_run = False
+
+    for action in actions:
+        # The kill switch is re-checked before *every* order, not once per
+        # run: a halt arriving mid-run must stop the rest of it.
+        if killswitch.is_halted(deps.conn):
+            halted_mid_run = True
+            deps.log("halt flag set mid-run; placing no further orders")
+            break
+
+        signal = entries[action.symbol]
+        side = "BUY" if action.kind == "open" else "SELL"
+        ref = order_ref(today, action.symbol, side)
+
+        if cfg.dry_run:
+            bk = _apply_fill(bk, action, action.quantity, signal.invalidation_level, opened_at)
+            taken += 1
+            detail = f"simulated {side} {action.quantity} @ {action.limit_price} (ref {ref})"
+            deps.log(f"{action.symbol}: {detail}")
+            _record(deps, today, action.symbol, signal.assessment, f"{action.kind}:simulated", detail)
+            continue
+
+        try:
+            result = deps.place_order(
+                action.symbol, side, action.quantity, action.limit_price, ref
+            )
+        except Exception as exc:
+            errors.append(f"{action.symbol}: order failed ({exc!r})")
+            deps.log(f"{action.symbol}: order failed, book unchanged: {exc!r}")
+            _record(deps, today, action.symbol, signal.assessment, "order_failed", repr(exc))
+            continue
+
+        if not result.submitted:
+            errors.append(f"{action.symbol}: order not submitted ({result.message})")
+            deps.log(f"{action.symbol}: order not submitted, book unchanged: {result.message}")
+            _record(deps, today, action.symbol, signal.assessment, "order_rejected", result.message)
+            continue
+
+        taken += 1
+        submitted.append((action, side))
+        # filled_quantity is 0 for every submission the gateway accepts, so
+        # treat anything positive as information and the ordered quantity as
+        # the provisional estimate until the broker is re-read below.
+        provisional[action.symbol] = (
+            result.filled_quantity if result.filled_quantity > 0 else action.quantity
+        )
+        detail = (
+            f"{side} {action.quantity} @ {action.limit_price} "
+            f"submitted as {result.order_id} (ref {ref})"
+        )
+        deps.log(f"{action.symbol}: {detail}")
+        _record(deps, today, action.symbol, signal.assessment, f"{action.kind}:submitted", detail)
+
+    if submitted:
+        bk = _confirm_fills(deps, bk, entries, submitted, held_before, provisional, opened_at)
+
+    save_book(deps.conn, bk)
+    deps.log(
+        f"book after the run: {bk.uninvested} uninvested, "
+        f"holding {book.held_symbols(bk) or 'nothing'}"
+    )
+
+    if halted_mid_run:
+        return _stop(deps, today, "halted", "halt flag set mid-run", actions_taken=taken)
+    if errors:
+        return _stop(deps, today, "degraded", "; ".join(errors), actions_taken=taken)
+    return _stop(deps, today, "ok", f"{taken} action(s) executed", actions_taken=taken)
+
+
+def _confirm_fills(
+    deps: Deps,
+    bk: Book,
+    entries: dict[str, signals.EntrySignal],
+    submitted: list[tuple[decide.Action, str]],
+    held_before: dict[str, int],
+    provisional: dict[str, int],
+    opened_at: str,
+) -> Book:
+    """Apply live fills to the book, with the broker as the authority.
+
+    Read once after all of the run's orders are placed, so the book records
+    what the broker actually reports rather than what was requested.
+    """
+    reported = _safely(deps, "broker positions after ordering", deps.live_positions, {})
+    if not reported:
+        deps.log(
+            "broker reported no positions after ordering; recording the submitted "
+            "quantities instead. An empty read is not proof the account is flat -- "
+            "verify the /portfolio positions response fields."
+        )
+    for action, _side in submitted:
+        quantity = _confirmed_quantity(
+            deps, action, reported, held_before.get(action.symbol, 0), provisional[action.symbol]
+        )
+        try:
+            bk = _apply_fill(bk, action, quantity, entries[action.symbol].invalidation_level, opened_at)
+        except ValueError as exc:
+            deps.log(f"{action.symbol}: could not apply fill of {quantity}, book unchanged: {exc!r}")
+    return bk
+
+
+def _confirmed_quantity(
+    deps: Deps,
+    action: decide.Action,
+    reported: dict[str, int],
+    held_before: int,
+    provisional: int,
+) -> int:
+    """How many shares actually moved, per the broker where it can say.
+
+    A non-empty `reported` means the response's fields parsed, so a symbol
+    missing from it genuinely holds nothing. An empty `reported` carries no
+    information at all and the provisional quantity stands.
+    """
+    if not reported:
+        return provisional
+
+    held_now = reported.get(action.symbol, 0)
+    filled = held_now if action.kind == "open" else held_before - held_now
+    clamped = max(0, min(filled, action.quantity))
+    if clamped != filled:
+        deps.log(
+            f"{action.symbol}: broker reports {held_now} shares, outside the "
+            f"{action.quantity} ordered; recording {clamped} and leaving the "
+            "difference for the next run to reconcile"
+        )
+    elif clamped == 0:
+        deps.log(f"{action.symbol}: no fill recorded; the broker reports {held_now} shares")
+    elif clamped != action.quantity:
+        deps.log(f"{action.symbol}: partial fill, {clamped} of {action.quantity}")
+    return clamped
+
+
+def _flatten(
+    deps: Deps,
+    cfg: Config,
+    bk: Book,
+    prices: dict[str, Decimal],
+    today: datetime.date,
+) -> int:
+    """Best-effort close of every open position after a halt.
+
+    Called only once the halt is already persisted. Each position is
+    attempted independently so one failure does not abandon the rest, and
+    no failure here changes the run's outcome.
+    """
+    closed = 0
+    for position in bk.positions:
+        price = prices.get(position.symbol)
+        if price is None:
+            deps.log(f"{position.symbol}: cannot flatten, no price available")
+            continue
+        action = decide.Action(
+            position.symbol, "close", position.quantity, price, "flattening after halt"
+        )
+        ref = order_ref(today, position.symbol, "SELL")
+
+        if not cfg.dry_run:
+            try:
+                result = deps.place_order(position.symbol, "SELL", position.quantity, price, ref)
+            except Exception as exc:
+                deps.log(f"{position.symbol}: flattening order failed: {exc!r}")
+                _record(deps, today, position.symbol, "", "flatten_failed", repr(exc))
+                continue
+            if not result.submitted:
+                deps.log(f"{position.symbol}: flattening order not submitted: {result.message}")
+                _record(deps, today, position.symbol, "", "flatten_rejected", result.message)
+                continue
+
+        bk = _apply_fill(bk, action, position.quantity, None, "")
+        closed += 1
+        verb = "simulated" if cfg.dry_run else "submitted"
+        detail = f"{verb} SELL {position.quantity} @ {price} (ref {ref})"
+        deps.log(f"{position.symbol}: flattening, {detail}")
+        _record(deps, today, position.symbol, "", "flatten", detail)
+
+    save_book(deps.conn, bk)
+    if closed and not cfg.dry_run:
+        deps.log(
+            "the book now assumes the flattening orders fill at their limit; "
+            "confirm against the broker before clearing the halt"
+        )
+    return closed
+
+
+def _safely(deps: Deps, label: str, call: Callable[[], Any], fallback: Any) -> Any:
+    """Run `call`, and on any failure log it and return `fallback`.
+
+    Only used where the fallback is the safe answer: "not authenticated",
+    "no quote", "no broker positions", "nothing flattened".
+    """
+    try:
+        return call()
+    except Exception as exc:
+        deps.log(f"{label} failed ({exc!r}); continuing as {fallback!r}")
+        return fallback
+
+
+def _record(
+    deps: Deps,
+    today: datetime.date,
+    symbol: str,
+    assessment: str,
+    action: str,
+    detail: str,
+) -> None:
+    """Append to the decision log. Swallows its own failures: a run must not
+    die because it could not write a log row, and the same message has
+    already gone to stdout."""
+    try:
+        store.log_decision(deps.conn, today.isoformat(), symbol, assessment, action, detail)
+    except Exception as exc:
+        deps.log(f"could not write a decision row for {symbol}: {exc!r}")
+
+
+def _stop(
+    deps: Deps,
+    today: datetime.date,
+    status: str,
+    detail: str,
+    actions_taken: int = 0,
+) -> RunOutcome:
+    deps.log(f"run {status}: {detail}")
+    _record(deps, today, _RUN_SCOPE, "", status, detail)
+    return RunOutcome(status, actions_taken, detail)
+
+
+def _wire(conn: sqlite3.Connection, cfg: Config) -> Deps:
+    """The production Deps: real HTTP clients against the configured bases."""
+
+    def quote(symbol: str) -> Decimal | None:
+        conid = broker.resolve_conid(cfg.gateway_base, symbol)
+        if conid is None:
+            return None
+        return broker.quote(cfg.gateway_base, conid)
+
+    def place_order(
+        symbol: str, side: str, quantity: int, limit_price: Decimal, ref: str
+    ) -> broker.OrderResult:
+        conid = broker.resolve_conid(cfg.gateway_base, symbol)
+        if conid is None:
+            return broker.OrderResult(False, None, 0, f"no contract id for {symbol}")
+        return broker.place_limit_order(
+            cfg.gateway_base, cfg.account_id, conid, side, quantity, limit_price, ref
+        )
+
+    return Deps(
+        conn=conn,
+        authenticated=lambda: broker.is_authenticated(cfg.gateway_base),
+        accounts=lambda: broker.list_accounts(cfg.gateway_base),
+        live_positions=lambda: broker.live_positions(cfg.gateway_base, cfg.account_id),
+        screen=lambda: signals.fetch_screen(cfg.signals_base, SCREEN_UNIVERSE, SCREEN_LIMIT),
+        entry=lambda symbol: signals.fetch_entry(cfg.signals_base, symbol),
+        quote=quote,
+        place_order=place_order,
+    )
+
+
+def _ping(cfg: Config, suffix: str) -> None:
+    """Tell the dead-man's switch the run happened. Observation, not
+    control: a ping must never raise and never block an exit.
+
+    `runner.monitor` is a separate deliverable; until it lands, pinging is
+    a no-op rather than an import error at startup.
+    """
+    try:
+        from runner import monitor
+    except ImportError:
+        return
+    try:
+        monitor.ping(cfg.healthcheck_url, suffix)
+    except Exception:
+        pass
+
+
+def main(argv: list[str]) -> int:
+    """0 for a clean run (`ok` or `skipped`), 1 for `degraded` or `halted`,
+    2 for a usage error. Nothing escapes as an exception."""
+    for arg in argv:
+        if arg != "--once":  # accepted and ignored: the process is one-shot already
+            print("usage: python3 -m runner.run [--once]", file=sys.stderr)
+            return 2
+
+    cfg = load_config(os.environ)
+    _ping(cfg, "/start")
+
+    try:
+        if not cfg.db_path:
+            raise RuntimeError("ROBOFOLIO_DB_PATH is not set; refusing to run without durable state")
+        conn = store.connect(cfg.db_path)
+        store.init_schema(conn)
+        outcome = execute(_wire(conn, cfg), cfg, resolve_run_date())
+    except Exception as exc:
+        _stdout_log(f"run aborted before trading: {exc!r}")
+        _ping(cfg, "/fail")
+        return 1
+
+    _stdout_log(f"run finished: {outcome.status}, {outcome.actions_taken} action(s), {outcome.detail}")
+    if outcome.status in _CLEAN_STATUSES:
+        _ping(cfg, "")
+        return 0
+    _ping(cfg, "/fail")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

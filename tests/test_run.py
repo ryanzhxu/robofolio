@@ -1,0 +1,733 @@
+"""Tests for the daily run orchestration.
+
+Nothing here touches the network, a real gateway, or the real clock. Every
+outward call reaches the run through `run.Deps`, so each test builds a
+`World` -- plain mutable data standing in for the screener, the gateway and
+the broker -- and asserts on what the run actually did to it and to SQLite,
+not on how many times a mock was called.
+"""
+
+import contextlib
+import datetime
+import io
+import os
+import tempfile
+import types
+import unittest
+from dataclasses import dataclass
+from decimal import Decimal
+from unittest import mock
+
+from runner import calendar, config, killswitch, run, store
+from runner.broker import OrderResult
+from runner.signals import EntrySignal
+
+ACCOUNT = "DUR304183"
+TODAY = datetime.date(2026, 11, 12)  # a Thursday
+SATURDAY = datetime.date(2026, 11, 14)
+
+
+def exploding(*args, **kwargs):
+    raise AssertionError("this call must not happen")
+
+
+def raises(error_type):
+    def fail(*args, **kwargs):
+        raise error_type("injected failure")
+
+    return fail
+
+
+@contextlib.contextmanager
+def frozen_utc(instant: str):
+    """Freeze the clock `runner.calendar` reads, at a UTC instant.
+
+    Patches only `runner.calendar`'s reference to the datetime module, so
+    the stdlib stays untouched for everything else in the process.
+    """
+    fixed = datetime.datetime.fromisoformat(instant.replace("Z", "+00:00"))
+
+    class FrozenDatetime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+    shim = types.SimpleNamespace(
+        datetime=FrozenDatetime, date=datetime.date, timedelta=datetime.timedelta
+    )
+    with mock.patch.object(calendar, "datetime", shim):
+        yield
+
+
+@dataclass(frozen=True)
+class PlacedOrder:
+    symbol: str
+    side: str
+    quantity: int
+    limit_price: Decimal
+    order_ref: str
+
+
+class World:
+    """Everything outside the process, as plain data a test can arrange.
+
+    `calls` records every outward call by name so a test can prove a call
+    did *not* happen. Setting any `*_error` makes that call raise.
+    """
+
+    def __init__(self):
+        self.authenticated = True
+        self.accounts = [ACCOUNT]
+        self.positions: dict[str, int] = {}
+        self.screen: list[str] = []
+        self.assessments: dict[str, str] = {}
+        self.prices: dict[str, Decimal | None] = {}
+        self.invalidations: dict[str, Decimal] = {}
+        self.quotes: dict[str, Decimal] = {}
+        self.default_assessment = "wait_for_pullback"
+        self.default_price: Decimal | None = Decimal("100")
+        self.order_result = OrderResult(True, "order-1", 0, "Submitted")
+        self.order_hook = None
+        self.auth_error = None
+        self.accounts_error = None
+        self.positions_error = None
+        self.screen_error = None
+        self.entry_error = None
+        self.order_error = None
+        self.calls: list[str] = []
+        self.orders_placed: list[PlacedOrder] = []
+
+    def _call(self, name, error):
+        self.calls.append(name)
+        if error is not None:
+            raise error
+
+    def is_authenticated(self) -> bool:
+        self._call("auth", self.auth_error)
+        return self.authenticated
+
+    def list_accounts(self) -> list[str]:
+        self._call("accounts", self.accounts_error)
+        return list(self.accounts)
+
+    def live_positions(self) -> dict[str, int]:
+        self._call("live_positions", self.positions_error)
+        return dict(self.positions)
+
+    def fetch_screen(self) -> list[str]:
+        self._call("screen", self.screen_error)
+        return list(self.screen)
+
+    def fetch_entry(self, symbol: str) -> EntrySignal:
+        self._call(f"entry:{symbol}", self.entry_error)
+        return EntrySignal(
+            symbol=symbol,
+            assessment=self.assessments.get(symbol, self.default_assessment),
+            current_price=self.prices.get(symbol, self.default_price),
+            invalidation_level=self.invalidations.get(symbol),
+            reason="test signal",
+        )
+
+    def quote(self, symbol: str) -> Decimal | None:
+        self._call(f"quote:{symbol}", None)
+        return self.quotes.get(symbol)
+
+    def place_order(self, symbol, side, quantity, limit_price, order_ref) -> OrderResult:
+        self.orders_placed.append(
+            PlacedOrder(symbol, side, quantity, limit_price, order_ref)
+        )
+        self._call(f"order:{symbol}:{side}", self.order_error)
+        if self.order_hook is not None:
+            self.order_hook()
+        return self.order_result
+
+    @property
+    def sides_placed(self) -> list[tuple[str, str]]:
+        return [(o.symbol, o.side) for o in self.orders_placed]
+
+
+class RunTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = store.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        store.init_schema(self.conn)
+        self.logs: list[str] = []
+        self.world = World()
+
+    # -- fixtures ---------------------------------------------------------
+
+    def cfg(self, **overrides) -> config.Config:
+        defaults = dict(
+            account_id=ACCOUNT,
+            allocation_usd=Decimal("10000"),
+            per_position_usd=Decimal("2000"),
+            max_positions=5,
+            drawdown_limit=Decimal("0.10"),
+            gateway_base="https://localhost:5000/v1/api",
+            signals_base="https://finance-api.rxlab.workers.dev",
+            db_path=":memory:",
+            dry_run=True,
+            healthcheck_url=None,
+        )
+        defaults.update(overrides)
+        return config.Config(**defaults)
+
+    def deps(self, **overrides) -> run.Deps:
+        w = self.world
+        defaults = dict(
+            conn=self.conn,
+            authenticated=w.is_authenticated,
+            accounts=w.list_accounts,
+            live_positions=w.live_positions,
+            screen=w.fetch_screen,
+            entry=w.fetch_entry,
+            quote=w.quote,
+            place_order=w.place_order,
+            log=self.logs.append,
+            now=lambda: datetime.datetime(2026, 11, 12, 10, 0, 0),
+        )
+        defaults.update(overrides)
+        return run.Deps(**defaults)
+
+    def hold(self, symbol, quantity, entry_price, *, uninvested, invalidation=None):
+        """Seed a believed position, the matching broker position, and cash."""
+        store.save_positions(
+            self.conn,
+            [
+                (
+                    symbol,
+                    quantity,
+                    str(entry_price),
+                    None if invalidation is None else str(invalidation),
+                    "2026-11-10T10:00:00",
+                )
+            ],
+        )
+        store.set_state(self.conn, run.UNINVESTED_KEY, str(uninvested))
+        self.world.positions[symbol] = quantity
+
+    def set_equity(self, equity: Decimal, high_water_mark: Decimal):
+        store.set_state(self.conn, run.UNINVESTED_KEY, str(equity))
+        store.set_state(self.conn, "high_water_mark", str(high_water_mark))
+
+    def candidate(self, symbol, assessment, price):
+        self.world.screen.append(symbol)
+        self.world.assessments[symbol] = assessment
+        self.world.prices[symbol] = price
+
+    # -- assertions -------------------------------------------------------
+
+    def held_symbols_in_db(self) -> tuple[str, ...]:
+        return tuple(row[0] for row in store.load_positions(self.conn))
+
+    def position_quantity_in_db(self, symbol) -> int | None:
+        for row in store.load_positions(self.conn):
+            if row[0] == symbol:
+                return row[1]
+        return None
+
+    def uninvested_in_db(self) -> Decimal:
+        return Decimal(store.get_state(self.conn, run.UNINVESTED_KEY))
+
+    def logged_symbols(self) -> set[str]:
+        rows = self.conn.execute("SELECT symbol FROM decisions").fetchall()
+        return {row[0] for row in rows}
+
+    def assertLogged(self, fragment):
+        self.assertTrue(
+            any(fragment in line for line in self.logs),
+            f"no log line contained {fragment!r}; logs were {self.logs}",
+        )
+
+
+class TestShortCircuits(RunTest):
+    def test_halted_state_stops_before_any_network_call(self):
+        killswitch.trip(self.conn, "drawdown 11% on 2026-11-11")
+
+        out = run.execute(
+            self.deps(authenticated=exploding, screen=exploding, entry=exploding),
+            self.cfg(),
+            TODAY,
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.calls, [])
+
+    def test_unreadable_state_fails_closed_as_halted(self):
+        self.conn.close()
+
+        out = run.execute(self.deps(authenticated=exploding), self.cfg(), TODAY)
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.calls, [])
+
+    def test_non_trading_day_skips_without_calling_the_broker(self):
+        out = run.execute(self.deps(), self.cfg(), SATURDAY)
+
+        self.assertEqual(out.status, "skipped")
+        self.assertEqual(self.world.calls, [])
+
+    def test_unauthenticated_session_degrades_without_ordering(self):
+        self.world.authenticated = False
+
+        out = run.execute(self.deps(place_order=exploding), self.cfg(), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.world.orders_placed, [])
+
+    def test_auth_check_that_raises_degrades_rather_than_trading(self):
+        self.world.auth_error = OSError("gateway refused the connection")
+
+        out = run.execute(self.deps(place_order=exploding), self.cfg(), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.world.orders_placed, [])
+
+    def test_signal_endpoint_failure_degrades_without_trading(self):
+        out = run.execute(
+            self.deps(screen=raises(OSError), place_order=exploding), self.cfg(), TODAY
+        )
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.world.orders_placed, [])
+
+    def test_entry_endpoint_failure_degrades_without_trading(self):
+        self.world.screen = ["AAPL"]
+        self.world.entry_error = OSError("worker timed out")
+
+        out = run.execute(self.deps(place_order=exploding), self.cfg(), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.world.orders_placed, [])
+
+
+class TestLivePreflight(RunTest):
+    def test_wrong_account_halts_in_live_mode(self):
+        self.world.accounts = ["DUR349510"]
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=False), TODAY
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.orders_placed, [])
+        self.assertNotIn("screen", self.world.calls)
+
+    def test_extra_account_halts_in_live_mode(self):
+        self.world.accounts = [ACCOUNT, "DUR349510"]
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=False), TODAY
+        )
+
+        self.assertEqual(out.status, "halted")
+
+    def test_live_position_mismatch_halts(self):
+        self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"))
+        self.world.positions = {"MSFT": 3}
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=False), TODAY
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.orders_placed, [])
+
+    def test_dry_run_never_reconciles_against_the_broker(self):
+        # In dry-run the broker holds nothing by definition, so comparing
+        # against it would halt on day two.
+        self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"))
+        self.world.positions = {}
+
+        out = run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(out.status, "ok")
+        self.assertNotIn("accounts", self.world.calls)
+        self.assertNotIn("live_positions", self.world.calls)
+
+    def test_matching_live_positions_proceed(self):
+        self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"))
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(out.status, "ok")
+
+
+class TestDryRun(RunTest):
+    def test_dry_run_simulates_a_fill_and_persists_the_position(self):
+        self.candidate("AAPL", "buy_now", Decimal("355.00"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(out.actions_taken, 1)
+        self.assertEqual(self.held_symbols_in_db(), ("AAPL",))
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 5)  # 2000 // 355
+        self.assertEqual(self.uninvested_in_db(), Decimal("8225.00"))
+
+    def test_dry_run_never_calls_the_order_endpoint(self):
+        self.candidate("AAPL", "buy_now", Decimal("355.00"))
+
+        out = run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(self.world.orders_placed, [])
+        self.assertEqual([c for c in self.world.calls if c.startswith("order")], [])
+
+    def test_dry_run_book_carries_forward_to_the_next_run(self):
+        self.candidate("AAPL", "buy_now", Decimal("355.00"))
+        run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        # Day two: same candidate, already held, so no second open.
+        out = run.execute(self.deps(), self.cfg(dry_run=True), datetime.date(2026, 11, 13))
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(out.actions_taken, 0)
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 5)
+
+    def test_avoid_closes_a_held_position(self):
+        self.hold("AAPL", 10, Decimal("90"), uninvested=Decimal("9100"))
+        self.candidate("AAPL", "avoid", Decimal("100"))
+
+        out = run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(self.held_symbols_in_db(), ())
+        self.assertEqual(self.uninvested_in_db(), Decimal("10100"))
+
+    def test_an_open_the_allocation_cannot_cover_is_skipped(self):
+        # The position cap alone does not bound spending: after losses the
+        # book holds less than the allocation while every open is still
+        # sized at the full per-position amount. Spending cash it does not
+        # hold would mean trading on the account's other capital.
+        store.set_state(self.conn, run.UNINVESTED_KEY, "1000")
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(self.held_symbols_in_db(), ())
+        self.assertEqual(self.uninvested_in_db(), Decimal("1000"))
+        self.assertLogged("insufficient uninvested allocation")
+
+    def test_a_run_never_commits_more_cash_than_the_book_holds(self):
+        store.set_state(self.conn, run.UNINVESTED_KEY, "8000")
+        for symbol in ("AAPL", "AVGO", "COST", "META", "MSFT"):
+            self.candidate(symbol, "buy_now", Decimal("100"))
+
+        run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(len(self.held_symbols_in_db()), 4)  # 4 x 2000, not 5
+        self.assertEqual(self.uninvested_in_db(), Decimal("0"))
+
+    def test_unrecognised_assessment_never_trades(self):
+        self.candidate("AAPL", "sell_everything_now", Decimal("100"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(out.actions_taken, 0)
+        self.assertEqual(self.held_symbols_in_db(), ())
+
+
+class TestPricing(RunTest):
+    def test_ibkr_quote_is_preferred_over_the_entry_price(self):
+        self.candidate("AAPL", "buy_now", Decimal("1000"))
+        self.world.quotes["AAPL"] = Decimal("500")
+
+        run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 4)  # 2000 // 500
+        self.assertLogged("ibkr_quote")
+
+    def test_entry_price_is_used_and_logged_when_no_quote_exists(self):
+        self.candidate("AAPL", "buy_now", Decimal("500"))
+
+        run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 4)
+        self.assertLogged("entry_current_price")
+
+    def test_a_failing_quote_falls_back_to_the_entry_price(self):
+        self.candidate("AAPL", "buy_now", Decimal("500"))
+
+        run.execute(
+            self.deps(quote=raises(OSError)), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 4)
+
+    def test_a_candidate_with_no_price_at_all_is_not_traded(self):
+        self.candidate("AAPL", "buy_now", None)
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(self.held_symbols_in_db(), ())
+
+
+class TestKillSwitch(RunTest):
+    def test_drawdown_breach_trips_the_halt_and_persists_it(self):
+        self.set_equity(Decimal("8900"), high_water_mark=Decimal("10000"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(), TODAY
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertTrue(killswitch.is_halted(self.conn))
+
+    def test_halt_attempts_to_flatten_open_positions(self):
+        self.hold("AAPL", 10, Decimal("190"), uninvested=Decimal("7900"))
+        self.set_equity(Decimal("7900"), high_water_mark=Decimal("10000"))
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertIn(("AAPL", "SELL"), self.world.sides_placed)
+
+    def test_the_halt_is_persisted_before_flattening_is_attempted(self):
+        # Load-bearing ordering: a crash or broker error part-way through
+        # flattening must still leave the strategy halted.
+        self.hold("AAPL", 10, Decimal("190"), uninvested=Decimal("7900"))
+        self.set_equity(Decimal("7900"), high_water_mark=Decimal("10000"))
+        halted_when_ordering = []
+        self.world.order_hook = lambda: halted_when_ordering.append(
+            killswitch.is_halted(self.conn)
+        )
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(halted_when_ordering, [True])
+
+    def test_halt_persists_even_when_flattening_fails(self):
+        self.hold("AAPL", 10, Decimal("190"), uninvested=Decimal("7900"))
+        self.set_equity(Decimal("7900"), high_water_mark=Decimal("10000"))
+        self.world.order_error = OSError("gateway went away mid-flatten")
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(out.status, "halted")
+        self.assertTrue(killswitch.is_halted(self.conn))
+        self.assertEqual(self.held_symbols_in_db(), ("AAPL",))
+
+    def test_a_missing_price_for_a_held_position_degrades_without_trading(self):
+        # equity() cannot be computed, so the kill switch has no input and
+        # the run must refuse to trade rather than guess.
+        self.hold("AAPL", 10, Decimal("190"), uninvested=Decimal("7900"))
+        self.world.prices["AAPL"] = None
+        self.candidate("MSFT", "buy_now", Decimal("100"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.held_symbols_in_db(), ("AAPL",))
+        self.assertLogged("equity could not be determined")
+
+    def test_a_zero_high_water_mark_degrades_instead_of_raising(self):
+        self.set_equity(Decimal("0"), high_water_mark=Decimal("0"))
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.held_symbols_in_db(), ())
+        self.assertLogged("equity could not be determined")
+
+    def test_the_high_water_mark_ratchets_up_but_never_down(self):
+        self.set_equity(Decimal("10500"), high_water_mark=Decimal("10000"))
+        run.execute(self.deps(), self.cfg(), TODAY)
+        self.assertEqual(store.get_state(self.conn, "high_water_mark"), "10500")
+
+        self.set_equity(Decimal("10100"), high_water_mark=Decimal("10500"))
+        run.execute(self.deps(), self.cfg(), TODAY)
+        self.assertEqual(store.get_state(self.conn, "high_water_mark"), "10500")
+
+    def test_the_kill_switch_is_rechecked_before_every_order(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.candidate("MSFT", "buy_now", Decimal("100"))
+        self.world.order_hook = lambda: killswitch.trip(self.conn, "tripped by an operator")
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(self.world.sides_placed, [("AAPL", "BUY")])
+        self.assertEqual(out.status, "halted")
+
+
+class TestLiveFills(RunTest):
+    def test_partial_fill_updates_the_book_to_the_filled_quantity(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.order_result = OrderResult(True, "1", 2, "")
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 2)
+        self.assertEqual(self.uninvested_in_db(), Decimal("9800"))
+
+    def test_broker_positions_take_precedence_over_the_submitted_quantity(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.order_hook = lambda: self.world.positions.update({"AAPL": 7})
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 7)
+        self.assertEqual(self.uninvested_in_db(), Decimal("9300"))
+
+    def test_empty_broker_positions_do_not_wipe_the_book(self):
+        # The /portfolio positions field names are unverified: a wrong name
+        # yields {} rather than an error, which must never read as "flat".
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 20)
+        self.assertLogged("reported no positions")
+
+    def test_a_broker_quantity_above_the_order_is_clamped(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.order_hook = lambda: self.world.positions.update({"AAPL": 999})
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 20)
+
+    def test_an_unsubmitted_order_leaves_the_book_alone_and_degrades(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.order_result = OrderResult(False, None, 0, "prompt not resolved")
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.held_symbols_in_db(), ())
+
+    def test_an_order_error_degrades_without_corrupting_the_book(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.order_error = OSError("connection reset")
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.held_symbols_in_db(), ())
+
+
+class TestLogging(RunTest):
+    def test_every_assessed_symbol_is_logged_to_the_decisions_table(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.candidate("MSFT", "avoid", Decimal("100"))
+        self.hold("NVDA", 4, Decimal("50"), uninvested=Decimal("9800"))
+
+        run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertTrue({"AAPL", "MSFT", "NVDA"} <= self.logged_symbols())
+
+    def test_a_skipped_day_is_still_recorded(self):
+        run.execute(self.deps(), self.cfg(), SATURDAY)
+
+        rows = self.conn.execute("SELECT run_date, action FROM decisions").fetchall()
+        self.assertEqual(rows, [("2026-11-14", "skipped")])
+
+
+class TestOrderRef(RunTest):
+    def test_order_ref_is_stable_for_the_same_day_symbol_and_side(self):
+        self.assertEqual(
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
+        )
+
+    def test_order_ref_distinguishes_date_symbol_and_side(self):
+        refs = {
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
+            run.order_ref(datetime.date(2026, 11, 13), "AAPL", "BUY"),
+            run.order_ref(datetime.date(2026, 11, 12), "MSFT", "BUY"),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "SELL"),
+        }
+        self.assertEqual(len(refs), 4)
+
+    def test_order_ref_is_sent_with_the_order(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(
+            self.world.orders_placed[0].order_ref, "2026-11-12-AAPL-BUY"
+        )
+
+
+class TestRunDate(unittest.TestCase):
+    def test_run_date_comes_from_eastern_time_not_utc(self):
+        # 2026-11-15 00:30 UTC is still Saturday 19:30 in New York.
+        with frozen_utc("2026-11-15T00:30:00Z"):
+            self.assertEqual(run.resolve_run_date(), datetime.date(2026, 11, 14))
+
+
+class TestMain(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.db_path = os.path.join(self.tmpdir.name, "robofolio.sqlite3")
+
+    @contextlib.contextmanager
+    def env(self, **extra):
+        """Run `main` against a controlled environment, with its own output
+        captured so the test run's output stays pristine."""
+        values = {"ROBOFOLIO_DB_PATH": self.db_path, "ROBOFOLIO_ACCOUNT_ID": ACCOUNT}
+        values.update(extra)
+        with (
+            mock.patch.dict(os.environ, values, clear=True),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            yield
+
+    def test_ok_exits_zero(self):
+        with self.env(), mock.patch.object(
+            run, "execute", return_value=run.RunOutcome("ok", 0, "nothing to do")
+        ):
+            self.assertEqual(run.main([]), 0)
+
+    def test_skipped_exits_zero(self):
+        with self.env(), mock.patch.object(
+            run, "execute", return_value=run.RunOutcome("skipped", 0, "not a trading day")
+        ):
+            self.assertEqual(run.main(["--once"]), 0)
+
+    def test_halted_exits_one(self):
+        with self.env(), mock.patch.object(
+            run, "execute", return_value=run.RunOutcome("halted", 0, "halt flag is set")
+        ):
+            self.assertEqual(run.main([]), 1)
+
+    def test_degraded_exits_one(self):
+        with self.env(), mock.patch.object(
+            run, "execute", return_value=run.RunOutcome("degraded", 0, "signals down")
+        ):
+            self.assertEqual(run.main([]), 1)
+
+    def test_an_unhandled_error_exits_one_without_trading(self):
+        with self.env(), mock.patch.object(run, "execute", side_effect=OSError("boom")):
+            self.assertEqual(run.main([]), 1)
+
+    def test_a_missing_db_path_refuses_to_run(self):
+        with self.env(ROBOFOLIO_DB_PATH=""), mock.patch.object(
+            run, "execute", side_effect=exploding
+        ):
+            self.assertEqual(run.main([]), 1)
+
+    def test_an_unknown_argument_is_rejected(self):
+        with self.env():
+            self.assertEqual(run.main(["--live"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
