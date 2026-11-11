@@ -602,6 +602,64 @@ class TestLiveFills(RunTest):
 
         self.assertEqual(self.position_quantity_in_db("AAPL"), 20)
 
+    def test_an_unfilled_close_does_not_fund_a_same_day_open(self):
+        # A close decided today must not credit its proceeds to the cash
+        # available for today's opens: these are DAY limit orders priced
+        # off the last daily close and frequently do not fill. Funding a
+        # buy from a sell that never fills spends the account's
+        # unallocated capital.
+        self.hold("AAPL", 10, Decimal("200"), uninvested=Decimal("0"))
+        self.candidate("AAPL", "avoid", Decimal("200"))
+        self.candidate("MSFT", "buy_now", Decimal("100"))
+        # Nothing of the SELL fills; the BUY would have filled in full.
+        self.world.order_hook = lambda: self.world.positions.update({"MSFT": 20})
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(out.status, "ok")
+        self.assertNotIn(("MSFT", "BUY"), self.world.sides_placed)
+        self.assertIsNone(self.position_quantity_in_db("MSFT"))
+        self.assertEqual(self.uninvested_in_db(), Decimal("0"))
+        self.assertLogged("insufficient uninvested allocation")
+
+    def test_a_partially_filled_close_leaves_the_book_solvent(self):
+        self.hold("AAPL", 10, Decimal("200"), uninvested=Decimal("2000"))
+        self.candidate("AAPL", "avoid", Decimal("200"))
+        self.candidate("MSFT", "buy_now", Decimal("100"))
+        # The buy fills in full; only 5 of the 10 AAPL actually sell.
+        self.world.order_hook = lambda: self.world.positions.update({"AAPL": 5, "MSFT": 20})
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(self.position_quantity_in_db("MSFT"), 20)
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 5)
+        self.assertEqual(self.uninvested_in_db(), Decimal("1000"))  # 2000 - 2000 + 1000
+
+    def test_a_fill_beyond_the_order_halts_instead_of_persisting_negative_cash(self):
+        # Last line of defence: a quantity reported by the broker is not
+        # bounded by anything the run decided, so the solvency invariant is
+        # checked on the finished book.
+        store.set_state(self.conn, run.UNINVESTED_KEY, "2000")
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.order_result = OrderResult(True, "1", 50, "")  # 50, not the 20 ordered
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(out.status, "halted")
+        self.assertTrue(killswitch.is_halted(self.conn))
+        self.assertEqual(self.held_symbols_in_db(), ())  # negative book not persisted
+        self.assertEqual(self.uninvested_in_db(), Decimal("2000"))
+        self.assertLogged("negative uninvested cash")
+
+    def test_a_book_already_carrying_negative_cash_halts(self):
+        store.set_state(self.conn, run.UNINVESTED_KEY, "-500")
+
+        out = run.execute(self.deps(place_order=exploding), self.cfg(), TODAY)
+
+        self.assertEqual(out.status, "halted")
+        self.assertTrue(killswitch.is_halted(self.conn))
+
     def test_an_unsubmitted_order_leaves_the_book_alone_and_degrades(self):
         self.candidate("AAPL", "buy_now", Decimal("100"))
         self.world.order_result = OrderResult(False, None, 0, "prompt not resolved")
@@ -716,6 +774,14 @@ class TestMain(unittest.TestCase):
 
     def test_an_unhandled_error_exits_one_without_trading(self):
         with self.env(), mock.patch.object(run, "execute", side_effect=OSError("boom")):
+            self.assertEqual(run.main([]), 1)
+
+    def test_a_malformed_numeric_setting_returns_one_instead_of_raising(self):
+        # load_config itself raises on this, so it has to sit inside the
+        # guard: cron must get an exit code, not a traceback.
+        with self.env(ROBOFOLIO_ALLOCATION_USD="10,000"), mock.patch.object(
+            run, "execute", side_effect=exploding
+        ):
             self.assertEqual(run.main([]), 1)
 
     def test_a_missing_db_path_refuses_to_run(self):

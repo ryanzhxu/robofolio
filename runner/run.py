@@ -24,13 +24,22 @@ Everything this run reaches outside the process arrives through `Deps`, a
 dataclass of callables -- including the clock and the logger -- so the whole
 orchestration is testable with no network and no real time.
 
-Two fail-closed rules run through all of it. First, any failure to
+Three fail-closed rules run through all of it. First, any failure to
 determine equity (a missing price for a held symbol, a zero high-water
 mark) ends the run without trading: the kill switch's only input is that
 number, and trading while unable to compute it is the one failure the
 design calls unacceptable. Second, dry-run cannot reach the order endpoint
 at all -- the live branch is the only caller of `deps.place_order`, and it
 is guarded by `cfg.dry_run`.
+
+Third, the strategy never spends cash it does not hold. The allocation is
+10,000 inside an account holding roughly a hundred times that, and nothing
+in IBKR enforces the difference, so it is enforced here twice over: opens
+are sized against settled cash only -- a close decided today never funds a
+buy today, because a DAY limit sell priced off yesterday's close often does
+not fill -- and the finished book is checked for negative uninvested cash
+before it is persisted, which halts rather than carrying an overspend
+forward invisibly.
 
 Fill quantities differ by mode, deliberately. The gateway's order response
 carries no fill information, so `OrderResult.filled_quantity` is 0 meaning
@@ -321,20 +330,29 @@ def _decide_all(
 ) -> list[decide.Action]:
     """Every decision for the day, logged, in symbol order.
 
-    `projected` carries each accepted decision forward so the next symbol
-    sees the cap and the holdings this run would create. It is never
+    Two separate things are carried forward, and keeping them separate is
+    the point.
+
+    `projected` carries each accepted decision so the next symbol sees the
+    position cap and the holdings this run would create. It is never
     persisted -- the book itself only changes on a fill.
 
-    An open is also dropped if the projected uninvested cash will not cover
-    it. The 5-position cap alone does not bound spending: after realised
-    losses the book holds less than its allocation, while `size_position`
-    still sizes every open at the full per-position amount, so five opens
-    can commit more cash than the strategy has. Spending cash the strategy
-    does not hold means borrowing the account's other ~990,000 -- trading
-    beyond the allocation, which the design names as the failure that voids
-    the whole experiment.
+    `available` is cash **actually on hand**: `bk.uninvested` decremented by
+    the opens accepted so far, and nothing else. In particular a close
+    decided today does not credit its proceeds, because these are DAY limit
+    orders priced off the last daily close and the design says they will
+    "frequently sit away from the market and simply not fill". Funding a buy
+    from a sell that never fills spends money the strategy does not have,
+    which means borrowing the account's unallocated ~990,000 -- trading
+    beyond the allocation, the failure the design says voids the experiment.
+
+    An open is dropped when `available` will not cover it. The 5-position
+    cap alone does not bound spending: after realised losses the book holds
+    less than its allocation while `size_position` still sizes every open at
+    the full per-position amount.
     """
     projected = bk
+    available = bk.uninvested
     actions: list[decide.Action] = []
     opened_at = deps.now().isoformat(timespec="seconds")
     for symbol in symbols:
@@ -342,13 +360,15 @@ def _decide_all(
         action = decide.decide(signal, projected, cfg, prices.get(symbol))
         if action.kind == "open":
             cost = action.limit_price * action.quantity
-            if cost > projected.uninvested:
+            if cost > available:
                 reason = (
                     f"insufficient uninvested allocation: {cost} needed, "
-                    f"{projected.uninvested} available"
+                    f"{available} available in settled cash"
                 )
                 deps.log(f"{symbol}: open dropped, {reason}")
                 action = decide.Action(symbol, "none", 0, None, reason)
+            else:
+                available -= cost
         _record(deps, today, symbol, signal.assessment, action.kind, action.reason)
         if action.kind == "none":
             continue
@@ -445,6 +465,23 @@ def _place_actions(
 
     if submitted:
         bk = _confirm_fills(deps, bk, entries, submitted, held_before, provisional, opened_at)
+
+    # The solvency invariant, checked on the finished book rather than on a
+    # projection, because a broker-confirmed quantity can differ from
+    # anything decided earlier. Negative uninvested cash means positions
+    # were funded from the account's unallocated capital, so the book is
+    # halted and *not* persisted -- a negative book carried forward would
+    # keep the overspend invisible, and the next run's reconciliation would
+    # pass because book and broker agree on the positions.
+    if bk.uninvested < 0:
+        reason = (
+            f"book would carry negative uninvested cash ({bk.uninvested}): positions "
+            "funded beyond the strategy's allocation. The book was not persisted; "
+            "reconcile against the broker before clearing the halt"
+        )
+        deps.log(f"KILL SWITCH TRIPPED: {reason}")
+        killswitch.trip(deps.conn, reason)
+        return _stop(deps, today, "halted", reason, actions_taken=taken)
 
     save_book(deps.conn, bk)
     deps.log(
@@ -667,16 +704,23 @@ def _ping(cfg: Config, suffix: str) -> None:
 
 def main(argv: list[str]) -> int:
     """0 for a clean run (`ok` or `skipped`), 1 for `degraded` or `halted`,
-    2 for a usage error. Nothing escapes as an exception."""
+    2 for a usage error. Nothing escapes as an exception.
+
+    Loading the config is inside the guard: a malformed `ROBOFOLIO_*` number
+    raises, and cron would otherwise see a raw traceback. Such a failure
+    cannot be pinged, because the ping URL is itself part of the config --
+    the dead-man's switch still alerts on the missed window, which is
+    exactly what it is for.
+    """
     for arg in argv:
         if arg != "--once":  # accepted and ignored: the process is one-shot already
             print("usage: python3 -m runner.run [--once]", file=sys.stderr)
             return 2
 
-    cfg = load_config(os.environ)
-    _ping(cfg, "/start")
-
+    cfg: Config | None = None
     try:
+        cfg = load_config(os.environ)
+        _ping(cfg, "/start")
         if not cfg.db_path:
             raise RuntimeError("ROBOFOLIO_DB_PATH is not set; refusing to run without durable state")
         conn = store.connect(cfg.db_path)
@@ -684,7 +728,8 @@ def main(argv: list[str]) -> int:
         outcome = execute(_wire(conn, cfg), cfg, resolve_run_date())
     except Exception as exc:
         _stdout_log(f"run aborted before trading: {exc!r}")
-        _ping(cfg, "/fail")
+        if cfg is not None:
+            _ping(cfg, "/fail")
         return 1
 
     _stdout_log(f"run finished: {outcome.status}, {outcome.actions_taken} action(s), {outcome.detail}")
