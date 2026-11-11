@@ -51,6 +51,16 @@ class TestBook(unittest.TestCase):
         with self.assertRaises(KeyError):
             book.equity(b, {})
 
+    def test_sell_raises_when_symbol_is_not_held(self):
+        b = book.Book(Decimal("10000"), ())
+        with self.assertRaises(ValueError):
+            book.apply_sell(b, "AAPL", 1, Decimal("100"), Decimal("0"))
+
+    def test_sell_raises_when_quantity_exceeds_held_quantity(self):
+        b = book.apply_buy(book.Book(Decimal("10000"), ()), "AAPL", 10, Decimal("100"), Decimal("0"), None, "2026-11-12")
+        with self.assertRaises(ValueError):
+            book.apply_sell(b, "AAPL", 11, Decimal("100"), Decimal("0"))
+
 
 if __name__ == "__main__":
     unittest.main()

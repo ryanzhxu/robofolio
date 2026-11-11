@@ -113,11 +113,21 @@ def apply_sell(
 
     Reduces the held quantity for `symbol` by `quantity`; a position that
     reaches zero is dropped from the book entirely.
+
+    Raises ValueError if `symbol` is not held, or if `quantity` exceeds the
+    held quantity -- the book must never carry a negative position.
     """
+    existing = next((p for p in book.positions if p.symbol == symbol), None)
+    if existing is None:
+        raise ValueError(f"cannot sell {symbol}: no position is held")
+    if quantity > existing.quantity:
+        raise ValueError(
+            f"cannot sell {quantity} of {symbol}: only {existing.quantity} held"
+        )
+
     proceeds = fill_price * quantity - commission
     uninvested = book.uninvested + proceeds
 
-    existing = next(p for p in book.positions if p.symbol == symbol)
     remaining_quantity = existing.quantity - quantity
     if remaining_quantity == 0:
         positions = tuple(p for p in book.positions if p.symbol != symbol)
