@@ -1,0 +1,147 @@
+import unittest
+from decimal import Decimal
+
+from runner import book, config, decide
+from runner.signals import EntrySignal
+
+
+def sig(symbol: str, assessment: str) -> EntrySignal:
+    return EntrySignal(
+        symbol=symbol,
+        assessment=assessment,
+        current_price=None,
+        invalidation_level=None,
+        reason="test signal",
+    )
+
+
+def cfg(**overrides):
+    defaults = dict(
+        account_id="U123456",
+        allocation_usd=Decimal("10000"),
+        per_position_usd=Decimal("2000"),
+        max_positions=5,
+        drawdown_limit=Decimal("0.10"),
+        gateway_base="https://localhost:5000/v1/api",
+        signals_base="https://finance-api.rxlab.workers.dev",
+        db_path=":memory:",
+        dry_run=True,
+        healthcheck_url=None,
+    )
+    defaults.update(overrides)
+    return config.Config(**defaults)
+
+
+def empty_book() -> book.Book:
+    return book.Book(uninvested=Decimal("10000"), positions=())
+
+
+def book_holding(symbol: str, invalidation: Decimal | None = None) -> book.Book:
+    position = book.Position(
+        symbol=symbol,
+        quantity=10,
+        entry_price=Decimal("300.00"),
+        invalidation_level=invalidation,
+        opened_at="2026-11-01",
+    )
+    return book.Book(uninvested=Decimal("7000"), positions=(position,))
+
+
+def book_with_n_positions(n: int) -> book.Book:
+    positions = tuple(
+        book.Position(
+            symbol=f"SYM{i}",
+            quantity=1,
+            entry_price=Decimal("100.00"),
+            invalidation_level=None,
+            opened_at="2026-11-01",
+        )
+        for i in range(n)
+    )
+    return book.Book(uninvested=Decimal("0"), positions=positions)
+
+
+class TestAssessSet(unittest.TestCase):
+    def test_assess_set_is_held_union_screened_without_duplicates(self):
+        self.assertEqual(sorted(decide.assess_set(["AAPL"], ["AAPL", "MSFT"])), ["AAPL", "MSFT"])
+
+    def test_assess_set_keeps_held_names_that_left_the_screen(self):
+        self.assertIn("XOM", decide.assess_set(["XOM"], ["AAPL"]))
+
+
+class TestSizePosition(unittest.TestCase):
+    def test_size_position_floors_to_whole_shares(self):
+        self.assertEqual(decide.size_position(Decimal("2000"), Decimal("355.00")), 5)
+
+    def test_size_position_returns_zero_when_price_exceeds_allocation(self):
+        self.assertEqual(decide.size_position(Decimal("2000"), Decimal("2500.00")), 0)
+
+    def test_size_position_returns_zero_for_zero_price(self):
+        self.assertEqual(decide.size_position(Decimal("2000"), Decimal("0")), 0)
+
+    def test_size_position_returns_zero_for_negative_price(self):
+        self.assertEqual(decide.size_position(Decimal("2000"), Decimal("-5.00")), 0)
+
+
+class TestDecide(unittest.TestCase):
+    def test_buy_now_opens_a_position(self):
+        a = decide.decide(sig("AAPL", "buy_now"), empty_book(), cfg(), Decimal("355.00"))
+        self.assertEqual((a.kind, a.quantity), ("open", 5))
+
+    def test_buy_now_is_a_noop_when_already_held(self):
+        a = decide.decide(sig("AAPL", "buy_now"), book_holding("AAPL"), cfg(), Decimal("355.00"))
+        self.assertEqual(a.kind, "none")
+
+    def test_buy_now_is_a_noop_at_the_position_cap(self):
+        a = decide.decide(sig("NEW", "buy_now"), book_with_n_positions(5), cfg(), Decimal("10.00"))
+        self.assertEqual(a.kind, "none")
+
+    def test_buy_now_is_skipped_when_one_share_costs_more_than_the_allocation(self):
+        a = decide.decide(sig("BRK-B", "buy_now"), empty_book(), cfg(), Decimal("2500.00"))
+        self.assertEqual(a.kind, "none")
+
+    def test_avoid_closes_a_held_position(self):
+        a = decide.decide(sig("AAPL", "avoid"), book_holding("AAPL"), cfg(), Decimal("355.00"))
+        self.assertEqual((a.kind, a.quantity), ("close", 10))
+
+    def test_avoid_is_a_noop_when_not_held(self):
+        self.assertEqual(decide.decide(sig("AAPL", "avoid"), empty_book(), cfg(), Decimal("355")).kind, "none")
+
+    def test_non_acting_assessments_do_nothing(self):
+        for a in [
+            "wait_for_pullback",
+            "wait_for_breakout_confirmation",
+            "short_term_trade_only",
+            "long_term_investment_candidate",
+        ]:
+            self.assertEqual(decide.decide(sig("AAPL", a), empty_book(), cfg(), Decimal("355")).kind, "none")
+
+    def test_unknown_assessment_never_trades_and_says_so(self):
+        # Review Focus #1
+        a = decide.decide(sig("AAPL", "teleport_now"), empty_book(), cfg(), Decimal("355"))
+        self.assertEqual(a.kind, "none")
+        self.assertIn("unrecognised", a.reason.lower())
+
+    def test_missing_price_never_trades(self):
+        # Review Focus #2
+        a = decide.decide(sig("AAPL", "buy_now"), empty_book(), cfg(), None)
+        self.assertEqual(a.kind, "none")
+
+    def test_breached_invalidation_level_closes_the_position(self):
+        bk = book_holding("AAPL", invalidation=Decimal("300"))
+        a = decide.decide(sig("AAPL", "wait_for_pullback"), bk, cfg(), Decimal("299.99"))
+        self.assertEqual(a.kind, "close")
+
+
+class TestLoadConfig(unittest.TestCase):
+    def test_dry_run_defaults_to_true(self):
+        self.assertTrue(config.load_config({}).dry_run)
+
+    def test_dry_run_is_false_only_for_the_exact_string_false(self):
+        self.assertFalse(config.load_config({"ROBOFOLIO_DRY_RUN": "false"}).dry_run)
+        self.assertTrue(config.load_config({"ROBOFOLIO_DRY_RUN": "False"}).dry_run)
+        self.assertTrue(config.load_config({"ROBOFOLIO_DRY_RUN": "0"}).dry_run)
+
+
+if __name__ == "__main__":
+    unittest.main()
