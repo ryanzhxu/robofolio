@@ -145,6 +145,16 @@ def load_book(conn: sqlite3.Connection, cfg: Config) -> Book:
         for symbol, quantity, entry_price, invalidation, opened_at in store.load_positions(conn)
     )
     stored_cash = store.get_state(conn, store.UNINVESTED_KEY)
+    if stored_cash is None and positions:
+        # Absent state is not a fresh start. Defaulting to the full
+        # allocation here would hand the strategy a second allocation's
+        # worth of buying power on top of the stock it already holds, and
+        # ratchet the high-water mark to an equity that never existed.
+        raise RuntimeError(
+            f"the {store.UNINVESTED_KEY!r} state row is missing while "
+            f"{len(positions)} position(s) are stored; refusing to assume the "
+            "full allocation is uninvested. Restore the cash figure before running"
+        )
     uninvested = Decimal(stored_cash) if stored_cash is not None else cfg.allocation_usd
     return Book(uninvested=uninvested, positions=positions)
 

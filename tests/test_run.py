@@ -712,6 +712,41 @@ class TestBookPersistence(RunTest):
         self.assertEqual(self.position_quantity_in_db("AAPL"), 10)
         self.assertEqual(self.uninvested_in_db(), Decimal("8000"))
 
+    def test_positions_without_a_cash_row_refuse_to_trade(self):
+        # Finding 3. Review Focus #4 applied to the cash key: absent state
+        # is not a fresh start. Defaulting to the allocation here would
+        # hand the strategy 10000 of buying power on top of 5000 of stock
+        # and ratchet the high-water mark to 15000.
+        store.save_book(
+            self.conn, [("AAPL", 25, "200", None, "2026-11-10T10:00:00")], "5000"
+        )
+        self.conn.execute(
+            "DELETE FROM state WHERE key = ?", (store.UNINVESTED_KEY,)
+        )
+        self.conn.commit()
+        self.world.positions["AAPL"] = 25
+        self.candidate("MSFT", "buy_now", Decimal("100"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.held_symbols_in_db(), ("AAPL",))
+        self.assertIsNone(store.get_state(self.conn, store.UNINVESTED_KEY))
+        self.assertIsNone(store.get_state(self.conn, "high_water_mark"))
+        self.assertLogged("state row is missing")
+
+    def test_an_empty_book_with_no_cash_row_still_starts_at_the_allocation(self):
+        # The genuinely fresh start: no positions, no cash row. This must
+        # keep working -- day one has to come from somewhere.
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+
+        out = run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(self.uninvested_in_db(), Decimal("8000"))  # 10000 - 20*100
+
 
 class TestLogging(RunTest):
     def test_every_assessed_symbol_is_logged_to_the_decisions_table(self):
