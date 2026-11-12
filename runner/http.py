@@ -33,6 +33,15 @@ _UNVERIFIED_CONTEXT = ssl._create_unverified_context()
 # here for https://[::1]:5000.
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
+# urllib's default User-Agent is "Python-urllib/<version>", which the
+# signals Worker's edge sits behind Cloudflare and rejects with 403. Found
+# by running on the box: curl succeeded, urllib did not, and spoofing
+# curl's call with this default reproduced the 403 exactly. An honest
+# identifying agent is accepted, so there is no need to impersonate a
+# browser. Without this every production run degrades on an unreachable
+# screener and the strategy never trades.
+USER_AGENT = "robofolio/1.0 (+https://github.com/ryanzhxu/robofolio)"
+
 
 def _context(url: str) -> ssl.SSLContext:
     """The TLS context for `url`: unverified only for a loopback host."""
@@ -43,7 +52,8 @@ def _context(url: str) -> ssl.SSLContext:
 
 
 def get_json(url: str, timeout: int = 15) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout, context=_context(url)) as response:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout, context=_context(url)) as response:
         return json.loads(response.read())
 
 
@@ -51,7 +61,7 @@ def post_json(url: str, payload: dict, timeout: int = 15) -> Any:
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout, context=_context(url)) as response:

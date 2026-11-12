@@ -41,6 +41,10 @@ HOST="${1:?usage: deploy/install.sh user@host}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "==> Copying runner/ to ${HOST}:~/robofolio/runner/"
+# rsync will not create a missing *parent* of its destination, so on a first
+# install ~/robofolio does not exist yet and the transfer fails. Create the
+# path first, as step 2 below already does for robofolio/deploy.
+ssh "${HOST}" "mkdir -p robofolio/runner"
 rsync -av --exclude='__pycache__' --exclude='*.pyc' \
   "${SCRIPT_DIR}/../runner/" "${HOST}:robofolio/runner/"
 

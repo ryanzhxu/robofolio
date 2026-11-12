@@ -95,5 +95,34 @@ class TestJsonDecoding(unittest.TestCase):
         self.assertEqual(request.get_header("Content-type"), "application/json")
 
 
+class TestUserAgent(unittest.TestCase):
+    """The signals Worker's edge rejects urllib's default agent with 403.
+
+    Found by running on the box: curl reached the screener, urllib did not,
+    and replaying curl with "Python-urllib/3.12" reproduced the 403. Without
+    an explicit agent every production run degrades on an unreachable
+    screener, so these pin the header rather than the symptom.
+    """
+
+    def test_get_sends_an_explicit_agent(self):
+        with captured_urlopen() as seen:
+            http.get_json(GATEWAY)
+        self.assertEqual(seen["url"].get_header("User-agent"), http.USER_AGENT)
+
+    def test_post_sends_an_explicit_agent(self):
+        with captured_urlopen() as seen:
+            http.post_json(SIGNALS, {"symbol": "AAPL"})
+        self.assertEqual(seen["url"].get_header("User-agent"), http.USER_AGENT)
+
+    def test_the_agent_is_not_urllibs_default(self):
+        self.assertNotIn("Python-urllib", http.USER_AGENT)
+
+    def test_the_agent_identifies_this_project_rather_than_a_browser(self):
+        # An honest agent is accepted, so there is no reason to impersonate
+        # a browser; a Mozilla string here would be a silent lie.
+        self.assertIn("robofolio", http.USER_AGENT)
+        self.assertNotIn("Mozilla", http.USER_AGENT)
+
+
 if __name__ == "__main__":
     unittest.main()
