@@ -545,6 +545,24 @@ def _place_actions(
     if submitted:
         bk = _confirm_fills(deps, bk, entries, submitted, held_before, provisional, opened_at)
 
+    # "Maximum 5 concurrent positions" is a design constraint, and the
+    # projection in `_decide_all` cannot guarantee it: a close that frees a
+    # slot in the projection may not fill while a later open does, since
+    # both are DAY limit orders priced off the last daily close. Cash
+    # discipline still holds, so the allocation is not breached -- but a
+    # silently violated constraint is worse than a noisy one, and nothing
+    # else would ever notice: the next reconciliation passes because the
+    # broker holds the extra position too.
+    if len(bk.positions) > cfg.max_positions:
+        breach = (
+            f"position cap exceeded: the book now holds {len(bk.positions)} positions "
+            f"({', '.join(book.held_symbols(bk))}) against a cap of {cfg.max_positions}. "
+            "A close decided today did not fill while an open did; no new position can "
+            "be opened until the book is back under the cap"
+        )
+        deps.log(f"POSITION CAP EXCEEDED: {breach}")
+        errors.append(breach)
+
     # The solvency invariant, checked on the finished book rather than on a
     # projection, because a broker-confirmed quantity can differ from
     # anything decided earlier. Negative uninvested cash means positions

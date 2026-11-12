@@ -867,6 +867,48 @@ class TestBookPersistence(RunTest):
         self.assertEqual(self.uninvested_in_db(), Decimal("8000"))  # 10000 - 20*100
 
 
+class TestPositionCap(RunTest):
+    FULL_BOOK = [
+        ("AAPL", 4, Decimal("100"), None),
+        ("AVGO", 4, Decimal("100"), None),
+        ("COST", 4, Decimal("100"), None),
+        ("META", 4, Decimal("100"), None),
+        ("MSFT", 4, Decimal("100"), None),
+    ]
+
+    def test_an_unfilled_close_beside_a_filled_open_reports_the_cap_breach(self):
+        # Finding 7. The projection in `_decide_all` frees a slot when it
+        # decides the close, but both orders are DAY limits priced off the
+        # last daily close: the sell can miss while the buy fills. Cash
+        # discipline still holds, so the allocation is not breached -- but
+        # "maximum 5 concurrent positions" is a design constraint, and
+        # nothing else would notice, because the next reconciliation
+        # passes with the broker holding six too.
+        self.hold_many(self.FULL_BOOK, uninvested=Decimal("2000"))
+        self.candidate("AAPL", "avoid", Decimal("100"))
+        self.candidate("NVDA", "buy_now", Decimal("100"))
+        # The sell does not fill; the buy does.
+        self.world.order_hook = lambda: self.world.positions.update({"NVDA": 20})
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(self.world.sides_placed, [("AAPL", "SELL"), ("NVDA", "BUY")])
+        self.assertEqual(len(self.held_symbols_in_db()), 6)
+        self.assertEqual(self.uninvested_in_db(), Decimal("0"))  # allocation intact
+        self.assertEqual(out.status, "degraded")
+        self.assertIn("position cap exceeded", out.detail)
+        self.assertLogged("POSITION CAP EXCEEDED")
+
+    def test_a_book_exactly_at_the_cap_is_not_reported(self):
+        self.hold_many(self.FULL_BOOK, uninvested=Decimal("2000"))
+        self.candidate("AAPL", "wait_for_pullback", Decimal("100"))
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(len(self.held_symbols_in_db()), 5)
+        self.assertEqual(out.status, "ok")
+
+
 class TestLogging(RunTest):
     def test_every_assessed_symbol_is_logged_to_the_decisions_table(self):
         self.candidate("AAPL", "buy_now", Decimal("100"))
