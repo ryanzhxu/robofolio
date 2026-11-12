@@ -21,6 +21,7 @@ from unittest import mock
 from runner import calendar, config, killswitch, run, store
 from runner.broker import OrderResult
 from runner.signals import EntrySignal
+from tests.support import FailingConnection, fail_on_state_key
 
 ACCOUNT = "DUR304183"
 TODAY = datetime.date(2026, 11, 12)  # a Thursday
@@ -191,7 +192,16 @@ class RunTest(unittest.TestCase):
 
     def hold(self, symbol, quantity, entry_price, *, uninvested, invalidation=None):
         """Seed a believed position, the matching broker position, and cash."""
-        store.save_positions(
+        self.hold_many(
+            [(symbol, quantity, entry_price, invalidation)], uninvested=uninvested
+        )
+
+    def hold_many(self, holdings, *, uninvested):
+        """Seed several believed positions, their broker counterparts, and cash.
+
+        `holdings` rows are (symbol, quantity, entry_price, invalidation).
+        """
+        store.save_book(
             self.conn,
             [
                 (
@@ -201,13 +211,15 @@ class RunTest(unittest.TestCase):
                     None if invalidation is None else str(invalidation),
                     "2026-11-10T10:00:00",
                 )
+                for symbol, quantity, entry_price, invalidation in holdings
             ],
+            str(uninvested),
         )
-        store.set_state(self.conn, run.UNINVESTED_KEY, str(uninvested))
-        self.world.positions[symbol] = quantity
+        for symbol, quantity, _entry_price, _invalidation in holdings:
+            self.world.positions[symbol] = quantity
 
     def set_equity(self, equity: Decimal, high_water_mark: Decimal):
-        store.set_state(self.conn, run.UNINVESTED_KEY, str(equity))
+        store.set_state(self.conn, store.UNINVESTED_KEY, str(equity))
         store.set_state(self.conn, "high_water_mark", str(high_water_mark))
 
     def candidate(self, symbol, assessment, price):
@@ -227,7 +239,7 @@ class RunTest(unittest.TestCase):
         return None
 
     def uninvested_in_db(self) -> Decimal:
-        return Decimal(store.get_state(self.conn, run.UNINVESTED_KEY))
+        return Decimal(store.get_state(self.conn, store.UNINVESTED_KEY))
 
     def logged_symbols(self) -> set[str]:
         rows = self.conn.execute("SELECT symbol FROM decisions").fetchall()
@@ -402,7 +414,7 @@ class TestDryRun(RunTest):
         # book holds less than the allocation while every open is still
         # sized at the full per-position amount. Spending cash it does not
         # hold would mean trading on the account's other capital.
-        store.set_state(self.conn, run.UNINVESTED_KEY, "1000")
+        store.set_state(self.conn, store.UNINVESTED_KEY, "1000")
         self.candidate("AAPL", "buy_now", Decimal("100"))
 
         out = run.execute(
@@ -415,7 +427,7 @@ class TestDryRun(RunTest):
         self.assertLogged("insufficient uninvested allocation")
 
     def test_a_run_never_commits_more_cash_than_the_book_holds(self):
-        store.set_state(self.conn, run.UNINVESTED_KEY, "8000")
+        store.set_state(self.conn, store.UNINVESTED_KEY, "8000")
         for symbol in ("AAPL", "AVGO", "COST", "META", "MSFT"):
             self.candidate(symbol, "buy_now", Decimal("100"))
 
@@ -640,7 +652,7 @@ class TestLiveFills(RunTest):
         # Last line of defence: a quantity reported by the broker is not
         # bounded by anything the run decided, so the solvency invariant is
         # checked on the finished book.
-        store.set_state(self.conn, run.UNINVESTED_KEY, "2000")
+        store.set_state(self.conn, store.UNINVESTED_KEY, "2000")
         self.candidate("AAPL", "buy_now", Decimal("100"))
         self.world.order_result = OrderResult(True, "1", 50, "")  # 50, not the 20 ordered
 
@@ -653,7 +665,7 @@ class TestLiveFills(RunTest):
         self.assertLogged("negative uninvested cash")
 
     def test_a_book_already_carrying_negative_cash_halts(self):
-        store.set_state(self.conn, run.UNINVESTED_KEY, "-500")
+        store.set_state(self.conn, store.UNINVESTED_KEY, "-500")
 
         out = run.execute(self.deps(place_order=exploding), self.cfg(), TODAY)
 
@@ -677,6 +689,28 @@ class TestLiveFills(RunTest):
 
         self.assertEqual(out.status, "degraded")
         self.assertEqual(self.held_symbols_in_db(), ())
+
+
+class TestBookPersistence(RunTest):
+    def test_a_failed_cash_write_leaves_yesterdays_whole_book_intact(self):
+        # Finding 1. Two commits would leave MSFT durable beside the old
+        # 8000 cash figure: equity overstated by 2000, in the opposite
+        # direction from the solvency invariant so the negative-cash guard
+        # cannot see it, and invisible to reconciliation because the
+        # positions themselves are right.
+        self.hold("AAPL", 10, Decimal("200"), uninvested=Decimal("8000"))
+        self.world.prices["AAPL"] = Decimal("200")
+        self.candidate("MSFT", "buy_now", Decimal("200"))
+        failing = FailingConnection(
+            self.conn, fail_on_state_key(store.UNINVESTED_KEY)
+        )
+
+        out = run.execute(self.deps(conn=failing), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.held_symbols_in_db(), ("AAPL",))
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 10)
+        self.assertEqual(self.uninvested_in_db(), Decimal("8000"))
 
 
 class TestLogging(RunTest):

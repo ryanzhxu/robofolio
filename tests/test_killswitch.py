@@ -1,13 +1,16 @@
+import sqlite3
 import unittest
 from decimal import Decimal
 
 from runner import killswitch, store
+from tests.support import FailingConnection, fail_on_state_key
 
 
-def fresh_conn():
-    conn = store.connect(":memory:")
-    store.init_schema(conn)
-    return conn
+class ConnTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = store.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        store.init_schema(self.conn)
 
 
 class TestDrawdown(unittest.TestCase):
@@ -22,35 +25,47 @@ class TestDrawdown(unittest.TestCase):
         self.assertFalse(killswitch.should_halt(Decimal("9000.01"), Decimal("10000"), Decimal("0.10")))
 
 
-class TestHalt(unittest.TestCase):
+class TestHalt(ConnTest):
     def test_halt_is_sticky_across_reads(self):
-        conn = fresh_conn()
-        self.assertFalse(killswitch.is_halted(conn))
-        killswitch.trip(conn, "drawdown 10.4%")
-        self.assertTrue(killswitch.is_halted(conn))
+        self.assertFalse(killswitch.is_halted(self.conn))
+        killswitch.trip(self.conn, "drawdown 10.4%")
+        self.assertTrue(killswitch.is_halted(self.conn))
+
+    def test_trip_records_the_reason_alongside_the_flag(self):
+        killswitch.trip(self.conn, "drawdown 10.4%")
+        self.assertEqual(store.get_state(self.conn, "halt_reason"), "drawdown 10.4%")
+
+    def test_a_failed_reason_write_leaves_no_half_written_halt(self):
+        # One transaction: a halt with no recorded reason gives an
+        # operator nothing to investigate before clearing it.
+        failing = FailingConnection(self.conn, fail_on_state_key("halt_reason"))
+
+        with self.assertRaises(sqlite3.OperationalError):
+            killswitch.trip(failing, "drawdown 10.4%")
+
+        self.assertIsNone(store.get_state(self.conn, "halt_flag"))
+        self.assertIsNone(store.get_state(self.conn, "halt_reason"))
 
     def test_is_halted_fails_closed_on_unreadable_state(self):
         # Review Focus #4
-        conn = fresh_conn()
-        conn.close()  # any read now raises
-        self.assertTrue(killswitch.is_halted(conn))
+        self.conn.close()  # any read now raises
+        self.assertTrue(killswitch.is_halted(self.conn))
 
     def test_is_halted_fails_closed_on_uninitialized_schema(self):
         # Second failure mode beyond a closed connection: a connection whose
         # schema was never initialized, so the state table does not exist.
         conn = store.connect(":memory:")
+        self.addCleanup(conn.close)
         self.assertTrue(killswitch.is_halted(conn))
 
 
-class TestHighWaterMark(unittest.TestCase):
+class TestHighWaterMark(ConnTest):
     def test_high_water_mark_ratchets_up_only(self):
-        conn = fresh_conn()
-        self.assertEqual(killswitch.update_high_water_mark(conn, Decimal("10500")), Decimal("10500"))
-        self.assertEqual(killswitch.update_high_water_mark(conn, Decimal("10200")), Decimal("10500"))
+        self.assertEqual(killswitch.update_high_water_mark(self.conn, Decimal("10500")), Decimal("10500"))
+        self.assertEqual(killswitch.update_high_water_mark(self.conn, Decimal("10200")), Decimal("10500"))
 
     def test_read_high_water_mark_returns_default_when_unset(self):
-        conn = fresh_conn()
-        self.assertEqual(killswitch.read_high_water_mark(conn, Decimal("10000")), Decimal("10000"))
+        self.assertEqual(killswitch.read_high_water_mark(self.conn, Decimal("10000")), Decimal("10000"))
 
 
 if __name__ == "__main__":

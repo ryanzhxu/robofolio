@@ -73,10 +73,6 @@ from runner.config import Config, load_config
 SCREEN_UNIVERSE = "SP500"
 SCREEN_LIMIT = 20
 
-# The state key holding the strategy's uninvested cash. The positions table
-# holds the rest of the book.
-UNINVESTED_KEY = "uninvested"
-
 # Paper fills are recorded without commission: the submission response does
 # not report one, and inventing a number would make the book wrong in a way
 # that looks precise. Flagged with the optimistic-fill caveat.
@@ -148,13 +144,16 @@ def load_book(conn: sqlite3.Connection, cfg: Config) -> Book:
         )
         for symbol, quantity, entry_price, invalidation, opened_at in store.load_positions(conn)
     )
-    stored_cash = store.get_state(conn, UNINVESTED_KEY)
+    stored_cash = store.get_state(conn, store.UNINVESTED_KEY)
     uninvested = Decimal(stored_cash) if stored_cash is not None else cfg.allocation_usd
     return Book(uninvested=uninvested, positions=positions)
 
 
 def save_book(conn: sqlite3.Connection, bk: Book) -> None:
-    store.save_positions(
+    """Persist cash and positions together. `store.save_book` is one
+    transaction, so a death mid-write leaves the previous book intact
+    rather than new positions beside the old, pre-trade cash figure."""
+    store.save_book(
         conn,
         [
             (
@@ -166,8 +165,8 @@ def save_book(conn: sqlite3.Connection, bk: Book) -> None:
             )
             for p in bk.positions
         ],
+        str(bk.uninvested),
     )
-    store.set_state(conn, UNINVESTED_KEY, str(bk.uninvested))
 
 
 def execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:

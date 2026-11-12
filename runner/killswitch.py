@@ -40,9 +40,15 @@ def is_halted(conn: sqlite3.Connection) -> bool:
 
 
 def trip(conn: sqlite3.Connection, reason: str) -> None:
-    """Set the halt flag permanently. Nothing in this codebase clears it."""
-    store.set_state(conn, _HALT_FLAG_KEY, "1")
-    store.set_state(conn, _HALT_REASON_KEY, reason)
+    """Set the halt flag permanently. Nothing in this codebase clears it.
+
+    The flag and its reason are one fact and are written in one
+    transaction. Two commits would be fail-safe -- a death between them
+    leaves the strategy halted with no recorded reason -- but an operator
+    facing a halt with no reason has nothing to investigate before
+    clearing it, which is the one thing the sticky halt exists to force.
+    """
+    store.set_state_many(conn, ((_HALT_FLAG_KEY, "1"), (_HALT_REASON_KEY, reason)))
 
 
 def read_high_water_mark(conn: sqlite3.Connection, default: Decimal) -> Decimal:
