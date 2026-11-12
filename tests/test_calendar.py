@@ -25,12 +25,23 @@ class TestTradingCalendar(unittest.TestCase):
     def test_now_et_is_eastern(self):
         self.assertEqual(calendar.now_et().tzinfo.key, "America/New_York")
 
-    def test_new_years_day_shift_crosses_into_prior_year(self):
-        # 2028-01-01 is a Saturday, observed the preceding Friday, which is
-        # December 31, 2027 -- a date in the *previous* year from the
-        # holiday's nominal year. Market must still be closed that day.
-        self.assertFalse(calendar.is_trading_day(date(2027, 12, 31)))
-        self.assertTrue(calendar.is_trading_day(date(2027, 12, 30)))
+    def test_december_31_stays_open_when_new_years_day_is_a_saturday(self):
+        # NYSE Rule 7.2 closes the Exchange on the Friday before a
+        # Saturday holiday *unless* unusual business conditions exist,
+        # "such as the ending of a monthly or yearly accounting period".
+        # The Friday before a Saturday January 1 is always December 31, so
+        # the market trades. Verified historically: 2022-01-01 was a
+        # Saturday and the NYSE was open on Friday 2021-12-31.
+        self.assertTrue(calendar.is_trading_day(date(2027, 12, 31)))  # 2028-01-01 is a Sat
+        self.assertTrue(calendar.is_trading_day(date(2032, 12, 31)))  # 2033-01-01 is a Sat
+        self.assertTrue(calendar.is_trading_day(date(2021, 12, 31)))  # the observed case
+
+    def test_new_years_day_on_a_sunday_is_observed_on_the_monday(self):
+        # 2023-01-01 was a Sunday; the market was closed Monday the 2nd.
+        self.assertFalse(calendar.is_trading_day(date(2023, 1, 2)))
+
+    def test_new_years_day_on_a_weekday_is_closed(self):
+        self.assertFalse(calendar.is_trading_day(date(2027, 1, 1)))  # a Friday
 
 
 if __name__ == "__main__":

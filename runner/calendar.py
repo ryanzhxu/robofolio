@@ -15,6 +15,15 @@ it for its fixed-date holidays. Good Friday is a market holiday but not a
 federal holiday, so it is never shifted -- it closes the market only on
 the Friday it actually falls on.
 
+New Year's Day is the one exception to the Saturday shift. NYSE Rule 7.2
+closes the Exchange on the preceding Friday *unless* unusual business
+conditions exist, "such as the ending of a monthly or yearly accounting
+period" -- and the Friday before a Saturday January 1 is always December
+31, the end of the yearly accounting period. So the market stays **open**
+that day: verified against 2021-12-31, a Friday the market traded with
+January 1, 2022 falling on the Saturday after. A Sunday January 1 still
+shifts to the Monday, as in 2023.
+
 Juneteenth only became a market holiday in 2022, but this runner only ever
 asks about present and future dates, so it is handled unconditionally here
 rather than gated behind a year check -- simpler, and the gate would never
@@ -88,10 +97,25 @@ def _easter(year: int) -> datetime.date:
     return datetime.date(year, month, day)
 
 
+def _observed_new_year(year: int) -> datetime.date | None:
+    """New Year's Day as the market observes it, or None if it isn't.
+
+    Unlike every other fixed-date holiday here, a Saturday January 1 does
+    *not* shift back to the preceding Friday: that Friday is December 31,
+    the end of the yearly accounting period, which NYSE Rule 7.2 treats as
+    an unusual business condition that keeps the Exchange open. January 1
+    is then a weekend day and `is_trading_day` already rejects it, so the
+    year observes no New Year's Day holiday at all.
+    """
+    new_year = datetime.date(year, 1, 1)
+    if new_year.weekday() == 5:  # Saturday
+        return None
+    return _observed(new_year)
+
+
 def _market_holidays(year: int) -> set[datetime.date]:
     """All US market holidays observed in `year`."""
     holidays = {
-        _observed(datetime.date(year, 1, 1)),  # New Year's Day
         _nth_weekday_of_month(year, 1, 0, 3),  # MLK Day: 3rd Monday of January
         _nth_weekday_of_month(year, 2, 0, 3),  # Presidents Day: 3rd Monday of February
         _easter(year) - datetime.timedelta(days=2),  # Good Friday, not shifted
@@ -102,12 +126,9 @@ def _market_holidays(year: int) -> set[datetime.date]:
         _nth_weekday_of_month(year, 11, 3, 4),  # Thanksgiving: 4th Thursday of November
         _observed(datetime.date(year, 12, 25)),  # Christmas
     }
-    # New Year's Day of the *next* year, when it falls on a Saturday, is
-    # observed on the preceding Friday -- which is December 31 of this
-    # year. Fold it in here so a same-year holiday lookup still catches it.
-    next_new_year_observed = _observed(datetime.date(year + 1, 1, 1))
-    if next_new_year_observed.year == year:
-        holidays.add(next_new_year_observed)
+    new_year = _observed_new_year(year)
+    if new_year is not None:
+        holidays.add(new_year)
     return holidays
 
 
