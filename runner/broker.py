@@ -20,7 +20,7 @@ assuming the gateway accepted the order.
 """
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 from runner import http
@@ -95,14 +95,34 @@ def resolve_conid(
     return int(first["conid"])
 
 
+# IBKR decorates field 31 with a single-letter status prefix instead of
+# returning a bare number: "C355.63" when the value is a closing price,
+# "H..." when the contract is halted. Observed live on DUR349510 outside
+# trading hours. Decimal("C355.63") raises, so without stripping the prefix
+# the price is silently discarded and the caller falls back -- which is
+# indistinguishable from having no market-data entitlement at all, and is
+# exactly how this was misdiagnosed. The number itself is a real price.
+_PRICE_STATUS_PREFIXES = "CH"
+
+
+def _parse_price(value: Any) -> Decimal | None:
+    """Field 31 as a Decimal, tolerating IBKR's status prefix. None if unusable."""
+    if value is None:
+        return None
+    text = str(value).strip().lstrip(_PRICE_STATUS_PREFIXES)
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
 def _last_price(body: Any) -> Decimal | None:
     if not isinstance(body, list) or not body:
         return None
     row = body[0]
     if not isinstance(row, dict):
         return None
-    value = row.get("31")
-    return None if value is None else Decimal(str(value))
+    return _parse_price(row.get("31"))
 
 
 def quote(base: str, conid: int, *, getter: Callable[..., Any] = http.get_json) -> Decimal | None:

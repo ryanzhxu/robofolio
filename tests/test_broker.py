@@ -179,3 +179,40 @@ class TestPlaceLimitOrder(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPriceStatusPrefix(unittest.TestCase):
+    """Field 31 arrives decorated: "C355.63" for a close, "H..." when halted.
+
+    Observed live on DUR349510 outside trading hours. Before this,
+    Decimal("C355.63") raised and the price was silently dropped, which
+    looked identical to having no market-data entitlement.
+    """
+
+    def test_a_closing_price_prefix_is_stripped(self):
+        self.assertEqual(
+            broker.quote("u", 265598, getter=lambda *a, **k: [{"31": "C355.63"}]),
+            Decimal("355.63"),
+        )
+
+    def test_a_halted_prefix_is_stripped(self):
+        self.assertEqual(
+            broker.quote("u", 265598, getter=lambda *a, **k: [{"31": "H42.50"}]),
+            Decimal("42.50"),
+        )
+
+    def test_a_bare_number_still_parses(self):
+        self.assertEqual(
+            broker.quote("u", 265598, getter=lambda *a, **k: [{"31": "354.70"}]),
+            Decimal("354.70"),
+        )
+
+    def test_a_genuinely_unparseable_value_is_none_not_an_exception(self):
+        self.assertIsNone(broker.quote("u", 265598, getter=lambda *a, **k: [{"31": "n/a"}]))
+
+    def test_an_empty_value_is_none(self):
+        self.assertIsNone(broker.quote("u", 265598, getter=lambda *a, **k: [{"31": ""}]))
+
+    def test_the_prefix_is_not_stripped_from_the_middle_of_a_number(self):
+        # lstrip only removes leading characters; a stray C inside is unusable.
+        self.assertIsNone(broker.quote("u", 265598, getter=lambda *a, **k: [{"31": "35C5.63"}]))
