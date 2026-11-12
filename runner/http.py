@@ -2,22 +2,48 @@
 
 Transport only: no retries, no caching, no auth. Callers pass plain dicts
 in and get plain parsed JSON back.
+
+TLS verification is chosen per URL, and the split matters. The Client
+Portal broker gateway (consumed by runner/broker.py) serves
+https://localhost:5000 with a self-signed certificate, so verification
+cannot succeed against it; that connection never leaves the host, so
+there is nothing on the wire for an attacker to sit on. Every other call
+-- notably runner/signals.py reaching the deployed Worker across the
+public internet -- gets the default verifying context. Those responses
+are the *only* inputs to a system that places orders with no human
+watching, so an unverified public call would hand an active
+man-in-the-middle the whole decision path. The allocation guard would
+still bound the money, but not what the strategy does.
+
+So: unverified for loopback, verified for everything else. Do not widen
+the loopback case.
 """
 
 import json
 import ssl
+import urllib.parse
 import urllib.request
 from typing import Any
 
-# The Client Portal broker gateway (consumed by runner/broker.py) serves
-# https://localhost:5000 with a self-signed certificate. Disabling TLS
-# verification is safe specifically because that connection is to loopback
-# on the same host -- do not "fix" this by re-enabling verification.
+_VERIFIED_CONTEXT = ssl.create_default_context()
 _UNVERIFIED_CONTEXT = ssl._create_unverified_context()
+
+# Hostnames that cannot leave the box. `urlsplit().hostname` lowercases
+# and strips the brackets from an IPv6 literal, so "::1" is the form seen
+# here for https://[::1]:5000.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _context(url: str) -> ssl.SSLContext:
+    """The TLS context for `url`: unverified only for a loopback host."""
+    host = urllib.parse.urlsplit(url).hostname
+    if host in _LOOPBACK_HOSTS:
+        return _UNVERIFIED_CONTEXT
+    return _VERIFIED_CONTEXT
 
 
 def get_json(url: str, timeout: int = 15) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout, context=_UNVERIFIED_CONTEXT) as response:
+    with urllib.request.urlopen(url, timeout=timeout, context=_context(url)) as response:
         return json.loads(response.read())
 
 
@@ -28,5 +54,5 @@ def post_json(url: str, payload: dict, timeout: int = 15) -> Any:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout, context=_UNVERIFIED_CONTEXT) as response:
+    with urllib.request.urlopen(request, timeout=timeout, context=_context(url)) as response:
         return json.loads(response.read())
