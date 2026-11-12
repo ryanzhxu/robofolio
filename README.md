@@ -112,7 +112,33 @@ Do not flip this switch until:
 - The dry-run's decision log has actually been read, over enough days to
   judge whether the strategy's choices look sane (a human judgement call,
   not a fixed timer).
-- `broker.live_positions`' field names are confirmed (see caveat 3 below).
+- `broker.live_positions`' field names are confirmed (see caveat 4 below).
+- **`broker.resolve_conid` is confirmed against the whole universe.** It
+  takes the *first* `/iserver/secdef/search` hit with no `secType`,
+  currency or exchange filter. The universe contains **`BRK-B`**, whose
+  IBKR symbol is `BRK B` — a space, not a hyphen — so the search may miss
+  it entirely or return a contract that is not the US common stock. Walk
+  all twenty names and check each resolved conid is the US-listed equity
+  before any of them can be ordered.
+- **Limit prices are confirmed to satisfy the minimum tick.** The limit is
+  sent verbatim as `str(limit_price)` with no rounding, so a price
+  carrying more than two decimals — which an `/entry.current_price` or an
+  IBKR snapshot can — will be rejected by IBKR. The rejection is fail-safe
+  (`order_rejected`, and the run degrades) so this is a gate item rather
+  than a bug, but a live run that rejects every order is a wasted day.
+- **Per-run account NAV logging is implemented** — the design's
+  independent sanity reference, not built yet. In dry-run NAV cannot move,
+  so it would add nothing. Once real orders flow it is the only cross-check on the
+  book that does not come from the book itself — and a book that has
+  drifted from reality is exactly the class of fault it would surface.
+  NAV must stay a logged observation and never an input to a decision;
+  the design's "Measuring strategy equity" section says why.
+- **The mismatch-halt signal is understood to be weak for the first live
+  runs.** The broker is authoritative on fill quantity, so the first runs
+  *adopt* whatever quantities the broker reports rather than flagging a
+  divergence from what was ordered. Position reconciliation only starts
+  catching real drift once the book has a history of agreeing with the
+  broker.
 
 ### Clearing a tripped halt
 
@@ -142,8 +168,17 @@ has done that, not to be cleared reflexively so the runner can resume.
    yesterday's close often does not fill. So a fully-invested book takes
    **two runs** to rotate — sell today, buy next run — by design; the
    alternative considered and rejected was funding opens from the
-   account's unallocated capital.
-3. **`broker.live_positions`' field names are unverified.** The endpoint
+   account's unallocated capital. The cost is a systematic re-entry lag:
+   the strategy is always slower to take a new position after an exit than
+   a same-day-rotation strategy would be, and that will show up in the
+   results as a performance drag rather than as a signal quality finding.
+3. **Commissions are modelled as zero** (`COMMISSION` in `runner/run.py`).
+   The submission response reports none and inventing a number would make
+   the book wrong in a way that looks precise. The bias is
+   **optimistic**: equity is overstated by the commissions never charged,
+   which understates losses — the direction that matters, because it is
+   the direction that delays the kill switch.
+4. **`broker.live_positions`' field names are unverified.** The endpoint
    path (`/portfolio/{account_id}/positions/0`) is confirmed reachable,
    but no open position has ever existed on either paper account to
    confirm that its rows actually use `ticker` and `position` as field
