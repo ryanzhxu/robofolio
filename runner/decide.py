@@ -49,8 +49,26 @@ def assess_set(held: Iterable[str], screened: Iterable[str]) -> list[str]:
     A held symbol that has fallen out of today's screen still needs an
     `avoid`/hold decision, so it stays in the set even though the screener
     no longer surfaces it.
+
+    **The order is load-bearing, not cosmetic.** The screener returns its
+    results ranked by `opportunity_score`, and with 20 candidates against a
+    5-position cap either the cap or the settled-cash guard binds on
+    essentially every active day -- so the order of this list is what
+    decides which opens actually get taken. Sorting it would replace the
+    designed selection rule with one based on how a ticker is spelled, and
+    the dry-run would then be measuring a different strategy than the one
+    described. Screened names therefore keep the order the screener
+    returned them in.
+
+    Held names absent from today's screen have no rank and come first.
+    They can only ever produce an exit, which neither consumes cash nor
+    competes for a slot, so leading with them changes no outcome and keeps
+    an exit from being buried below twenty ranked candidates in the log.
     """
-    return sorted(set(held) | set(screened))
+    screened_order = list(dict.fromkeys(screened))
+    on_screen = set(screened_order)
+    unranked_holdings = [s for s in dict.fromkeys(held) if s not in on_screen]
+    return unranked_holdings + screened_order
 
 
 def size_position(per_position_usd: Decimal, price: Decimal) -> int:

@@ -228,6 +228,11 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     deps.log(f"screened {len(screened)} candidates: {', '.join(screened) or 'none'}")
 
     symbols = decide.assess_set(book.held_symbols(bk), screened)
+    # The screener's rank, kept so the decision log can show which names
+    # the day preferred. The cap and the cash guard bind in `symbols`
+    # order, so without this a reader cannot tell a deliberate ranking
+    # from an accident of iteration.
+    ranks = {symbol: position for position, symbol in enumerate(screened, start=1)}
     entries: dict[str, signals.EntrySignal] = {}
     prices: dict[str, Decimal] = {}
     for symbol in symbols:
@@ -277,7 +282,7 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     # 8. Decide, then place. Decisions are made against a projection of the
     #    book so the position cap and "already held" hold within one run;
     #    the real book only moves on a fill.
-    actions = _decide_all(deps, cfg, bk, entries, prices, symbols, today)
+    actions = _decide_all(deps, cfg, bk, entries, prices, symbols, ranks, today)
     return _place_actions(deps, cfg, bk, entries, actions, today)
 
 
@@ -328,6 +333,20 @@ def _resolve_price(deps: Deps, signal: signals.EntrySignal) -> tuple[Decimal | N
     return None, "no price available"
 
 
+def _rank_label(symbol: str, ranks: dict[str, int]) -> str:
+    """How today's screen ranked `symbol`, for the decision log.
+
+    There are four times as many candidates as the position cap allows, so
+    a log that does not say which names were preferred cannot be used to
+    reconstruct why a day opened what it opened -- and reconstructable
+    decisions are the experiment's actual output.
+    """
+    rank = ranks.get(symbol)
+    if rank is None:
+        return "held, not in today's screen"
+    return f"screen rank {rank}/{len(ranks)}"
+
+
 def _decide_all(
     deps: Deps,
     cfg: Config,
@@ -335,9 +354,15 @@ def _decide_all(
     entries: dict[str, signals.EntrySignal],
     prices: dict[str, Decimal],
     symbols: list[str],
+    ranks: dict[str, int],
     today: datetime.date,
 ) -> list[decide.Action]:
-    """Every decision for the day, logged, in symbol order.
+    """Every decision for the day, logged, in `assess_set` order.
+
+    That order is the screener's ranking, and it is the order the cap and
+    the cash guard bind in -- so it is what decides which opens get taken
+    on a day with more candidates than capacity. Each decision records the
+    rank it was considered at.
 
     Two separate things are carried forward, and keeping them separate is
     the point.
@@ -378,10 +403,11 @@ def _decide_all(
                 action = decide.Action(symbol, "none", 0, None, reason)
             else:
                 available -= cost
-        _record(deps, today, symbol, signal.assessment, action.kind, action.reason)
+        detail = f"{_rank_label(symbol, ranks)}: {action.reason}"
+        _record(deps, today, symbol, signal.assessment, action.kind, detail)
         if action.kind == "none":
             continue
-        deps.log(f"{symbol}: {action.kind} {action.quantity} @ {action.limit_price} -- {action.reason}")
+        deps.log(f"{symbol}: {action.kind} {action.quantity} @ {action.limit_price} -- {detail}")
         projected = _apply_fill(projected, action, action.quantity, signal.invalidation_level, opened_at)
         actions.append(action)
     return actions

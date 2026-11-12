@@ -245,6 +245,19 @@ class RunTest(unittest.TestCase):
         rows = self.conn.execute("SELECT symbol FROM decisions").fetchall()
         return {row[0] for row in rows}
 
+    def logged_detail(self, symbol) -> str:
+        """The decision-stage detail for `symbol`.
+
+        A symbol that was acted on also has a later `*:submitted` or
+        `*:simulated` row; this returns the row from the decision itself.
+        """
+        rows = self.conn.execute(
+            "SELECT detail FROM decisions WHERE symbol = ? AND action NOT LIKE '%:%'",
+            (symbol,),
+        ).fetchall()
+        self.assertEqual(len(rows), 1, f"expected one decision row for {symbol}")
+        return rows[0][0]
+
     def assertLogged(self, fragment):
         self.assertTrue(
             any(fragment in line for line in self.logs),
@@ -689,6 +702,44 @@ class TestLiveFills(RunTest):
 
         self.assertEqual(out.status, "degraded")
         self.assertEqual(self.held_symbols_in_db(), ())
+
+
+class TestCandidateRanking(RunTest):
+    RANKED = ["NVDA", "GOOGL", "XOM", "META", "MSFT", "MRK", "UNH", "JPM", "AAPL", "AVGO"]
+
+    def rank_all_buyable(self):
+        for symbol in self.RANKED:
+            self.candidate(symbol, "buy_now", Decimal("100"))
+
+    def test_the_cap_takes_the_top_ranked_names_not_the_alphabetical_ones(self):
+        # Finding 4. 10 candidates, 5 slots, 2000 each against a 10000
+        # allocation: the cap and the cash guard both bind, so the order
+        # of the assessed set is the selection rule. Alphabetical order
+        # would have taken AAPL, AVGO, GOOGL, JPM and META.
+        self.rank_all_buyable()
+
+        out = run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(
+            set(self.held_symbols_in_db()), {"NVDA", "GOOGL", "XOM", "META", "MSFT"}
+        )
+
+    def test_each_decision_records_the_rank_it_was_considered_at(self):
+        self.rank_all_buyable()
+
+        run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertIn("screen rank 1/10", self.logged_detail("NVDA"))
+        self.assertIn("screen rank 10/10", self.logged_detail("AVGO"))
+
+    def test_a_holding_that_left_the_screen_is_logged_as_unranked(self):
+        self.hold("KO", 10, Decimal("50"), uninvested=Decimal("9500"))
+        self.candidate("NVDA", "buy_now", Decimal("100"))
+
+        run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertIn("held, not in today's screen", self.logged_detail("KO"))
 
 
 class TestBookPersistence(RunTest):

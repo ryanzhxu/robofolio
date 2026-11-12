@@ -63,10 +63,32 @@ def book_with_n_positions(n: int) -> book.Book:
 
 class TestAssessSet(unittest.TestCase):
     def test_assess_set_is_held_union_screened_without_duplicates(self):
-        self.assertEqual(sorted(decide.assess_set(["AAPL"], ["AAPL", "MSFT"])), ["AAPL", "MSFT"])
+        self.assertEqual(decide.assess_set(["AAPL"], ["AAPL", "MSFT"]), ["AAPL", "MSFT"])
 
     def test_assess_set_keeps_held_names_that_left_the_screen(self):
         self.assertIn("XOM", decide.assess_set(["XOM"], ["AAPL"]))
+
+    def test_assess_set_preserves_the_screeners_rank_order(self):
+        # Sorting would replace selection by opportunity_score with
+        # selection by ticker spelling, and the cap binds on nearly every
+        # active day, so this decides which opens get taken.
+        ranked = ["NVDA", "GOOGL", "XOM", "META", "MSFT", "MRK", "UNH", "JPM", "AAPL", "AVGO"]
+        self.assertEqual(decide.assess_set([], ranked), ranked)
+
+    def test_assess_set_puts_unranked_holdings_before_the_ranked_candidates(self):
+        self.assertEqual(
+            decide.assess_set(["XOM", "KO"], ["NVDA", "AAPL"]),
+            ["XOM", "KO", "NVDA", "AAPL"],
+        )
+
+    def test_assess_set_does_not_duplicate_a_held_name_that_is_also_screened(self):
+        self.assertEqual(
+            decide.assess_set(["AAPL", "XOM"], ["NVDA", "AAPL"]),
+            ["XOM", "NVDA", "AAPL"],
+        )
+
+    def test_assess_set_drops_a_repeated_screener_row(self):
+        self.assertEqual(decide.assess_set([], ["NVDA", "AAPL", "NVDA"]), ["NVDA", "AAPL"])
 
 
 class TestSizePosition(unittest.TestCase):
