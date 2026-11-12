@@ -362,6 +362,7 @@ class TestLivePreflight(RunTest):
         # In dry-run the broker holds nothing by definition, so comparing
         # against it would halt on day two.
         self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"))
+        self.world.screen.append("AAPL")  # a working screen, so the day is not degraded
         self.world.positions = {}
 
         out = run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
@@ -372,6 +373,7 @@ class TestLivePreflight(RunTest):
 
     def test_matching_live_positions_proceed(self):
         self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"))
+        self.world.screen.append("AAPL")
 
         out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
 
@@ -450,7 +452,21 @@ class TestDryRun(RunTest):
         self.assertEqual(self.uninvested_in_db(), Decimal("0"))
 
     def test_unrecognised_assessment_never_trades(self):
+        # It is also the only assessment on offer, so the day could not
+        # have acted at all and reports `degraded` rather than `ok`.
         self.candidate("AAPL", "sell_everything_now", Decimal("100"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(out.actions_taken, 0)
+        self.assertEqual(self.held_symbols_in_db(), ())
+
+    def test_one_unrecognised_assessment_among_valid_ones_stays_ok(self):
+        self.candidate("AAPL", "sell_everything_now", Decimal("100"))
+        self.candidate("MSFT", "wait_for_pullback", Decimal("100"))
 
         out = run.execute(
             self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
@@ -458,7 +474,6 @@ class TestDryRun(RunTest):
 
         self.assertEqual(out.status, "ok")
         self.assertEqual(out.actions_taken, 0)
-        self.assertEqual(self.held_symbols_in_db(), ())
 
 
 class TestPricing(RunTest):
@@ -702,6 +717,59 @@ class TestLiveFills(RunTest):
 
         self.assertEqual(out.status, "degraded")
         self.assertEqual(self.held_symbols_in_db(), ())
+
+
+class TestSignalHealth(RunTest):
+    """Finding 5. Both clients tolerate a response that changed shape, which
+    is right at the parsing layer -- but a run that could not have acted at
+    all must not send a success ping. Weeks of green checks while the
+    strategy is structurally incapable of acting is the one silent failure
+    the dead-man's switch cannot see, because the runner is running."""
+
+    def test_an_empty_screen_degrades_rather_than_reporting_success(self):
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "degraded")
+        self.assertIn("zero candidates", out.detail)
+        self.assertLogged("SIGNALS UNUSABLE")
+
+    def test_no_recognised_assessment_anywhere_degrades(self):
+        for symbol in ("NVDA", "AAPL", "MSFT"):
+            self.candidate(symbol, "", Decimal("100"))  # fetch_entry's fallback
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "degraded")
+        self.assertIn("recognised entry assessment", out.detail)
+
+    def test_a_quiet_day_of_valid_assessments_is_still_ok(self):
+        # The legitimate quiet day: every symbol answered, nothing acted
+        # on. A run that trades nothing and logs why is a successful run.
+        for symbol in ("NVDA", "AAPL", "MSFT"):
+            self.candidate(symbol, "wait_for_pullback", Decimal("100"))
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=True), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(out.actions_taken, 0)
+
+    def test_an_empty_screen_still_marks_held_positions_and_checks_drawdown(self):
+        # The degradation must not short-circuit the kill switch: the
+        # screener going quiet is not a reason to stop measuring drawdown.
+        self.hold("AAPL", 50, Decimal("200"), uninvested=Decimal("0"))
+        self.world.prices["AAPL"] = Decimal("100")  # 10000 -> 5000
+        store.set_state(self.conn, "high_water_mark", "10000")
+
+        out = run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(out.status, "halted")
+        self.assertTrue(killswitch.is_halted(self.conn))
 
 
 class TestCandidateRanking(RunTest):

@@ -10,7 +10,9 @@ can stop at any of them:
                             -> halted
 5. live only: broker positions disagree with the believed book
                             -> halted
-6. screen, assess held u screened, resolve a price per symbol
+6. screen, assess held u screened, resolve a price per symbol. A day that
+   could not have acted at all -- zero screener candidates, or not one
+   recognised assessment -- is `degraded`, not `ok`
 7. equity -> high-water mark -> drawdown. A breach trips the halt *first*,
    then best-effort flattens, then stops.
 8. per action: re-check the halt flag, place (live) or simulate (dry-run)
@@ -248,6 +250,20 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
             prices[symbol] = price
         deps.log(f"{symbol}: {entries[symbol].assessment}, price {price} from {source}")
 
+    # 6a. Could this day have acted at all? Both clients tolerate a
+    #     response that changed shape -- `fetch_screen` returns [] for an
+    #     unrecognised body and `fetch_entry` yields assessment "" -- which
+    #     is right at the parsing layer but, left alone here, produces a
+    #     green success ping every day while the strategy is structurally
+    #     incapable of acting. That is the one silent-failure mode the
+    #     dead-man's switch cannot see, because the runner is running.
+    #
+    #     A day where every symbol returns a *valid* assessment that
+    #     happens not to act is a normal quiet day and stays `ok`.
+    signal_health = _signal_health(screened, [entries[s].assessment for s in symbols])
+    if signal_health is not None:
+        deps.log(f"SIGNALS UNUSABLE: {signal_health}")
+
     # 7. Equity, high-water mark, drawdown. Any failure here means the kill
     #    switch has no input, so the run stops without trading.
     try:
@@ -283,7 +299,29 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     #    book so the position cap and "already held" hold within one run;
     #    the real book only moves on a fill.
     actions = _decide_all(deps, cfg, bk, entries, prices, symbols, ranks, today)
-    return _place_actions(deps, cfg, bk, entries, actions, today)
+    return _place_actions(deps, cfg, bk, entries, actions, today, signal_health)
+
+
+def _signal_health(screened: list[str], assessments: list[str]) -> str | None:
+    """Why today's signals were unusable, or None if they were usable.
+
+    Checked after the entries are fetched rather than before, so the kill
+    switch still gets its equity reading and a held position is still
+    marked to market on a day the screener has gone quiet.
+    """
+    if not screened:
+        return (
+            "the screener returned zero candidates, so no new position could be "
+            "considered today; this universe returns exactly 20 names, so an empty "
+            "result means the /screen/opportunities response changed shape"
+        )
+    if not any(a in signals.KNOWN_ASSESSMENTS for a in assessments):
+        return (
+            f"not one of the {len(assessments)} assessed symbol(s) returned a "
+            "recognised entry assessment, so no decision was possible; check the "
+            "/entry response's entry_assessment field"
+        )
+    return None
 
 
 def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOutcome | None:
@@ -437,8 +475,14 @@ def _place_actions(
     entries: dict[str, signals.EntrySignal],
     actions: list[decide.Action],
     today: datetime.date,
+    signal_health: str | None,
 ) -> RunOutcome:
-    """Place or simulate every action, then persist the resulting book."""
+    """Place or simulate every action, then persist the resulting book.
+
+    `signal_health` is a reason the day's signals were unusable, and it
+    downgrades an otherwise clean run to `degraded` -- a day the strategy
+    could not have acted on must not report success to the monitor.
+    """
     opened_at = deps.now().isoformat(timespec="seconds")
     submitted: list[tuple[decide.Action, str]] = []
     held_before = {p.symbol: p.quantity for p in bk.positions}
@@ -526,8 +570,9 @@ def _place_actions(
 
     if halted_mid_run:
         return _stop(deps, today, "halted", "halt flag set mid-run", actions_taken=taken)
-    if errors:
-        return _stop(deps, today, "degraded", "; ".join(errors), actions_taken=taken)
+    reasons = ([signal_health] if signal_health is not None else []) + errors
+    if reasons:
+        return _stop(deps, today, "degraded", "; ".join(reasons), actions_taken=taken)
     return _stop(deps, today, "ok", f"{taken} action(s) executed", actions_taken=taken)
 
 
