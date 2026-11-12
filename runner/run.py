@@ -816,8 +816,14 @@ def main(argv: list[str]) -> int:
         if not cfg.db_path:
             raise RuntimeError("ROBOFOLIO_DB_PATH is not set; refusing to run without durable state")
         conn = store.connect(cfg.db_path)
-        store.init_schema(conn)
-        outcome = execute(_wire(conn, cfg), cfg, resolve_run_date())
+        try:
+            store.init_schema(conn)
+            outcome = execute(_wire(conn, cfg), cfg, resolve_run_date())
+        finally:
+            # Nothing after `execute` touches the database, and process
+            # exit would close it anyway -- but closing it explicitly
+            # keeps the test suite's output free of a finalizer warning.
+            conn.close()
     except Exception as exc:
         _stdout_log(f"run aborted before trading: {exc!r}")
         if cfg is not None:
