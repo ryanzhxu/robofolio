@@ -94,10 +94,7 @@ def live_positions(
     return positions
 
 
-def resolve_conid(
-    base: str, symbol: str, *, poster: Callable[..., Any] = http.post_json
-) -> int | None:
-    """The contract ID for `symbol`, from the first search result, or None."""
+def _search_conid(base: str, symbol: str, poster: Callable[..., Any]) -> int | None:
     body = poster(f"{base}/iserver/secdef/search", {"symbol": symbol})
     if not isinstance(body, list) or not body:
         return None
@@ -105,6 +102,40 @@ def resolve_conid(
     if not isinstance(first, dict) or first.get("conid") is None:
         return None
     return int(first["conid"])
+
+
+def ibkr_symbol(symbol: str) -> str:
+    """`symbol` with a share-class separator spelled the way IBKR spells it.
+
+    IBKR separates a share class with a space where data providers use a
+    hyphen or a dot. Measured against the live gateway: "BRK-B" and "BRK.B"
+    both return {"error": "No symbol found"}, while "BRK B" returns conid
+    72063691, BERKSHIRE HATHAWAY INC-CL B on NYSE.
+
+    BRK-B is in the configured screener universe, so without this the runner
+    could never price or trade it. It failed closed -- no conid means no
+    quote and no order -- but it silently skipped a name the strategy was
+    supposed to consider.
+    """
+    return symbol.replace("-", " ").replace(".", " ")
+
+
+def resolve_conid(
+    base: str, symbol: str, *, poster: Callable[..., Any] = http.post_json
+) -> int | None:
+    """The contract ID for `symbol`, or None.
+
+    Tries the symbol as given, then IBKR's share-class spelling. The original
+    goes first deliberately: it is what the signals feed uses, and rewriting
+    unconditionally would guess at a translation the gateway may not want.
+    """
+    conid = _search_conid(base, symbol, poster)
+    if conid is not None:
+        return conid
+    alternate = ibkr_symbol(symbol)
+    if alternate == symbol:
+        return None
+    return _search_conid(base, alternate, poster)
 
 
 # IBKR decorates field 31 with a single-letter status prefix instead of

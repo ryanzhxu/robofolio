@@ -282,3 +282,61 @@ class TestSnapshotPriming(unittest.TestCase):
 
         self.assertIsNone(broker.quote("u", 265598, getter=getter, sleeper=lambda _: None))
         self.assertEqual(len(calls), 3)
+
+
+class TestShareClassSymbols(unittest.TestCase):
+    """IBKR spells a share class with a space: "BRK B", not "BRK-B".
+
+    Measured against the live gateway: "BRK-B" and "BRK.B" both return
+    {"error": "No symbol found"}; "BRK B" returns conid 72063691. BRK-B is in
+    the configured universe, so without the rewrite the runner silently
+    skipped it -- failing closed, but skipping a name it should consider.
+    """
+
+    def test_a_hyphenated_class_becomes_a_space(self):
+        self.assertEqual(broker.ibkr_symbol("BRK-B"), "BRK B")
+
+    def test_a_dotted_class_becomes_a_space(self):
+        self.assertEqual(broker.ibkr_symbol("BRK.B"), "BRK B")
+
+    def test_a_plain_symbol_is_untouched(self):
+        self.assertEqual(broker.ibkr_symbol("AAPL"), "AAPL")
+
+    def test_the_symbol_as_given_is_tried_first(self):
+        tried = []
+
+        def poster(url, payload, **k):
+            tried.append(payload["symbol"])
+            return [{"conid": 265598}]
+
+        self.assertEqual(broker.resolve_conid("u", "AAPL", poster=poster), 265598)
+        self.assertEqual(tried, ["AAPL"])
+
+    def test_it_falls_back_to_the_ibkr_spelling(self):
+        tried = []
+
+        def poster(url, payload, **k):
+            tried.append(payload["symbol"])
+            if payload["symbol"] == "BRK B":
+                return [{"conid": 72063691}]
+            return {"error": "No symbol found"}
+
+        self.assertEqual(broker.resolve_conid("u", "BRK-B", poster=poster), 72063691)
+        self.assertEqual(tried, ["BRK-B", "BRK B"])
+
+    def test_a_plain_symbol_is_not_searched_twice(self):
+        tried = []
+
+        def poster(url, payload, **k):
+            tried.append(payload["symbol"])
+            return {"error": "No symbol found"}
+
+        self.assertIsNone(broker.resolve_conid("u", "AAPL", poster=poster))
+        self.assertEqual(tried, ["AAPL"])
+
+    def test_an_unknown_symbol_still_returns_none(self):
+        self.assertIsNone(
+            broker.resolve_conid(
+                "u", "NOPE-X", poster=lambda *a, **k: {"error": "No symbol found"}
+            )
+        )
