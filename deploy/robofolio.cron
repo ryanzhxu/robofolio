@@ -1,31 +1,36 @@
 # >>> robofolio managed block >>>
-# robofolio: daily paper trading runner.
+# robofolio: daily paper trading runner, plus diagnostic probes.
 #
-# One line, installed into the box's own user crontab by deploy/install.sh.
-# This file is not itself live -- install.sh copies its content in,
-# verbatim, between these BEGIN/END markers, and uses the same markers to
-# find and replace the block on a re-run (see install.sh for the merge
-# logic). Do not remove either marker line.
+# install.sh copies this file's content in verbatim between the markers and
+# uses them to find and replace the block on a re-run. Do not remove either
+# marker line.
 #
-# Fires at 15:00 UTC. The box's clock is UTC. 15:00 UTC is 10:00 ET during
-# EST (winter); during EDT (summer) it is 11:00 ET instead, because this
-# entry is a fixed UTC time and the box does not observe US DST. That drift
-# only changes *which wall-clock ET hour* the runner fires at -- it never
-# changes *which day* it trades, because the runner recomputes the correct
-# US Eastern calendar date itself from the real clock at run time
-# (runner/calendar.py's resolve_run_date), rather than trusting cron to
-# know what "today" means in ET.
+# Every job is wrapped by deploy/mail_run.sh, which logs the output and
+# emails the same text. Mail is observation only -- a failed send never
+# changes a job's exit status.
 #
-# A plain daily cron with no market-calendar logic is deliberate: on a
-# weekend or holiday the runner still wakes, finds nothing to do, pings
-# healthchecks.io success with that reason, and exits -- see the
-# "Monitoring" section of the design doc. So this entry never needs to
-# skip a day, and a missed ping is always a real alert.
+# Times are UTC; the box's clock is UTC. ET offsets below are EST (UTC-5).
+# Under EDT each fires an hour later in ET. That is harmless here because
+# the runner recomputes the correct ET date itself (resolve_run_date in
+# run.py) rather than trusting cron to know what "today" means in ET.
 #
-# ROBOFOLIO_* configuration and the IBEAM_* gateway secrets live in
-# ~/.env on the box already, outside this file and outside git, so that
-# `crontab -l` never shows a secret value. `set -a` exports every name
-# ~/.env defines (including ones with no "export" keyword) for the
-# duration of this one command only.
-0 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.run --once >> $HOME/robofolio/runner.log 2>&1
+# ROBOFOLIO_* configuration and the IBEAM_* gateway secrets live in ~/.env,
+# outside this file and outside git, so `crontab -l` never shows a secret.
+# `set -a` exports every name ~/.env defines for the duration of one command.
+
+# --- the strategy: 15:00 UTC = 10:00 ET, every day ---------------------
+0 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && deploy/mail_run.sh "robofolio: daily run" $HOME/robofolio/runner.log python3 -m runner.run --once
+
+# --- price probe: is IBKR's feed live? weekdays -------------------------
+# 14:35=09:35 ET  15:05=10:05 ET  17:00=12:00 ET  20:55=15:55 ET
+35 14 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && deploy/mail_run.sh "robofolio: price probe 09:35 ET" $HOME/robofolio/price_probe.log python3 deploy/price_probe.py
+5 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && deploy/mail_run.sh "robofolio: price probe 10:05 ET" $HOME/robofolio/price_probe.log python3 deploy/price_probe.py
+0 17 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && deploy/mail_run.sh "robofolio: price probe 12:00 ET" $HOME/robofolio/price_probe.log python3 deploy/price_probe.py
+55 20 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && deploy/mail_run.sh "robofolio: price probe 15:55 ET" $HOME/robofolio/price_probe.log python3 deploy/price_probe.py
+
+# --- latency probe: is a speed edge reachable? weekdays, throwaway ------
+# 14:45=09:45 ET  16:00=11:00 ET  20:30=15:30 ET
+45 14 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && deploy/mail_run.sh "robofolio: latency probe 09:45 ET" $HOME/robofolio/latency_probe.log python3 deploy/latency_probe.py
+0 16 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && deploy/mail_run.sh "robofolio: latency probe 11:00 ET" $HOME/robofolio/latency_probe.log python3 deploy/latency_probe.py
+30 20 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && deploy/mail_run.sh "robofolio: latency probe 15:30 ET" $HOME/robofolio/latency_probe.log python3 deploy/latency_probe.py
 # <<< robofolio managed block <<<
