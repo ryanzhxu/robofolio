@@ -3,6 +3,12 @@ from decimal import Decimal
 
 from runner import broker
 
+# A cold snapshot subscription waits between attempts in production;
+# zero it here so the suite stays instant. The wait itself is covered by
+# TestSnapshotPriming below, which injects its own sleeper and asserts on it.
+PRODUCTION_PRIME_WAIT = broker._SNAPSHOT_PRIME_WAIT_SECONDS
+broker._SNAPSHOT_PRIME_WAIT_SECONDS = 0
+
 
 class TestIsAuthenticated(unittest.TestCase):
     def test_is_authenticated_reads_the_flag(self):
@@ -216,3 +222,63 @@ class TestPriceStatusPrefix(unittest.TestCase):
     def test_the_prefix_is_not_stripped_from_the_middle_of_a_number(self):
         # lstrip only removes leading characters; a stray C inside is unusable.
         self.assertIsNone(broker.quote("u", 265598, getter=lambda *a, **k: [{"31": "35C5.63"}]))
+
+
+class TestSnapshotPriming(unittest.TestCase):
+    """A cold contract's first snapshot call subscribes and returns no price.
+
+    Measured on the box against two cold contracts: a back-to-back retry
+    returned None for both, while the same call three seconds later returned
+    60.62 and 101.50. Every contract is cold at the start of a daily run, so
+    an immediate retry made all 20 symbols fall back to the signals feed's
+    last close while real-time quotes were available.
+    """
+
+    UNPRIMED = [{"conid": 265598}]
+    PRIMED = [{"conid": 265598, "31": "356.23"}]
+
+    def test_a_price_arriving_on_the_second_attempt_is_returned(self):
+        bodies = [self.UNPRIMED, self.PRIMED]
+        price = broker.quote(
+            "u", 265598, getter=lambda *a, **k: bodies.pop(0), sleeper=lambda _: None
+        )
+        self.assertEqual(price, Decimal("356.23"))
+
+    def test_a_price_arriving_only_on_the_third_attempt_is_returned(self):
+        bodies = [self.UNPRIMED, self.UNPRIMED, self.PRIMED]
+        price = broker.quote(
+            "u", 265598, getter=lambda *a, **k: bodies.pop(0), sleeper=lambda _: None
+        )
+        self.assertEqual(price, Decimal("356.23"))
+
+    def test_it_waits_between_attempts_rather_than_retrying_immediately(self):
+        waits = []
+        broker.quote(
+            "u", 265598, getter=lambda *a, **k: self.UNPRIMED, sleeper=waits.append
+        )
+        # Three attempts means two waits.
+        self.assertEqual(len(waits), 2)
+
+    def test_the_production_wait_is_a_real_pause(self):
+        # This module zeroes the wait so the suite stays instant; the value
+        # that actually ships must not be zero, or the retry is immediate
+        # again and every symbol falls back to the last close.
+        self.assertGreater(PRODUCTION_PRIME_WAIT, 0)
+
+    def test_it_does_not_wait_after_the_final_attempt(self):
+        waits = []
+        bodies = [self.UNPRIMED, self.PRIMED]
+        broker.quote(
+            "u", 265598, getter=lambda *a, **k: bodies.pop(0), sleeper=waits.append
+        )
+        self.assertEqual(len(waits), 1)
+
+    def test_a_permanently_unprimed_contract_still_gives_up(self):
+        calls = []
+
+        def getter(*a, **k):
+            calls.append(1)
+            return self.UNPRIMED
+
+        self.assertIsNone(broker.quote("u", 265598, getter=getter, sleeper=lambda _: None))
+        self.assertEqual(len(calls), 3)

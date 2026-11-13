@@ -7,8 +7,11 @@ currently authenticated (`is_authenticated`) and reports that upward. A dead
 or unreachable gateway must read as "not authenticated" so the caller skips
 the run -- the rest of the system depends on that failing closed.
 
-`quote` tolerates the live gateway's "unprimed" snapshot response (a row with
-only `conid`, no price fields) by re-requesting once before giving up.
+`quote` handles the live gateway's "unprimed" snapshot response (a row with
+only `conid`, no price fields): the first call subscribes, and the data lands
+a moment later, so it retries a few times *with a wait between attempts*. An
+immediate retry returns the same empty row -- measured on the box -- which is
+why every symbol used to fall back to the signals feed's last close.
 
 `place_limit_order` always sends `orderType="LMT"` and `tif="DAY"` -- these
 are safety constraints, not defaults to be made configurable. It follows
@@ -19,6 +22,8 @@ resolves is -- `place_limit_order` returns `submitted=False` rather than
 assuming the gateway accepted the order.
 """
 
+import time
+
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
@@ -26,6 +31,13 @@ from typing import Any, Callable
 from runner import http
 
 _MAX_REPLY_ATTEMPTS = 3
+
+# A cold snapshot subscription needs a beat between subscribing and reading.
+# Three attempts covers the ~1-3s observed on the box; at one run a day the
+# worst case (20 symbols x 2 waits) costs under a minute and buys real-time
+# prices instead of yesterday's close.
+_SNAPSHOT_ATTEMPTS = 3
+_SNAPSHOT_PRIME_WAIT_SECONDS = 1.5
 
 
 @dataclass(frozen=True)
@@ -125,19 +137,35 @@ def _last_price(body: Any) -> Decimal | None:
     return _parse_price(row.get("31"))
 
 
-def quote(base: str, conid: int, *, getter: Callable[..., Any] = http.get_json) -> Decimal | None:
+def quote(
+    base: str,
+    conid: int,
+    *,
+    getter: Callable[..., Any] = http.get_json,
+    sleeper: Callable[[float], Any] = time.sleep,
+) -> Decimal | None:
     """Last price for `conid`, or None if the gateway has no price to give.
 
-    The live gateway's snapshot endpoint needs priming: the first call after
-    a session starts frequently returns only `{"conid": ...}` with no price
-    fields. If the first read has no price, this re-requests once before
-    returning None.
+    The live gateway's snapshot endpoint needs priming: the first call for a
+    contract subscribes to it and returns only `{"conid": ...}` with no price
+    fields. The data lands a moment later, so retrying *immediately* gets the
+    same empty row -- measured on the box against two cold contracts: a
+    back-to-back retry returned None for both, and the same call three
+    seconds later returned 60.62 and 101.50.
+
+    Every contract is cold at the start of a daily run, so an immediate retry
+    meant every symbol silently fell back to the signals feed's last close
+    while real-time quotes were sitting right there. Hence the wait between
+    attempts. `sleeper` is injectable so tests stay instant.
     """
     url = f"{base}/iserver/marketdata/snapshot?conids={conid}&fields=31,84,86"
-    price = _last_price(getter(url))
-    if price is not None:
-        return price
-    return _last_price(getter(url))
+    for attempt in range(_SNAPSHOT_ATTEMPTS):
+        price = _last_price(getter(url))
+        if price is not None:
+            return price
+        if attempt < _SNAPSHOT_ATTEMPTS - 1:
+            sleeper(_SNAPSHOT_PRIME_WAIT_SECONDS)
+    return None
 
 
 def _is_confirmation_prompt(entry: dict) -> bool:
