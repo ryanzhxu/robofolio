@@ -25,7 +25,7 @@ assuming the gateway accepted the order.
 import time
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Callable
 
 from runner import http
@@ -199,6 +199,35 @@ def quote(
     return None
 
 
+# US equities tick at a cent, and the gateway rejects a price that is not on
+# the tick. The signals feed's JSON floats arrive with artefacts like
+# 1092.2099609375, so the price has to be quantized before it goes out.
+_TICK = Decimal("0.01")
+
+
+def wire_price(limit_price: Decimal) -> float:
+    """`limit_price` as the gateway wants it: a cent-quantized JSON *number*.
+
+    Two separate things were wrong here, both measured against the live
+    gateway with /orders/whatif:
+
+      price as NUMBER 1.00    -> 200
+      price as STRING "1.00"  -> 400
+
+    The payload previously sent `str(limit_price)`, so every live order would
+    have been rejected with an opaque 400 -- the suite never caught it
+    because its transports are injected, and manual curl checks happened to
+    send a bare number.
+
+    The float is deliberate and confined to this one boundary: JSON has no
+    decimal type and the gateway parses the field as a double regardless, so
+    a Decimal cannot survive the wire. Quantizing to the cent first means the
+    float is exact for every price this strategy can send, and it also puts
+    the price on the tick, which the gateway requires.
+    """
+    return float(limit_price.quantize(_TICK, rounding=ROUND_HALF_UP))
+
+
 def _is_confirmation_prompt(entry: dict) -> bool:
     return "id" in entry and "message" in entry
 
@@ -243,7 +272,7 @@ def place_limit_order(
         "orderType": "LMT",
         "side": side,
         "quantity": quantity,
-        "price": str(limit_price),
+        "price": wire_price(limit_price),
         "tif": "DAY",
         "cOID": order_ref,
     }

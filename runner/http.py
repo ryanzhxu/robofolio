@@ -21,6 +21,7 @@ the loopback case.
 
 import json
 import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -57,6 +58,23 @@ def get_json(url: str, timeout: int = 15) -> Any:
         return json.loads(response.read())
 
 
+def _reraise_with_body(exc: urllib.error.HTTPError) -> None:
+    """Re-raise `exc` with the response body folded into its reason.
+
+    urllib raises HTTPError without reading the body, and the gateway puts
+    the *reason* for a rejection there. Losing it meant a rejected order
+    surfaced as a bare "HTTP Error 400: Bad Request" -- enough to fail
+    closed, useless for knowing why. An unattended system has only its log.
+    """
+    try:
+        body = exc.read().decode("utf-8", "replace")[:500]
+    except Exception:
+        body = "<body unreadable>"
+    raise urllib.error.HTTPError(
+        exc.url, exc.code, f"{exc.reason}: {body}", exc.headers, None
+    ) from exc
+
+
 def post_json(url: str, payload: dict, timeout: int = 15) -> Any:
     request = urllib.request.Request(
         url,
@@ -64,5 +82,8 @@ def post_json(url: str, payload: dict, timeout: int = 15) -> Any:
         headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout, context=_context(url)) as response:
-        return json.loads(response.read())
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=_context(url)) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        _reraise_with_body(exc)

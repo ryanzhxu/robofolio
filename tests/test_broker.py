@@ -340,3 +340,47 @@ class TestShareClassSymbols(unittest.TestCase):
                 "u", "NOPE-X", poster=lambda *a, **k: {"error": "No symbol found"}
             )
         )
+
+
+class TestWirePrice(unittest.TestCase):
+    """The gateway wants a cent-quantized JSON *number*, not a string.
+
+    Measured against the live gateway with /orders/whatif:
+        price as NUMBER 1.00   -> 200
+        price as STRING "1.00" -> 400
+    The payload used to send str(limit_price), so every live order would have
+    been rejected with an opaque 400. The suite never caught it because its
+    transports are injected.
+    """
+
+    def test_the_price_is_a_number_not_a_string(self):
+        self.assertIsInstance(broker.wire_price(Decimal("355.63")), float)
+
+    def test_a_float_artefact_is_quantized_to_the_cent(self):
+        # What the signals feed actually produces.
+        self.assertEqual(broker.wire_price(Decimal("1092.2099609375")), 1092.21)
+
+    def test_a_clean_two_decimal_price_is_unchanged(self):
+        self.assertEqual(broker.wire_price(Decimal("97.91")), 97.91)
+
+    def test_a_half_cent_rounds_up(self):
+        self.assertEqual(broker.wire_price(Decimal("10.005")), 10.01)
+
+    def test_a_whole_number_keeps_its_value(self):
+        self.assertEqual(broker.wire_price(Decimal("526")), 526.0)
+
+    def test_the_order_payload_carries_a_numeric_price(self):
+        captured = {}
+
+        def poster(url, payload, **k):
+            captured.update(payload)
+            return [{"order_id": "1", "order_status": "Submitted"}]
+
+        broker.place_limit_order(
+            "u", "DUR304183", 265598, "BUY", 1,
+            Decimal("1092.2099609375"), "ref", poster=poster,
+        )
+        price = captured["orders"][0]["price"]
+        self.assertIsInstance(price, float)
+        self.assertEqual(price, 1092.21)
+        self.assertNotIsInstance(price, str)

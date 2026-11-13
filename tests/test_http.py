@@ -7,9 +7,11 @@ call must verify.
 """
 
 import contextlib
+import io
 import json
 import ssl
 import unittest
+import urllib.error
 from unittest import mock
 
 from runner import http
@@ -123,6 +125,49 @@ class TestUserAgent(unittest.TestCase):
         self.assertIn("robofolio", http.USER_AGENT)
         self.assertNotIn("Mozilla", http.USER_AGENT)
 
+
+
+class TestHttpErrorBody(unittest.TestCase):
+    """A rejection's reason lives in the response body urllib never reads.
+
+    The gateway rejected a malformed order with 400 and explained why in the
+    body; urllib raised a bare "HTTP Error 400: Bad Request" and the reason
+    was lost. An unattended system has only its log to explain itself.
+    """
+
+    def _raising_urlopen(self, code, body):
+        def fake(*a, **k):
+            raise urllib.error.HTTPError(
+                "https://x/orders", code, "Bad Request", {}, io.BytesIO(body)
+            )
+
+        return fake
+
+    def test_the_body_is_folded_into_the_raised_error(self):
+        fake = self._raising_urlopen(400, b'{"error":"price must be a number"}')
+        with mock.patch.object(http.urllib.request, "urlopen", fake):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                http.post_json(SIGNALS, {"x": 1})
+        self.assertIn("price must be a number", str(caught.exception.reason))
+
+    def test_the_status_code_is_preserved(self):
+        fake = self._raising_urlopen(403, b"Forbidden by edge")
+        with mock.patch.object(http.urllib.request, "urlopen", fake):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                http.post_json(SIGNALS, {"x": 1})
+        self.assertEqual(caught.exception.code, 403)
+
+    def test_an_unreadable_body_still_raises_rather_than_masking(self):
+        class Unreadable:
+            def read(self):
+                raise OSError("gone")
+
+        def fake(*a, **k):
+            raise urllib.error.HTTPError("https://x", 500, "Server Error", {}, Unreadable())
+
+        with mock.patch.object(http.urllib.request, "urlopen", fake):
+            with self.assertRaises(urllib.error.HTTPError):
+                http.post_json(SIGNALS, {"x": 1})
 
 if __name__ == "__main__":
     unittest.main()
