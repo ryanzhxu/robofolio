@@ -13,6 +13,11 @@ read-only review — no trading capability by design) and from
 `finance-monorepo` (market research) — this is the only repo of the three
 allowed to place orders.
 
+> **Continuing this work?** Read [HANDOFF.md](HANDOFF.md) first — it
+> records the decisions and their reasons, what was measured on the live
+> boxes, where earlier conclusions turned out to be wrong, and what is
+> still open. None of that is recoverable from the code.
+
 ## Status (as of 2026-11-11)
 
 ### Done
