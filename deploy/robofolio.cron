@@ -37,4 +37,12 @@
 
 # --- the one email: 21:15 UTC = 16:15 ET, after the last probe ----------
 15 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
+# --- ONE-SHOT: order path test, Monday 2026-11-16 only -----------------
+# Date-pinned (day-of-month 16, month 11) so it fires once and never again.
+# 15:30 UTC = 10:30 ET: after the 10:00 runner has finished and released
+# its reconciliation, before the 12:00 price probe, in a liquid market.
+# Buys one share, dumps what the positions endpoint actually returns, and
+# sells back out. Never touches the strategy database.
+# DELETE THIS BLOCK once it has run.
+30 15 16 11 * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/order_path_test.py >> $HOME/robofolio/order_path_test.log 2>&1
 # <<< robofolio managed block <<<

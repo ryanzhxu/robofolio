@@ -34,6 +34,7 @@ SOURCES = [
     ("Daily runner", HOME / "runner.log"),
     ("Price probe", HOME / "price_probe.log"),
     ("Latency probe", HOME / "latency_probe.log"),
+    ("Order path test (one-shot)", HOME / "order_path_test.log"),
 ]
 
 
