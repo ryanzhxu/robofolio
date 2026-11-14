@@ -20,6 +20,8 @@ import os
 import urllib.request
 from typing import Any, Callable
 
+from runner import http
+
 RESEND_ENDPOINT = "https://api.resend.com/emails"
 
 
@@ -68,6 +70,14 @@ def send(
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_key}",
+                # Resend sits behind Cloudflare, which rejects urllib's
+                # default "Python-urllib/<version>" agent with 403 error
+                # 1010 -- measured on the box. The same block already bit
+                # the signals Worker; this module builds its own request
+                # because it needs an Authorization header, so it has to
+                # carry the agent itself. Shared with http.py so there is
+                # one definition rather than two that can drift.
+                "User-Agent": http.USER_AGENT,
             },
             method="POST",
         )

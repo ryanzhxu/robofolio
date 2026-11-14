@@ -100,5 +100,42 @@ class TestSend(unittest.TestCase):
         urlopen.assert_not_called()
 
 
+
+class TestUserAgentOnTheRealTransport(unittest.TestCase):
+    """Resend sits behind Cloudflare, which 403s urllib's default agent.
+
+    Measured on the box: error code 1010. The same block had already bitten
+    the signals Worker and been fixed in http.py -- this module builds its
+    own request (it needs an Authorization header) and so reintroduced the
+    bug. These pin the header on this path specifically, and pin that it
+    is the shared constant rather than a second copy that can drift.
+    """
+
+    def test_the_request_carries_an_explicit_agent(self):
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *a):
+                return False
+
+        def fake_urlopen(request, **kwargs):
+            captured["agent"] = request.get_header("User-agent")
+            captured["auth"] = request.get_header("Authorization")
+            return FakeResponse()
+
+        with mock.patch.object(notify.urllib.request, "urlopen", fake_urlopen):
+            self.assertTrue(notify.send("s", "b", env=CONFIGURED))
+        self.assertEqual(captured["agent"], notify.http.USER_AGENT)
+        self.assertNotIn("Python-urllib", captured["agent"])
+        self.assertEqual(captured["auth"], "Bearer re_test_key")
+
+    def test_the_agent_is_the_shared_one_not_a_second_copy(self):
+        from runner import http as http_module
+
+        self.assertIs(notify.http.USER_AGENT, http_module.USER_AGENT)
+
 if __name__ == "__main__":
     unittest.main()
