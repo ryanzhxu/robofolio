@@ -64,7 +64,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable
 
-from runner import book, broker, calendar, decide, killswitch, monitor, signals, store
+from runner import book, broker, calendar, decide, finnhub, killswitch, monitor, signals, store
 from runner.book import Book, Position
 from runner.config import Config, load_config
 
@@ -106,6 +106,7 @@ class Deps:
     screen: Callable[[], list[str]]
     entry: Callable[[str], signals.EntrySignal]
     quote: Callable[[str], Decimal | None]
+    live_quote: Callable[[str], Decimal | None]
     place_order: Callable[[str, str, int, Decimal, str], broker.OrderResult]
     log: Callable[[str], None] = _stdout_log
     now: Callable[[], datetime.datetime] = calendar.now_et
@@ -355,14 +356,36 @@ def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOu
 
 
 def _resolve_price(deps: Deps, signal: signals.EntrySignal) -> tuple[Decimal | None, str]:
-    """Price for a decision, preferring an IBKR quote, and the source of it.
+    """Price for a decision, and which source it came from.
 
-    These paper accounts may have no market-data entitlement, in which case
-    the quote is absent and the fallback is `/entry.current_price` -- the
-    last daily close, which is frequently away from the market. Which source
-    was used is logged for every symbol, so a day where nothing filled is
-    explainable.
+    Order: Finnhub, then an IBKR quote, then `/entry.current_price`.
+
+    Finnhub leads because it is the only source measured to be live during
+    trading. Mid-session on 2026-11-13: the signal box's IBKR snapshot
+    returned no price fields at all, the quant box's was flagged `DPB`
+    (delayed ~15 minutes), and Finnhub was 0.1-0.6 minutes old with prices
+    moving. IBKR serves the last close when the market is shut and withholds
+    live quotes during it -- the signature of no real-time subscription --
+    so the venue we execute at cannot tell us where the market is.
+
+    Pricing limits at one venue off another venue's quote is a genuine
+    compromise. The alternative on the signal box is yesterday's close,
+    which is worse: the design predicted limits derived from it would "sit
+    away from the market and simply not fill", and every run so far did
+    exactly that.
+
+    IBKR stays second rather than being dropped -- it is the execution
+    venue, so when it has a price that price is the most relevant one, and
+    a 15-minute-old quote still beats a day-old close.
+
+    Which source was used is logged per symbol, so a day where nothing
+    filled is explainable.
     """
+    live = _safely(
+        deps, f"finnhub quote for {signal.symbol}", lambda: deps.live_quote(signal.symbol), None
+    )
+    if live is not None:
+        return live, "finnhub"
     quoted = _safely(deps, f"ibkr quote for {signal.symbol}", lambda: deps.quote(signal.symbol), None)
     if quoted is not None:
         return quoted, "ibkr_quote"
@@ -755,6 +778,9 @@ def _stop(
 def _wire(conn: sqlite3.Connection, cfg: Config) -> Deps:
     """The production Deps: real HTTP clients against the configured bases."""
 
+    def live_quote(symbol: str) -> Decimal | None:
+        return finnhub.quote(symbol, cfg.finnhub_key or "")
+
     def quote(symbol: str) -> Decimal | None:
         conid = broker.resolve_conid(cfg.gateway_base, symbol)
         if conid is None:
@@ -779,6 +805,7 @@ def _wire(conn: sqlite3.Connection, cfg: Config) -> Deps:
         screen=lambda: signals.fetch_screen(cfg.signals_base, SCREEN_UNIVERSE, SCREEN_LIMIT),
         entry=lambda symbol: signals.fetch_entry(cfg.signals_base, symbol),
         quote=quote,
+        live_quote=live_quote,
         place_order=place_order,
     )
 

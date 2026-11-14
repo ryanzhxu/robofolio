@@ -85,6 +85,7 @@ class World:
         self.prices: dict[str, Decimal | None] = {}
         self.invalidations: dict[str, Decimal] = {}
         self.quotes: dict[str, Decimal] = {}
+        self.live_quotes: dict[str, Decimal] = {}
         self.default_assessment = "wait_for_pullback"
         self.default_price: Decimal | None = Decimal("100")
         self.order_result = OrderResult(True, "order-1", 0, "Submitted")
@@ -133,6 +134,13 @@ class World:
         self._call(f"quote:{symbol}", None)
         return self.quotes.get(symbol)
 
+    def live_quote(self, symbol: str) -> Decimal | None:
+        # Defaults to empty, so a test that sets only `quotes` still
+        # exercises the IBKR branch it was written for. Tests about the
+        # Finnhub branch populate `live_quotes`.
+        self._call(f"live_quote:{symbol}", None)
+        return self.live_quotes.get(symbol)
+
     def place_order(self, symbol, side, quantity, limit_price, order_ref) -> OrderResult:
         self.orders_placed.append(
             PlacedOrder(symbol, side, quantity, limit_price, order_ref)
@@ -169,6 +177,7 @@ class RunTest(unittest.TestCase):
             db_path=":memory:",
             dry_run=True,
             healthcheck_url=None,
+            finnhub_key=None,
         )
         defaults.update(overrides)
         return config.Config(**defaults)
@@ -183,6 +192,7 @@ class RunTest(unittest.TestCase):
             screen=w.fetch_screen,
             entry=w.fetch_entry,
             quote=w.quote,
+            live_quote=w.live_quote,
             place_order=w.place_order,
             log=self.logs.append,
             now=lambda: datetime.datetime(2026, 11, 12, 10, 0, 0),
@@ -1027,3 +1037,48 @@ class TestMain(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPriceSourcePrecedence(RunTest):
+    """Finnhub first, then IBKR, then the signals feed's last close.
+
+    Measured mid-session on 2026-11-13: the signal box's IBKR snapshot had
+    no price fields at all, the quant box's was delayed ~15 minutes, and
+    Finnhub was 0.1-0.6 minutes old. Every run until then priced limits off
+    yesterday's close, which the design predicted would not fill.
+    """
+
+    def _run_with(self, *, live=None, ibkr=None, close=Decimal("100")):
+        self.world.screen = ["AAPL"]
+        self.world.default_price = close
+        if live is not None:
+            self.world.live_quotes["AAPL"] = live
+        if ibkr is not None:
+            self.world.quotes["AAPL"] = ibkr
+        run.execute(self.deps(), self.cfg(), datetime.date(2026, 11, 12))
+        return [line for line in self.logs if "AAPL:" in line]
+
+    def test_finnhub_wins_when_every_source_has_a_price(self):
+        lines = self._run_with(live=Decimal("111"), ibkr=Decimal("222"))
+        self.assertIn("from finnhub", lines[0])
+        self.assertIn("111", lines[0])
+
+    def test_ibkr_is_used_when_finnhub_has_nothing(self):
+        lines = self._run_with(live=None, ibkr=Decimal("222"))
+        self.assertIn("from ibkr_quote", lines[0])
+
+    def test_the_last_close_is_the_final_fallback(self):
+        lines = self._run_with(live=None, ibkr=None, close=Decimal("333"))
+        self.assertIn("from entry_current_price", lines[0])
+
+    def test_a_finnhub_failure_falls_through_rather_than_failing_the_run(self):
+        def boom(_symbol):
+            raise OSError("finnhub unreachable")
+
+        self.world.screen = ["AAPL"]
+        self.world.quotes["AAPL"] = Decimal("222")
+        outcome = run.execute(
+            self.deps(live_quote=boom), self.cfg(), datetime.date(2026, 11, 12)
+        )
+        self.assertEqual(outcome.status, "ok")
+        self.assertTrue(any("from ibkr_quote" in line for line in self.logs))

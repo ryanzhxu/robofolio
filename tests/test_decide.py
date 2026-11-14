@@ -27,6 +27,7 @@ def cfg(**overrides):
         db_path=":memory:",
         dry_run=True,
         healthcheck_url=None,
+        finnhub_key=None,
     )
     defaults.update(overrides)
     return config.Config(**defaults)

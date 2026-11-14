@@ -30,6 +30,7 @@ class Config:
     db_path: str
     dry_run: bool
     healthcheck_url: str | None
+    finnhub_key: str | None
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -44,4 +45,5 @@ def load_config(env: Mapping[str, str]) -> Config:
         db_path=env.get("ROBOFOLIO_DB_PATH", ""),
         dry_run=env.get("ROBOFOLIO_DRY_RUN") != "false",
         healthcheck_url=env.get("ROBOFOLIO_HEALTHCHECK_URL") or None,
+        finnhub_key=env.get("ROBOFOLIO_FINNHUB_KEY") or None,
     )

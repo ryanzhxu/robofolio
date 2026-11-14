@@ -48,9 +48,14 @@ ssh "${HOST}" "mkdir -p robofolio/runner"
 rsync -av --exclude='__pycache__' --exclude='*.pyc' \
   "${SCRIPT_DIR}/../runner/" "${HOST}:robofolio/runner/"
 
-echo "==> Copying deploy/robofolio.cron to ${HOST}:~/robofolio/deploy/robofolio.cron"
+echo "==> Copying deploy/ to ${HOST}:~/robofolio/deploy/"
+# The whole directory, not just the cron file: the cron entries invoke
+# mail_run.sh and the probe scripts, so syncing only robofolio.cron would
+# schedule jobs whose commands do not exist on the box.
 ssh "${HOST}" "mkdir -p robofolio/deploy"
-rsync -av "${SCRIPT_DIR}/robofolio.cron" "${HOST}:robofolio/deploy/robofolio.cron"
+rsync -av --exclude='__pycache__' --exclude='*.pyc' \
+  "${SCRIPT_DIR}/" "${HOST}:robofolio/deploy/"
+ssh "${HOST}" "chmod +x robofolio/deploy/*.sh"
 
 echo "==> Installing the robofolio cron entry on ${HOST}"
 # Everything in this remote command runs on the box, not locally: it is
