@@ -176,6 +176,11 @@ class RunTest(unittest.TestCase):
             signals_base="https://finance-api.rxlab.workers.dev",
             db_path=":memory:",
             dry_run=True,
+            # Zero here on purpose. These tests pin orchestration
+            # arithmetic -- fill clamping, broker precedence, solvency, the
+            # cap breach -- and should not move when a pricing knob
+            # changes. Spread crossing has its own tests in test_decide.py.
+            limit_slippage=Decimal("0"),
             healthcheck_url=None,
             finnhub_key=None,
         )

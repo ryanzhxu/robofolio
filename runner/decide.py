@@ -82,6 +82,39 @@ def size_position(per_position_usd: Decimal, price: Decimal) -> int:
     return int(per_position_usd // price)
 
 
+def buy_limit(price: Decimal, slippage: Decimal) -> Decimal:
+    """A buy limit placed `slippage` *through* the quote, so it can fill.
+
+    A limit priced at the quote is not a price anyone is offering: a buy
+    fills against the ask, and the quote this is derived from is Finnhub's
+    last trade at a different venue. The design predicted the consequence
+    exactly -- limits derived from a stale number "sit away from the market
+    and simply not fill" -- and every run so far did that.
+
+    This does not mean overpaying. A buy limit above the ask executes *at
+    the ask*; the limit is a worst-case cap, not the price paid. What it
+    buys is the right to be filled at all.
+
+    The offset stays small on purpose. IBKR rejects an order whose limit is
+    "more than the allowed amount away from the reference price" -- its own
+    words, returned by /orders/whatif -- so pricing far through the market
+    does not guarantee a fill, it risks rejection. Crossing a typical
+    large-cap spread needs basis points: AAPL's was measured at 2 cents,
+    about 0.56 bps.
+    """
+    return price * (Decimal(1) + slippage)
+
+
+def sell_limit(price: Decimal, slippage: Decimal) -> Decimal:
+    """A sell limit placed `slippage` through the quote, for the same reason.
+
+    An exit that does not fill is worse than an entry that does not: the
+    position stays on, and `avoid` and a breached invalidation level are
+    both the strategy saying it wants out now.
+    """
+    return price * (Decimal(1) - slippage)
+
+
 def decide(signal: EntrySignal, bk: Book, cfg: Config, price: Decimal | None) -> Action:
     symbol = signal.symbol
 
@@ -95,21 +128,37 @@ def decide(signal: EntrySignal, bk: Book, cfg: Config, price: Decimal | None) ->
     held = held_position is not None
 
     if held and held_position.invalidation_level is not None and price <= held_position.invalidation_level:
-        return Action(symbol, "close", held_position.quantity, price, "invalidation level breached")
+        return Action(
+            symbol,
+            "close",
+            held_position.quantity,
+            sell_limit(price, cfg.limit_slippage),
+            "invalidation level breached",
+        )
 
     if signal.assessment == "buy_now":
         if held:
             return Action(symbol, "none", 0, None, "already held")
         if len(bk.positions) >= cfg.max_positions:
             return Action(symbol, "none", 0, None, "at position cap")
-        quantity = size_position(cfg.per_position_usd, price)
+        limit = buy_limit(price, cfg.limit_slippage)
+        # Sized against the limit, not the quote, so the per-position
+        # budget still holds when the fill comes in at the worst allowed
+        # price rather than the best.
+        quantity = size_position(cfg.per_position_usd, limit)
         if quantity == 0:
             return Action(symbol, "none", 0, None, "price exceeds per-position allocation")
-        return Action(symbol, "open", quantity, price, signal.reason)
+        return Action(symbol, "open", quantity, limit, signal.reason)
 
     if signal.assessment == "avoid":
         if held:
-            return Action(symbol, "close", held_position.quantity, price, "avoid signal")
+            return Action(
+                symbol,
+                "close",
+                held_position.quantity,
+                sell_limit(price, cfg.limit_slippage),
+                "avoid signal",
+            )
         return Action(symbol, "none", 0, None, "not held")
 
     # wait_for_pullback, wait_for_breakout_confirmation, short_term_trade_only,
