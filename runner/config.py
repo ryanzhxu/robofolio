@@ -54,7 +54,14 @@ def load_config(env: Mapping[str, str]) -> Config:
         max_positions=int(env.get("ROBOFOLIO_MAX_POSITIONS", "5")),
         drawdown_limit=Decimal(env.get("ROBOFOLIO_DRAWDOWN_LIMIT", "0.10")),
         gateway_base=env.get("ROBOFOLIO_GATEWAY_BASE", "https://localhost:5000/v1/api"),
-        signals_base=env.get("ROBOFOLIO_SIGNALS_BASE", SIGNALS_BASE_DEFAULT),
+        # `or` rather than a get-default: an empty value means "not set".
+        # A CI job or shell that exports the variable unconditionally ends
+        # up passing "", and a get-default would hand back an empty base
+        # URL -- every request then goes to "/entry" with no host and the
+        # runner degrades on an unreachable screener, for a reason nothing
+        # in the logs would explain. Same shape as healthcheck_url and
+        # finnhub_key below.
+        signals_base=env.get("ROBOFOLIO_SIGNALS_BASE") or SIGNALS_BASE_DEFAULT,
         db_path=env.get("ROBOFOLIO_DB_PATH", ""),
         dry_run=env.get("ROBOFOLIO_DRY_RUN") != "false",
         healthcheck_url=env.get("ROBOFOLIO_HEALTHCHECK_URL") or None,
