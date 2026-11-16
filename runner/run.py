@@ -116,6 +116,7 @@ class Deps:
     authenticated: Callable[[], bool]
     accounts: Callable[[], list[str]]
     live_positions: Callable[[], dict[str, int]]
+    fills: Callable[[], list[broker.Trade]]
     screen: Callable[[], list[str]]
     entry: Callable[[str], signals.EntrySignal]
     quote: Callable[[str], Decimal | None]
@@ -528,15 +529,24 @@ def _apply_fill(
     quantity: int,
     invalidation_level: Decimal | None,
     opened_at: str,
+    price: Decimal | None = None,
+    commission: Decimal = COMMISSION,
 ) -> Book:
-    """Move the book by a fill of `quantity` at the action's limit price."""
+    """Move the book by a fill of `quantity`.
+
+    `price` is what the broker says was paid. It defaults to the action's
+    limit only because dry-run has no broker to ask -- and that default is
+    optimistic twice over, since a limit is a worst case and a simulated
+    fill pays no commission. Live callers pass both.
+    """
     if quantity <= 0:
         return bk
+    paid = action.limit_price if price is None else price
     if action.kind == "open":
         return book.apply_buy(
-            bk, action.symbol, quantity, action.limit_price, COMMISSION, invalidation_level, opened_at
+            bk, action.symbol, quantity, paid, commission, invalidation_level, opened_at
         )
-    return book.apply_sell(bk, action.symbol, quantity, action.limit_price, COMMISSION)
+    return book.apply_sell(bk, action.symbol, quantity, paid, commission)
 
 
 def _place_actions(
@@ -614,7 +624,9 @@ def _place_actions(
         _record(deps, today, action.symbol, signal.assessment, f"{action.kind}:submitted", detail)
 
     if submitted:
-        bk = _confirm_fills(deps, bk, entries, submitted, held_before, provisional, opened_at)
+        bk = _confirm_fills(
+            deps, bk, entries, submitted, held_before, provisional, opened_at, today
+        )
 
     # "Maximum 5 concurrent positions" is a design constraint, and the
     # projection in `_decide_all` cannot guarantee it: a close that frees a
@@ -673,6 +685,7 @@ def _confirm_fills(
     held_before: dict[str, int],
     provisional: dict[str, int],
     opened_at: str,
+    today: datetime.date,
 ) -> Book:
     """Apply live fills to the book, with the broker as the authority.
 
@@ -686,12 +699,40 @@ def _confirm_fills(
             "quantities instead. An empty read is not proof the account is flat -- "
             "verify the /portfolio positions response fields."
         )
-    for action, _side in submitted:
+    executions = broker.fills_by_ref(
+        _safely(deps, "broker executions after ordering", deps.fills, [])
+    )
+    for action, side in submitted:
         quantity = _confirmed_quantity(
             deps, action, reported, held_before.get(action.symbol, 0), provisional[action.symbol]
         )
+        fill = executions.get(order_ref(today, action.symbol, side))
+        if fill is None:
+            # Falls back to the limit and no commission, which is what the
+            # book did for every run before this. Logged because it is a
+            # guess: the limit is a worst case, so the book then overstates
+            # what was spent, and a real commission goes unrecorded.
+            deps.log(
+                f"{action.symbol}: no execution found for this order; recording at the "
+                f"limit {action.limit_price} with no commission"
+            )
+            price, commission = None, COMMISSION
+        else:
+            price, commission = fill.price, fill.commission
+            deps.log(
+                f"{action.symbol}: filled {fill.quantity} @ {fill.price} "
+                f"(limit was {action.limit_price}, commission {fill.commission})"
+            )
         try:
-            bk = _apply_fill(bk, action, quantity, entries[action.symbol].invalidation_level, opened_at)
+            bk = _apply_fill(
+                bk,
+                action,
+                quantity,
+                entries[action.symbol].invalidation_level,
+                opened_at,
+                price,
+                commission,
+            )
         except ValueError as exc:
             deps.log(f"{action.symbol}: could not apply fill of {quantity}, book unchanged: {exc!r}")
     return bk
@@ -850,6 +891,7 @@ def _wire(conn: sqlite3.Connection, cfg: Config) -> Deps:
         authenticated=lambda: broker.is_authenticated(cfg.gateway_base),
         accounts=lambda: broker.list_accounts(cfg.gateway_base),
         live_positions=lambda: broker.live_positions(cfg.gateway_base, cfg.account_id),
+        fills=lambda: broker.trades(cfg.gateway_base, cfg.account_id),
         screen=lambda: list(universe.UNIVERSE),
         entry=lambda symbol: signals.fetch_entry(cfg.signals_base, symbol),
         quote=quote,
