@@ -74,6 +74,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from runner import http  # noqa: E402
+from runner import universe  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 NEAR_SUPPORT_MULT = Decimal("1.03")
@@ -86,28 +87,7 @@ AGGRESSIVE_MAX_RSI = 60
 # sectors and to include names well off their highs, since those are
 # where a near-support rule should fire. The hit *rate* is what
 # extrapolates to a real universe, not the absolute count.
-SAMPLE = [
-    # mega-cap tech (expected: near highs, should NOT fire)
-    "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "ORCL", "CRM", "ADBE",
-    # financials
-    "JPM", "BAC", "WFC", "GS", "MS", "C", "SCHW", "AXP", "USB", "PNC",
-    # healthcare / pharma
-    "JNJ", "PFE", "MRK", "ABBV", "LLY", "BMY", "GILD", "AMGN", "CVS", "UNH",
-    # consumer staples
-    "KO", "PEP", "PG", "CL", "KMB", "GIS", "K", "HSY", "MO", "KHC",
-    # consumer discretionary / retail
-    "WMT", "TGT", "COST", "HD", "LOW", "NKE", "SBUX", "MCD", "DG", "DLTR",
-    # energy
-    "XOM", "CVX", "COP", "SLB", "HAL", "OXY", "DVN", "EOG", "PSX", "VLO",
-    # industrials
-    "CAT", "DE", "BA", "GE", "HON", "MMM", "UPS", "FDX", "LMT", "RTX",
-    # materials
-    "LIN", "APD", "SHW", "NEM", "FCX", "DOW", "LYB", "MOS", "CF", "PPG",
-    # telecom / media / utilities
-    "T", "VZ", "TMUS", "DIS", "CMCSA", "NEE", "DUK", "SO", "D", "AEP",
-    # beaten-down / high-beta (expected: most likely to fire)
-    "INTC", "PYPL", "SNAP", "ROKU", "CHWY", "F", "GM", "WBA", "MRNA", "ZM",
-]
+SAMPLE = universe.UNIVERSE
 
 
 def rsi_from_reason(reason: str) -> int | None:

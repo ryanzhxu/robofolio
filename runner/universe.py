@@ -34,25 +34,63 @@ being near highs together.
 """
 
 UNIVERSE: tuple[str, ...] = (
-    # mega-cap tech
+    # --- technology, software, semis -------------------------------------
     "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "ORCL", "CRM", "ADBE",
-    # financials
-    "JPM", "BAC", "WFC", "GS", "MS", "C", "SCHW", "AXP", "USB", "PNC",
-    "BRK-B", "V", "MA",
-    # healthcare / pharma
-    "JNJ", "PFE", "MRK", "ABBV", "LLY", "BMY", "GILD", "AMGN", "CVS", "UNH",
-    # consumer staples
-    "KO", "PEP", "PG", "CL", "KMB", "GIS", "HSY", "MO", "KHC",
-    # consumer discretionary / retail
-    "WMT", "TGT", "COST", "HD", "LOW", "NKE", "SBUX", "MCD", "DG", "DLTR",
-    # energy
-    "XOM", "CVX", "COP", "SLB", "HAL", "OXY", "DVN", "EOG", "PSX", "VLO",
-    # industrials
+    "AMD", "INTC", "QCOM", "TXN", "MU", "AMAT", "LRCX", "KLAC", "ADI", "NXPI",
+    "MRVL", "ON", "MCHP", "SWKS", "TER", "CDNS", "SNPS", "ANSS", "INTU", "NOW",
+    "PANW", "CRWD", "ZS", "OKTA", "DDOG", "SNOW", "MDB", "NET", "FTNT", "ANET",
+    "CSCO", "IBM", "ACN", "CTSH", "DELL", "HPQ", "HPE", "WDC", "STX", "NTAP",
+    "SMCI", "PLTR", "SHOP", "PYPL", "ADSK", "EA", "TTWO", "RBLX", "APP", "SPOT",
+    "UBER", "LYFT", "DASH", "ABNB", "BKNG", "EXPE", "ZM", "DOCU", "TEAM", "WDAY",
+    "VEEV", "HUBS", "TWLO", "PINS", "SNAP", "MTCH", "ETSY", "EBAY",
+    # --- financials -------------------------------------------------------
+    "BRK-B", "JPM", "BAC", "WFC", "C", "GS", "MS", "SCHW", "BLK", "BX",
+    "KKR", "APO", "ARES", "AXP", "V", "MA", "COF", "DFS", "SYF", "USB",
+    "PNC", "TFC", "MTB", "FITB", "HBAN", "RF", "KEY", "CFG", "ZION", "CMA",
+    "ALLY", "AIG", "MET", "PRU", "AFL", "ALL", "PGR", "TRV", "CB", "HIG",
+    "CINF", "L", "WRB", "AON", "MMC", "AJG", "BRO", "ICE", "CME", "NDAQ",
+    "CBOE", "SPGI", "MCO", "MSCI", "FDS", "TROW", "BEN", "IVZ", "AMP", "RJF",
+    "STT", "BK", "NTRS",
+    # --- healthcare -------------------------------------------------------
+    "JNJ", "PFE", "MRK", "ABBV", "LLY", "BMY", "AMGN", "GILD", "BIIB", "REGN",
+    "VRTX", "MRNA", "ZTS", "TMO", "DHR", "ABT", "SYK", "BSX", "MDT", "EW",
+    "ISRG", "ZBH", "BAX", "BDX", "RMD", "DXCM", "ALGN", "IDXX", "A", "WAT",
+    "MTD", "CRL", "IQV", "CVS", "CI", "ELV", "UNH", "HUM", "CNC", "MOH",
+    "HCA", "UHS", "DVA", "LH", "DGX", "MCK", "COR", "CAH",
+    # --- consumer staples -------------------------------------------------
+    "PG", "KO", "PEP", "CL", "KMB", "CHD", "CLX", "EL", "KHC", "GIS",
+    "K", "HSY", "SJM", "CAG", "CPB", "MKC", "HRL", "TSN", "ADM", "BG",
+    "MO", "PM", "STZ", "TAP", "KDP", "MNST", "CELH", "WMT", "COST", "TGT",
+    "KR", "DG", "DLTR", "BJ", "ROST", "TJX", "BURL",
+    # --- consumer discretionary, apparel, restaurants ---------------------
+    "ANF", "AEO", "URBN", "LULU", "NKE", "DECK", "CROX", "SKX", "VFC", "RL",
+    "PVH", "UAA", "HD", "LOW", "MCD", "SBUX", "CMG", "YUM", "DPZ", "DRI",
+    "TXRH", "WEN", "SHAK", "WING", "CAVA", "DKNG", "MGM", "LVS", "WYNN", "CZR",
+    "RCL", "CCL", "NCLH", "MAR", "HLT", "F", "GM", "TSLA", "RIVN", "LCID",
+    "STLA", "LEA", "BWA", "APTV",
+    # --- energy -----------------------------------------------------------
+    "XOM", "CVX", "COP", "EOG", "SLB", "HAL", "BKR", "OXY", "DVN", "FANG",
+    "APA", "PSX", "VLO", "MPC", "DINO", "OKE", "WMB", "KMI", "TRGP", "LNG",
+    "EQT", "AR", "CTRA",
+    # --- industrials, transport -------------------------------------------
     "CAT", "DE", "BA", "GE", "HON", "MMM", "UPS", "FDX", "LMT", "RTX",
-    # materials
-    "LIN", "APD", "SHW", "NEM", "FCX", "DOW", "LYB", "MOS", "CF", "PPG",
-    # telecom / media / utilities
-    "T", "VZ", "TMUS", "DIS", "CMCSA", "NEE", "DUK", "SO", "D", "AEP",
-    # beaten-down / high-beta, where a near-support rule is likeliest to fire
-    "INTC", "PYPL", "SNAP", "ROKU", "CHWY", "F", "GM", "MRNA", "ZM",
+    "NOC", "GD", "LHX", "TDG", "HEI", "TXT", "EMR", "ETN", "PH", "ROK",
+    "DOV", "ITW", "PNR", "XYL", "IR", "CMI", "PCAR", "WAB", "CSX", "UNP",
+    "NSC", "ODFL", "JBHT", "CHRW", "XPO", "SAIA", "LUV", "DAL", "UAL", "AAL",
+    "ALK", "URI", "FAST", "GWW", "MAS", "BLDR", "PWR", "J", "ACM",
+    # --- materials --------------------------------------------------------
+    "LIN", "APD", "SHW", "PPG", "ECL", "DOW", "LYB", "DD", "CE", "EMN",
+    "ALB", "FMC", "MOS", "CF", "NTR", "NUE", "STLD", "CLF", "X", "RS",
+    "CMC", "NEM", "FCX", "AA", "SCCO", "GOLD", "AEM", "WPM", "VMC", "MLM",
+    # --- utilities --------------------------------------------------------
+    "NEE", "DUK", "SO", "D", "AEP", "EXC", "XEL", "ED", "EIX", "WEC",
+    "ES", "DTE", "PPL", "CMS", "AEE", "CNP", "NI", "LNT", "EVRG", "PNW",
+    "AES", "SRE", "PCG", "FE", "ETR",
+    # --- REITs ------------------------------------------------------------
+    "AMT", "CCI", "SBAC", "EQIX", "DLR", "PLD", "SPG", "O", "WELL", "VTR",
+    "AVB", "EQR", "MAA", "ESS", "UDR", "CPT", "INVH", "AMH", "PSA", "EXR",
+    "CUBE", "IRM", "VICI", "GLPI",
+    # --- telecom, media ---------------------------------------------------
+    "T", "VZ", "TMUS", "CMCSA", "CHTR", "DIS", "NFLX", "WBD", "PARA", "FOXA",
+    "LYV", "OMC", "IPG", "NYT",
 )
