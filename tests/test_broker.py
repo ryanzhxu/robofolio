@@ -581,3 +581,69 @@ class TestUnexpectedOrderResponsesAreQuotedBack(unittest.TestCase):
         )
         self.assertTrue(r.submitted)
         self.assertEqual(r.message, "Submitted")
+
+
+def ex(ref="r1", symbol="CDNS", qty="6", price="310.62", comm="1.00", side="BUY"):
+    return broker.Trade(
+        symbol=symbol, side=side,
+        quantity=None if qty is None else Decimal(qty),
+        price=None if price is None else Decimal(price),
+        time="20261116-15:05:37", exchange="BATS",
+        commission=None if comm is None else Decimal(comm),
+        order_ref=ref,
+    )
+
+
+class TestFillsByRef(unittest.TestCase):
+    def test_a_single_execution_is_reported_as_itself(self):
+        f = broker.fills_by_ref([ex()])["r1"]
+        self.assertEqual((f.quantity, f.price, f.commission),
+                         (Decimal("6"), Decimal("310.62"), Decimal("1.00")))
+
+    def test_partial_executions_are_summed_and_price_weighted(self):
+        # A split fill must be recorded at what was really paid across the
+        # pieces, not at whichever row arrived last.
+        f = broker.fills_by_ref([
+            ex(qty="4", price="310.00", comm="0.60"),
+            ex(qty="2", price="311.86", comm="0.40"),
+        ])["r1"]
+        self.assertEqual(f.quantity, Decimal("6"))
+        self.assertEqual(f.price, Decimal("310.62"))   # (4*310 + 2*311.86)/6
+        self.assertEqual(f.commission, Decimal("1.00"))
+
+    def test_separate_refs_stay_separate(self):
+        out = broker.fills_by_ref([ex(ref="a"), ex(ref="b", symbol="CSCO", price="95.29")])
+        self.assertEqual(sorted(out), ["a", "b"])
+        self.assertEqual(out["b"].price, Decimal("95.29"))
+
+    def test_an_execution_with_no_ref_is_skipped(self):
+        # A manual or external order cannot be attributed to a decision.
+        self.assertEqual(broker.fills_by_ref([ex(ref="")]), {})
+
+    def test_an_execution_missing_a_price_is_skipped(self):
+        # It cannot contribute to a weighted average, and guessing would
+        # defeat the point of asking the broker.
+        self.assertEqual(broker.fills_by_ref([ex(price=None)]), {})
+
+    def test_an_execution_missing_a_quantity_is_skipped(self):
+        self.assertEqual(broker.fills_by_ref([ex(qty=None)]), {})
+
+    def test_a_nonpositive_quantity_is_skipped_rather_than_dividing_by_zero(self):
+        self.assertEqual(broker.fills_by_ref([ex(qty="0")]), {})
+
+    def test_a_missing_commission_counts_as_zero_not_as_a_failure(self):
+        f = broker.fills_by_ref([ex(comm=None)])["r1"]
+        self.assertEqual(f.commission, Decimal("0"))
+
+    def test_the_first_live_days_four_fills(self):
+        # Captured from the account on 2026-11-16.
+        rows = [
+            ex(ref="2026-11-16-CDNS-BUY", symbol="CDNS", qty="6", price="310.62"),
+            ex(ref="2026-11-16-NOW-BUY", symbol="NOW", qty="20", price="99.59"),
+            ex(ref="2026-11-16-CSCO-BUY", symbol="CSCO", qty="20", price="95.29"),
+            ex(ref="2026-11-16-PANW-BUY", symbol="PANW", qty="6", price="315.37"),
+        ]
+        out = broker.fills_by_ref(rows)
+        self.assertEqual(len(out), 4)
+        self.assertEqual(out["2026-11-16-CDNS-BUY"].price, Decimal("310.62"))
+        self.assertEqual(sum(f.commission for f in out.values()), Decimal("4.00"))

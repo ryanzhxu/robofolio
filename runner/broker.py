@@ -26,6 +26,7 @@ import time
 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from collections.abc import Iterable
 from typing import Any, Callable
 
 from runner import http
@@ -126,6 +127,60 @@ class Trade:
 
 
 _SIDES = {"B": "BUY", "S": "SELL"}
+
+
+@dataclass(frozen=True)
+class Fill:
+    """What actually happened to one client order ref, per the broker."""
+
+    quantity: Decimal
+    price: Decimal  # quantity-weighted average across partial executions
+    commission: Decimal
+
+
+def fills_by_ref(executions: Iterable[Trade]) -> dict[str, Fill]:
+    """Executions aggregated by the `cOID` the order was placed with.
+
+    The broker is the authority on three numbers, not one. Quantity was
+    already taken from it; price and commission were not, and both were
+    wrong in ways that compound:
+
+      - the book recorded the *limit* price, but a limit is a worst case,
+        not a fill. Measured on the first live day, every one of four
+        orders filled better than its limit -- by 0.19% to 1.03% -- so the
+        book overstated what it had spent by $35.75.
+      - commission was hard-coded to zero on the grounds that the order
+        response does not report one. True of that response; this endpoint
+        reports $1.00 per order, and ignoring it understated cost by $4.
+
+    Net $31.75 of drift on day one against a 10,000 allocation, in the one
+    number the drawdown kill switch reads.
+
+    Partial executions are summed and the price is quantity-weighted, so a
+    split fill is recorded at what was really paid across the pieces rather
+    than at whichever row happened to arrive last. A row missing a usable
+    quantity or price is skipped: it cannot contribute to a weighted
+    average, and guessing would defeat the point of asking the broker.
+    """
+    totals: dict[str, tuple[Decimal, Decimal, Decimal]] = {}
+    for execution in executions:
+        ref = execution.order_ref
+        if not ref or execution.quantity is None or execution.price is None:
+            continue
+        if execution.quantity <= 0:
+            continue
+        quantity, notional, commission = totals.get(
+            ref, (Decimal(0), Decimal(0), Decimal(0))
+        )
+        totals[ref] = (
+            quantity + execution.quantity,
+            notional + execution.quantity * execution.price,
+            commission + (execution.commission or Decimal(0)),
+        )
+    return {
+        ref: Fill(quantity=quantity, price=notional / quantity, commission=commission)
+        for ref, (quantity, notional, commission) in totals.items()
+    }
 
 
 def _trade_decimal(value: Any) -> Decimal | None:

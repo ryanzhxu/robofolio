@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from unittest import mock
 
-from runner import calendar, config, killswitch, run, store
+from runner import broker, calendar, config, killswitch, run, store
 from runner.broker import OrderResult
 from runner.signals import EntrySignal
 from tests.support import FailingConnection, fail_on_state_key
@@ -98,6 +98,7 @@ class World:
         self.order_error = None
         self.calls: list[str] = []
         self.orders_placed: list[PlacedOrder] = []
+        self.executions: list = []
 
     def _call(self, name, error):
         self.calls.append(name)
@@ -129,6 +130,13 @@ class World:
             invalidation_level=self.invalidations.get(symbol),
             reason="test signal",
         )
+
+    def fills(self) -> list:
+        """Broker executions. Empty by default, so tests written before the
+        book took its price from the broker still exercise the limit-price
+        fallback they were written against."""
+        self._call("fills", None)
+        return list(self.executions)
 
     def quote(self, symbol: str) -> Decimal | None:
         self._call(f"quote:{symbol}", None)
@@ -194,6 +202,7 @@ class RunTest(unittest.TestCase):
             authenticated=w.is_authenticated,
             accounts=w.list_accounts,
             live_positions=w.live_positions,
+            fills=w.fills,
             screen=w.fetch_screen,
             entry=w.fetch_entry,
             quote=w.quote,
@@ -1123,3 +1132,54 @@ class TestUnreachableEntrySignals(RunTest):
         outcome = run.execute(self.deps(entry=entry), self.cfg(dry_run=True), TODAY)
         self.assertEqual(outcome.status, "degraded")
         self.assertIn("held AAPL", outcome.detail)
+
+
+class TestBookRecordsActualFills(RunTest):
+    """The broker is the authority on price and commission, not just quantity.
+
+    Measured on the first live day: all four orders filled better than
+    their limits, by 0.19% to 1.03%, and each carried $1.00 commission the
+    book ignored. That was $31.75 of drift on day one in the one number
+    the drawdown kill switch reads.
+    """
+
+    def _execution(self, ref, symbol, qty, price, commission="1.00"):
+        return broker.Trade(
+            symbol=symbol, side="BUY", quantity=Decimal(qty), price=Decimal(price),
+            time="20261116-15:05:37", exchange="BATS",
+            commission=Decimal(commission), order_ref=ref,
+        )
+
+    def test_the_book_records_the_fill_price_not_the_limit(self):
+        self.world.screen = ["AAPL"]
+        self.world.assessments = {"AAPL": "buy_now"}
+        self.world.prices = {"AAPL": Decimal("100")}
+        self.world.live_positions_result = {"AAPL": 20}
+        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        # Filled a dollar better than the quote the limit was derived from.
+        self.world.executions = [self._execution(ref, "AAPL", "20", "99.00")]
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+        [(symbol, quantity, entry_price, *_rest)] = store.load_positions(self.conn)
+        self.assertEqual(symbol, "AAPL")
+        self.assertEqual(Decimal(entry_price), Decimal("99.00"))
+
+    def test_commission_is_deducted_from_cash(self):
+        self.world.screen = ["AAPL"]
+        self.world.assessments = {"AAPL": "buy_now"}
+        self.world.prices = {"AAPL": Decimal("100")}
+        self.world.live_positions_result = {"AAPL": 20}
+        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        self.world.executions = [self._execution(ref, "AAPL", "20", "100.00", "1.00")]
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+        cash = Decimal(store.get_state(self.conn, store.UNINVESTED_KEY))
+        # 10000 - (20 * 100) - 1 commission
+        self.assertEqual(cash, Decimal("7999"))
+
+    def test_a_missing_execution_falls_back_to_the_limit_and_says_so(self):
+        self.world.screen = ["AAPL"]
+        self.world.assessments = {"AAPL": "buy_now"}
+        self.world.prices = {"AAPL": Decimal("100")}
+        self.world.live_positions_result = {"AAPL": 20}
+        self.world.executions = []
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+        self.assertTrue(any("no execution found" in line for line in self.logs))
