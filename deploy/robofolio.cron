@@ -29,6 +29,15 @@
 0 17 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/price_probe.py >> $HOME/robofolio/price_probe.log 2>&1
 55 20 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/price_probe.py >> $HOME/robofolio/price_probe.log 2>&1
 
+# --- buy zone probe: would a corrected near-support rule find anything? -
+# 15:45=10:45 ET, clear of the runner (which finishes ~10:02) and in a
+# liquid market. Measures a *rate*: the first run found 1 qualifying name
+# out of 98, and a rate from one observation is not a rate. Accumulating a
+# week of these is what decides whether the buy-zone design's
+# infrastructure is worth building. Reads only; places no orders and never
+# touches the strategy database.
+45 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/buy_zone_probe.py >> $HOME/robofolio/buy_zone_probe.log 2>&1
+
 # --- latency probe: is a speed edge reachable? weekdays, throwaway ------
 # 14:45=09:45 ET  16:00=11:00 ET  20:30=15:30 ET
 45 14 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/latency_probe.py >> $HOME/robofolio/latency_probe.log 2>&1

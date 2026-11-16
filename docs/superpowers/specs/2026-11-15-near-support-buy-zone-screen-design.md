@@ -101,6 +101,55 @@ the beaten-down names this screen exists to find cannot be fixed by
 widening the universe or correcting the rule. Establishing the true cause
 is the first task below, ahead of any implementation.
 
+## Measured 2026-11-16 — two of this document's premises are now settled
+
+`deploy/buy_zone_probe.py` recomputed the deployed rule locally over a
+98-name diversified sample, using the `support_levels` / `current_price`
+that `/entry` already returns. No server change was needed to learn this.
+
+**Data coverage is not the problem.** 98 of 100 names returned usable
+levels (one 500, one with no levels). So the "17 of 40" loss was *not*
+provider coverage — it is specific to `/screen/custom`'s own pipeline,
+which fetches bulk fundamentals rather than the technical snapshot
+`/entry` uses. **Consequence: build the screen on the `/entry` technical
+path, not the screen's fundamentals path.** The feared ~40% coverage hole
+does not exist.
+
+**The fix works, and is worth much less than this document assumed:**
+
+| Rule variant | buy_now hits |
+|---|---|
+| prod (deepest support) | **0 / 98** |
+| nearest support (the fix) | **1 / 98 (1.0%)** |
+| nearest support + nearest resistance | 1 / 98 |
+
+**`nearResistance` does not matter.** Zero names qualify under
+nearest-support but fail under the symmetric fix. The "symmetry is a
+trap" reasoning above was defensible but is empirically moot; measurement
+settles it, as this document demanded, and either choice is fine.
+
+**Widening the universe is not the lever this document thought it was.**
+On a broad sample the service returned `short_term_trade_only` 60,
+`wait_for_pullback` 28, `wait_for_breakout_confirmation` 10, `buy_now` 0.
+Going from 20 names to 500 mostly adds `short_term_trade_only`. The
+binding constraint is the *rule*, not the universe size.
+
+**The expensive half of this design is probably unnecessary.** 50 names
+probe in **3.8 seconds** at 5 workers. And because robofolio fans out
+`/entry` per symbol — it already does, 20 at a time — each call carries
+its own subrequest budget, so the 1000-subrequest ceiling never applies
+and no KV namespace or cron trigger is required. A 150-name universe is
+affordable today with no new infrastructure.
+
+**The caveat that governs everything above: n = 1.** A 1.0% rate resting
+on a single qualifying name (PFE, +1.2% over nearest support, RSI 45) is
+not a rate. `buy_zone_probe.py` is therefore scheduled daily at 10:45 ET;
+a week of runs turns this into a distribution. **Do not build the
+infrastructure until that distribution exists** — at 1% a 150-name
+universe yields ~1-2 candidates a day, which is enough to start
+accumulating evidence against a 5-position cap, and at 0.2% it yields
+nothing and the rule needs rethinking rather than scaling.
+
 ## Goals
 
 - `buy_now` becomes reachable on genuine near-support conditions, with no
