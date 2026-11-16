@@ -46,12 +46,15 @@
 
 # --- the one email: 21:15 UTC = 16:15 ET, after the last probe ----------
 15 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
-# --- ONE-SHOT: order path test, Monday 2026-11-16 only -----------------
-# Date-pinned (day-of-month 16, month 11) so it fires once and never again.
-# 15:30 UTC = 10:30 ET: after the 10:00 runner has finished and released
-# its reconciliation, before the 12:00 price probe, in a liquid market.
-# Buys one share, dumps what the positions endpoint actually returns, and
-# sells back out. Never touches the strategy database.
-# DELETE THIS BLOCK once it has run.
-30 15 16 11 * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/order_path_test.py >> $HOME/robofolio/order_path_test.log 2>&1
+# --- the one-shot order path test has been REMOVED -------------------
+# It bought one AAPL share at 10:30 ET to verify what the positions
+# endpoint actually returns. Removed before it ever ran, because the
+# strategy now places real orders at 10:00 ET: a diagnostic buying and
+# selling a share the strategy might also hold would leave the account
+# one share short of the book and halt every subsequent run on a
+# reconciliation mismatch -- blocking trading rather than de-risking it.
+# It also ran *after* the strategy, so it could never have protected the
+# run that matters. The same question is now answered by the strategy's
+# own fill confirmation, which logs loudly when the broker reports
+# nothing -- which is exactly what a wrong field name looks like.
 # <<< robofolio managed block <<<

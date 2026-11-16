@@ -1082,3 +1082,39 @@ class TestPriceSourcePrecedence(RunTest):
         )
         self.assertEqual(outcome.status, "ok")
         self.assertTrue(any("from ibkr_quote" in line for line in self.logs))
+
+
+class TestUnreachableEntrySignals(RunTest):
+    """A flaky candidate must not cost the whole day.
+
+    This used to stop the run for any symbol. With ~20 names that was
+    nearly free; over ~100 it is not, and the service does return the
+    occasional 500 (measured on WBA, 2026-11-16). Aborting costs every
+    opportunity plus the mark-to-market the kill switch runs on, so a
+    screened symbol is now skipped and only a *held* one is fatal.
+    """
+
+    def test_a_screened_symbol_that_fails_is_skipped_not_fatal(self):
+        def entry(symbol):
+            if symbol == "MSFT":
+                raise OSError("HTTP Error 500")
+            return self.world.fetch_entry(symbol)
+
+        self.world.screen = ["AAPL", "MSFT"]
+        outcome = run.execute(self.deps(entry=entry), self.cfg(dry_run=True), TODAY)
+        self.assertEqual(outcome.status, "ok")
+        self.assertTrue(any("MSFT: skipped" in line for line in self.logs))
+
+    def test_a_held_symbol_that_fails_still_stops_the_run(self):
+        # Unchanged reasoning: a held symbol whose assessment is unknown
+        # cannot be exited correctly.
+        self.hold("AAPL", 5, Decimal("300"), uninvested=Decimal("8500"))
+
+        def entry(symbol):
+            if symbol == "AAPL":
+                raise OSError("HTTP Error 500")
+            return self.world.fetch_entry(symbol)
+
+        outcome = run.execute(self.deps(entry=entry), self.cfg(dry_run=True), TODAY)
+        self.assertEqual(outcome.status, "degraded")
+        self.assertIn("held AAPL", outcome.detail)
