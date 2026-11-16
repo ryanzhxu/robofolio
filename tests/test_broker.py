@@ -384,3 +384,87 @@ class TestWirePrice(unittest.TestCase):
         self.assertIsInstance(price, float)
         self.assertEqual(price, 1092.21)
         self.assertNotIsInstance(price, str)
+
+
+# One real row, trimmed to the fields this reads. Shape taken from the live
+# gateway: every numeric arrives as a *string*, and `side` is one letter.
+FILL_ROW = {
+    "execution_id": "0000e0d5.6918a1b2.01.01",
+    "symbol": "AAPL",
+    "side": "B",
+    "trade_time": "20261116-15:30:12",
+    "trade_time_r": 1794825012000,
+    "size": "1",
+    "price": "355.40",
+    "exchange": "IEX",
+    "commission": "0.01",
+    "net_amount": 355.40,
+    "account": "DUR304183",
+    "order_ref": "robofolio-2026-11-16-AAPL",
+    "conid": "265598",
+}
+
+
+class TestTrades(unittest.TestCase):
+    def test_a_fill_row_is_parsed(self):
+        [trade] = broker.trades("u", "DUR304183", getter=lambda *a, **k: [FILL_ROW])
+        self.assertEqual(trade.symbol, "AAPL")
+        self.assertEqual(trade.side, "BUY")
+        self.assertEqual(trade.quantity, Decimal("1"))
+        self.assertEqual(trade.price, Decimal("355.40"))
+        self.assertEqual(trade.time, "20261116-15:30:12")
+        self.assertEqual(trade.commission, Decimal("0.01"))
+        self.assertEqual(trade.order_ref, "robofolio-2026-11-16-AAPL")
+
+    def test_a_sell_side_letter_becomes_sell(self):
+        row = FILL_ROW | {"side": "S"}
+        [trade] = broker.trades("u", "DUR304183", getter=lambda *a, **k: [row])
+        self.assertEqual(trade.side, "SELL")
+
+    def test_an_unrecognised_side_is_kept_verbatim(self):
+        # Reported, not guessed at -- the digest should show whatever the
+        # broker said rather than silently calling it a buy.
+        row = FILL_ROW | {"side": "X"}
+        [trade] = broker.trades("u", "DUR304183", getter=lambda *a, **k: [row])
+        self.assertEqual(trade.side, "X")
+
+    def test_rows_for_another_account_are_excluded(self):
+        other = FILL_ROW | {"account": "DUR349510", "symbol": "NVDA"}
+        rows = [FILL_ROW, other]
+        trades = broker.trades("u", "DUR304183", getter=lambda *a, **k: rows)
+        self.assertEqual([t.symbol for t in trades], ["AAPL"])
+
+    def test_a_row_with_no_account_field_is_kept(self):
+        # Only an explicit *different* account excludes a row. A missing
+        # field must not hide a fill that did happen.
+        row = {k: v for k, v in FILL_ROW.items() if k != "account"}
+        trades = broker.trades("u", "DUR304183", getter=lambda *a, **k: [row])
+        self.assertEqual(len(trades), 1)
+
+    def test_a_malformed_row_is_skipped_not_fatal(self):
+        rows = ["nonsense", {"symbol": "KO"}, FILL_ROW]
+        trades = broker.trades("u", "DUR304183", getter=lambda *a, **k: rows)
+        self.assertEqual([t.symbol for t in trades], ["KO", "AAPL"])
+
+    def test_an_unparseable_number_becomes_none_rather_than_raising(self):
+        row = FILL_ROW | {"price": "", "size": "n/a", "commission": None}
+        [trade] = broker.trades("u", "DUR304183", getter=lambda *a, **k: [row])
+        self.assertIsNone(trade.price)
+        self.assertIsNone(trade.quantity)
+        self.assertIsNone(trade.commission)
+
+    def test_a_non_list_body_yields_no_trades(self):
+        self.assertEqual(broker.trades("u", "DUR304183", getter=lambda *a, **k: {}), [])
+
+    def test_the_account_is_not_in_the_url(self):
+        # The endpoint is account-less and returns every account the session
+        # can see; filtering is this function's job. Putting the id in the
+        # path would 404.
+        seen = []
+
+        def getter(url, *a, **k):
+            seen.append(url)
+            return []
+
+        broker.trades("https://localhost:5000/v1/api", "DUR304183", getter=getter)
+        self.assertEqual(seen, ["https://localhost:5000/v1/api/iserver/account/trades"])

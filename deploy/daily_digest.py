@@ -18,16 +18,28 @@ offsets, which keeps it stateless and safe to re-run. For market-hours
 entries the UTC and Eastern dates agree (the session is 14:30-21:00 UTC),
 so one date string matches both the runner's Eastern stamps and the
 probes' UTC ones.
+
+The trade list is the one section that does not come from a log. It is read
+from the broker, because the account is the only authoritative record of
+what was actually executed -- the runner's log says what it *decided* and
+what it *submitted*, which is a weaker claim, and it says nothing at all
+about an order placed by a diagnostic or by hand. A broker that cannot be
+reached is reported as unknown and never as a flat day: those two readings
+must not look alike, or the mail quietly becomes reassuring exactly when
+something is wrong.
 """
 
+import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from runner import notify  # noqa: E402
+from runner import broker, notify  # noqa: E402
+from runner.config import load_config  # noqa: E402
 
 HOME = Path.home() / "robofolio"
 SOURCES = [
@@ -36,6 +48,8 @@ SOURCES = [
     ("Latency probe", HOME / "latency_probe.log"),
     ("Order path test (one-shot)", HOME / "order_path_test.log"),
 ]
+
+EASTERN = ZoneInfo("America/New_York")
 
 
 def todays_entries(path: Path, date_stamp: str) -> list[str]:
@@ -60,11 +74,98 @@ def todays_entries(path: Path, date_stamp: str) -> list[str]:
     return kept
 
 
+def et_clock(trade_time: str) -> str:
+    """The gateway's UTC "YYYYMMDD-HH:MM:SS" as an Eastern clock time.
+
+    Fills are easiest to read against the session you watched, and the
+    gateway reports UTC. An unparseable stamp is passed through untouched
+    rather than guessed at.
+    """
+    try:
+        stamp = datetime.strptime(trade_time, "%Y%m%d-%H:%M:%S")
+    except ValueError:
+        return trade_time
+    return f"{stamp.replace(tzinfo=timezone.utc).astimezone(EASTERN):%H:%M:%S} ET"
+
+
+def _carries_a_date(trade_time: str) -> bool:
+    """True if `trade_time` opens with something that could be a YYYYMMDD."""
+    return len(trade_time) >= 8 and trade_time[:8].isdigit()
+
+
+def todays_trades(rows: list[broker.Trade], date_stamp: str) -> list[broker.Trade]:
+    """`rows` filtered to `date_stamp`, which the gateway stamps as UTC.
+
+    The endpoint answers with roughly a week of history, so without this
+    filter every digest would re-report the same fills until they aged out.
+
+    A row is only excluded on a date that is *present and different*. One
+    with no readable date is kept, whatever else it contains: silently
+    under-reporting a fill that really happened is the worse error, and the
+    line shows its raw stamp so the reader can see why it is there.
+    """
+    compact = date_stamp.replace("-", "")
+    return [
+        t for t in rows if not _carries_a_date(t.time) or t.time.startswith(compact)
+    ]
+
+
+def _number(value, places: str = "2") -> str:
+    """A trade figure for display, or "?" when the broker did not give one."""
+    if value is None:
+        return "?"
+    return f"{value:,.{places}f}" if places == "2" else f"{value:,g}"
+
+
+def format_trade(t: broker.Trade) -> str:
+    ref = f"  ref {t.order_ref}" if t.order_ref else ""
+    venue = f" on {t.exchange}" if t.exchange else ""
+    return (
+        f"  {et_clock(t.time):>12}  {t.side:<4} {_number(t.quantity, 'g'):>6} "
+        f"{t.symbol:<6} @ {_number(t.price):>10}{venue}"
+        f"  fee {_number(t.commission)}{ref}"
+    )
+
+
+def trades_section(
+    fetch: Callable[[], list[broker.Trade]], date_stamp: str
+) -> tuple[str, int | None]:
+    """(rendered section, count) for today's fills; count is None if unknown.
+
+    `fetch` is injected so this is testable without a gateway, and its
+    failure is caught here rather than allowed to kill the mail: a digest
+    that does not send because the broker was down reports nothing at all,
+    which is the one outcome worse than reporting a gap.
+    """
+    try:
+        rows = todays_trades(fetch(), date_stamp)
+    except Exception as exc:
+        return f"  (could not read trades from the broker: {exc})", None
+    if not rows:
+        return "  (no trades today)", 0
+    return "\n".join(format_trade(t) for t in rows), len(rows)
+
+
+def trade_count_suffix(count: int | None) -> str:
+    """The subject-line phrase for `count`, keeping unknown distinct from zero."""
+    if count is None:
+        return "trades unknown"
+    if count == 0:
+        return "no trades"
+    return f"{count} trade" if count == 1 else f"{count} trades"
+
+
 def main() -> int:
-    now_et = datetime.now(ZoneInfo("America/New_York"))
+    now_et = datetime.now(EASTERN)
     date_stamp = now_et.date().isoformat()
 
-    sections, total_lines = [], 0
+    cfg = load_config(os.environ)
+    trades, trade_count = trades_section(
+        lambda: broker.trades(cfg.gateway_base, cfg.account_id), date_stamp
+    )
+
+    sections = [f"--- Trades on {cfg.account_id or '(no account configured)'} ---\n{trades}"]
+    total_lines = 0
     for title, path in SOURCES:
         lines = todays_entries(path, date_stamp)
         total_lines += len(lines)
@@ -79,7 +180,13 @@ def main() -> int:
         "no runner entry today",
     )
 
-    subject = f"robofolio {date_stamp}: {verdict.split('run finished: ')[-1]}"
+    # The subject carries the trade count because that is the question the
+    # mail exists to answer; the runner's verdict alone says "ok" on a day
+    # it decided to do nothing, which reads the same as a day it traded.
+    subject = (
+        f"robofolio {date_stamp}: {trade_count_suffix(trade_count)}"
+        f" · {verdict.split('run finished: ')[-1]}"
+    )
     message = (
         f"robofolio digest for {date_stamp} ({now_et:%A})\n"
         f"{verdict}\n\n"

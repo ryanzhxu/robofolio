@@ -94,6 +94,84 @@ def live_positions(
     return positions
 
 
+@dataclass(frozen=True)
+class Trade:
+    symbol: str
+    side: str  # "BUY" | "SELL", or the broker's own string if unrecognised
+    quantity: Decimal | None
+    price: Decimal | None
+    time: str  # the gateway's "YYYYMMDD-HH:MM:SS", UTC
+    exchange: str
+    commission: Decimal | None
+    order_ref: str
+
+
+_SIDES = {"B": "BUY", "S": "SELL"}
+
+
+def _trade_decimal(value: Any) -> Decimal | None:
+    """A gateway numeric field as Decimal, or None if it is not one.
+
+    Every number in a trade row arrives as a *string*, and an absent value
+    can be `None` or `""`. A field that will not parse must read as unknown
+    rather than raise -- this feeds a report, and losing the whole day's
+    trade list to one odd commission field would be a poor trade.
+    """
+    if value is None:
+        return None
+    try:
+        return Decimal(str(value).strip())
+    except InvalidOperation:
+        return None
+
+
+def trades(
+    base: str, account_id: str, *, getter: Callable[..., Any] = http.get_json
+) -> list[Trade]:
+    """Executions the gateway reports for `account_id`, newest-first as given.
+
+    This is the authoritative record of what actually happened to the
+    account, which is a different and stronger claim than what the strategy
+    believes it did: it also shows a diagnostic order, a manual order, or a
+    fill the runner never recorded because it crashed between placing and
+    writing.
+
+    The endpoint takes no account in its path and answers for every account
+    the session can see, so the filter is applied here. A row whose
+    `account` is some *other* account is dropped; a row with no account
+    field at all is kept, because a missing field is not evidence the fill
+    belongs to someone else.
+
+    Parsing is faithful rather than judgmental, as in signals.py: a
+    malformed row is skipped instead of failing the batch, and an
+    unparseable number becomes None meaning *unknown*.
+    """
+    body = getter(f"{base}/iserver/account/trades")
+    if not isinstance(body, list):
+        return []
+    out: list[Trade] = []
+    for row in body:
+        if not isinstance(row, dict):
+            continue
+        account = row.get("account")
+        if isinstance(account, str) and account and account != account_id:
+            continue
+        side = str(row.get("side", ""))
+        out.append(
+            Trade(
+                symbol=str(row.get("symbol", "")),
+                side=_SIDES.get(side, side),
+                quantity=_trade_decimal(row.get("size")),
+                price=_trade_decimal(row.get("price")),
+                time=str(row.get("trade_time", "")),
+                exchange=str(row.get("exchange", "")),
+                commission=_trade_decimal(row.get("commission")),
+                order_ref=str(row.get("order_ref", "")),
+            )
+        )
+    return out
+
+
 def _search_conid(base: str, symbol: str, poster: Callable[..., Any]) -> int | None:
     body = poster(f"{base}/iserver/secdef/search", {"symbol": symbol})
     if not isinstance(body, list) or not body:
