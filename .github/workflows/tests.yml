@@ -1,0 +1,50 @@
+# Runs the test suite on every push to main and every pull request.
+#
+# Why this exists: until now "verified" meant verified on whichever
+# machine happened to run `make test`, and that machine was not the one
+# that trades. The box runs Python 3.12.3; development has been happening
+# on 3.15. The suite had therefore never once executed on the interpreter
+# that actually places orders, which is the only interpreter whose
+# behaviour matters.
+#
+# So the version here is pinned to the box's, deliberately, and is not a
+# matrix. A matrix would answer "does this code work across Pythons",
+# which is a question this project does not have -- it has exactly one
+# deployment target. When the box is upgraded, change this line in the
+# same commit, so the two cannot drift silently.
+#
+# There is no install step because there is nothing to install: the
+# project is stdlib-only, by design (deploy/install.sh:11 -- the box has
+# no venv and does not need one). If a `pip install` ever appears here,
+# that invariant has been broken and the box will not run the code.
+#
+# What this does NOT do: verify the deployed box is running this code.
+# `git push` and "the box runs that code" remain unrelated events --
+# redeploy is still a manual step via deploy/install.sh. CI proves the
+# commit is sound, not that it is live.
+
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Show the interpreter under test
+        run: python --version
+
+      - name: Run the suite
+        run: python -m unittest discover -s tests -v
