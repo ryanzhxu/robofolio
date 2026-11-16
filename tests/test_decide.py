@@ -26,6 +26,7 @@ def cfg(**overrides):
         signals_base="https://finance-api.rxlab.workers.dev",
         db_path=":memory:",
         dry_run=True,
+        limit_slippage=Decimal("0.002"),
         healthcheck_url=None,
         finnhub_key=None,
     )
@@ -191,3 +192,54 @@ class TestLoadConfig(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCrossTheSpread(unittest.TestCase):
+    """Limits are placed *through* the quote so they can actually fill.
+
+    A limit at the quote is not a price anyone is offering -- a buy fills
+    against the ask, and the quote is a last trade from a different venue.
+    Every run before this priced at the quote and nothing ever filled.
+    """
+
+    def test_a_buy_limit_sits_above_the_quote(self):
+        self.assertEqual(decide.buy_limit(Decimal("100"), Decimal("0.002")), Decimal("100.200"))
+
+    def test_a_sell_limit_sits_below_the_quote(self):
+        self.assertEqual(decide.sell_limit(Decimal("100"), Decimal("0.002")), Decimal("99.800"))
+
+    def test_zero_slippage_leaves_the_price_alone(self):
+        # The escape hatch: ROBOFOLIO_LIMIT_SLIPPAGE=0 restores the old
+        # behaviour exactly, without a code change.
+        self.assertEqual(decide.buy_limit(Decimal("100"), Decimal("0")), Decimal("100"))
+        self.assertEqual(decide.sell_limit(Decimal("100"), Decimal("0")), Decimal("100"))
+
+    def test_an_open_is_priced_through_the_quote(self):
+        a = decide.decide(sig("AAPL", "buy_now"), empty_book(), cfg(), Decimal("100"))
+        self.assertEqual(a.kind, "open")
+        self.assertGreater(a.limit_price, Decimal("100"))
+
+    def test_an_open_is_sized_against_the_limit_not_the_quote(self):
+        # 2000 / 100 = 20 shares at the quote, but the budget has to hold
+        # at the worst price the order can fill at: 2000 / 100.2 = 19.
+        a = decide.decide(
+            sig("AAPL", "buy_now"),
+            empty_book(),
+            cfg(per_position_usd=Decimal("2000"), limit_slippage=Decimal("0.002")),
+            Decimal("100"),
+        )
+        self.assertEqual(a.quantity, 19)
+        self.assertLessEqual(a.quantity * a.limit_price, Decimal("2000"))
+
+    def test_an_avoid_exit_is_priced_below_the_quote(self):
+        a = decide.decide(sig("AAPL", "avoid"), book_holding("AAPL"), cfg(), Decimal("100"))
+        self.assertEqual(a.kind, "close")
+        self.assertLess(a.limit_price, Decimal("100"))
+
+    def test_an_invalidation_exit_is_priced_below_the_quote(self):
+        # An exit that does not fill is worse than an entry that does not:
+        # the position stays on while the strategy is asking to be out.
+        bk = book_holding("AAPL", invalidation=Decimal("300"))
+        a = decide.decide(sig("AAPL", "wait_for_pullback"), bk, cfg(), Decimal("299"))
+        self.assertEqual(a.kind, "close")
+        self.assertLess(a.limit_price, Decimal("299"))

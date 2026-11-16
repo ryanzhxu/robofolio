@@ -42,6 +42,7 @@ class Config:
     signals_base: str
     db_path: str
     dry_run: bool
+    limit_slippage: Decimal
     healthcheck_url: str | None
     finnhub_key: str | None
 
@@ -64,6 +65,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         signals_base=env.get("ROBOFOLIO_SIGNALS_BASE") or SIGNALS_BASE_DEFAULT,
         db_path=env.get("ROBOFOLIO_DB_PATH", ""),
         dry_run=env.get("ROBOFOLIO_DRY_RUN") != "false",
+        limit_slippage=Decimal(env.get("ROBOFOLIO_LIMIT_SLIPPAGE") or "0.002"),
         healthcheck_url=env.get("ROBOFOLIO_HEALTHCHECK_URL") or None,
         finnhub_key=env.get("ROBOFOLIO_FINNHUB_KEY") or None,
     )
