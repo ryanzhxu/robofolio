@@ -173,6 +173,14 @@ class TestLoadConfig(unittest.TestCase):
             config.load_config({}).signals_base, "https://api.stock.ryanxu.dev"
         )
 
+    def test_an_empty_signals_base_falls_back_to_the_default(self):
+        # A CI job that exports the variable unconditionally passes "".
+        # Treating that as a real value would point every request at a
+        # hostless URL and degrade the run on an unexplained screener
+        # failure.
+        out = config.load_config({"ROBOFOLIO_SIGNALS_BASE": ""})
+        self.assertEqual(out.signals_base, "https://api.stock.ryanxu.dev")
+
     def test_the_signals_base_is_overridable_from_the_environment(self):
         # The override is the rollback path if the custom domain ever fails:
         # workers.dev still answers, and switching back is an ~/.env edit

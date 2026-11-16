@@ -1,0 +1,56 @@
+# Checks that the live signals service still answers the way the runner
+# assumes. Separate workflow from `tests` on purpose, for two reasons.
+#
+# It calls someone else's service, so it can fail for reasons that have
+# nothing to do with the commit. Putting it in the `tests` job would mean
+# a provider outage turns every PR red, and a check that cries wolf stops
+# being read -- the same reasoning that replaced eight per-job emails with
+# one digest.
+#
+# And it is not a property of a commit at all. Nothing a robofolio change
+# can do will break it; what breaks it is the *service* changing
+# underneath us. So it runs on a clock rather than on a push: the thing
+# being watched moves on its own schedule, not ours.
+#
+# Timed at 13:30 UTC = 08:30 ET, deliberately ahead of the runner's
+# 15:00 UTC / 10:00 ET slot. A contract that moved overnight is then known
+# before the strategy trades on it, rather than after.
+#
+# This cannot gate a merge, and that is correct -- its job is to tell us
+# the server moved, not to block our own work. Branch protection is
+# unavailable on this repo anyway.
+
+name: contract
+
+on:
+  schedule:
+    - cron: "30 13 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      signals_base:
+        description: "Signals base URL to check (blank = the production default)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # Pinned to the box's interpreter, same as tests.yml. See the
+          # comment there for why this is not a matrix.
+          python-version: "3.12"
+
+      - name: Check the signals contract
+        # Left blank, load_config falls back to the production default,
+        # so a scheduled run checks exactly what the runner calls. Set the
+        # input to aim this at QA instead.
+        env:
+          ROBOFOLIO_SIGNALS_BASE: ${{ github.event.inputs.signals_base }}
+        run: make contract
