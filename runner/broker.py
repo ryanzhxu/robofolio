@@ -329,19 +329,51 @@ def _is_confirmation_prompt(entry: dict) -> bool:
     return "id" in entry and "message" in entry
 
 
+# How much of an unrecognised response to quote back. Enough to identify
+# the shape and read an error message, short enough that a log line stays
+# one line.
+_RESPONSE_EXCERPT = 400
+
+
+def _describe(response: Any) -> str:
+    """A short, safe rendering of whatever the gateway actually sent."""
+    text = repr(response)
+    if len(text) > _RESPONSE_EXCERPT:
+        text = text[:_RESPONSE_EXCERPT] + "..."
+    return text
+
+
 def _parse_order_response(response: Any) -> OrderResult | None:
     """An OrderResult if `response` is final (success or hard failure), else
-    None if it's an unresolved confirmation prompt that still needs a reply."""
+    None if it's an unresolved confirmation prompt that still needs a reply.
+
+    An unrecognised response quotes itself back in the message. This cost a
+    real order: on 2026-11-16, the first day the strategy traded, four
+    orders filled and a fifth (ZS) failed with a bare "unexpected response
+    from order endpoint" -- which says only that the gateway did not send
+    what this function expected, and nothing whatsoever about what it *did*
+    send. The run log is the only record an unattended process leaves, and
+    a diagnostic that omits the evidence cannot be diagnosed later.
+
+    This is the same failure as the `ticker` / `contractDesc` bug the day
+    before: an error path nobody had ever seen real data from.
+    """
     if not isinstance(response, list) or not response:
-        return OrderResult(False, None, 0, "unexpected response from order endpoint")
+        return OrderResult(
+            False, None, 0, f"unexpected response from order endpoint: {_describe(response)}"
+        )
     first = response[0]
     if not isinstance(first, dict):
-        return OrderResult(False, None, 0, "unexpected response from order endpoint")
+        return OrderResult(
+            False, None, 0, f"unexpected row in order response: {_describe(response)}"
+        )
     if _is_confirmation_prompt(first):
         return None
     order_id = first.get("order_id")
     if order_id is None:
-        return OrderResult(False, None, 0, "order endpoint returned no order_id")
+        return OrderResult(
+            False, None, 0, f"order endpoint returned no order_id: {_describe(first)}"
+        )
     return OrderResult(True, str(order_id), 0, str(first.get("order_status", "")))
 
 
@@ -385,4 +417,10 @@ def place_limit_order(
     result = _parse_order_response(response)
     if result is not None:
         return result
-    return OrderResult(False, None, 0, "confirmation prompt not resolved after maximum reply attempts")
+    return OrderResult(
+        False,
+        None,
+        0,
+        "confirmation prompt not resolved after maximum reply attempts: "
+        f"{_describe(response)}",
+    )
