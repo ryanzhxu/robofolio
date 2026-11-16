@@ -515,3 +515,69 @@ class TestLivePositionsFieldNames(unittest.TestCase):
         ]
         out = broker.live_positions("u", "DUR304183", getter=lambda *a, **k: rows)
         self.assertEqual(out, {"CDNS": 6, "CSCO": 20, "NOW": 20, "PANW": 6})
+
+
+class TestUnexpectedOrderResponsesAreQuotedBack(unittest.TestCase):
+    """An error message that omits the evidence cannot be diagnosed later.
+
+    This cost a real order. On the first day the strategy traded, four
+    orders filled and a fifth failed with a bare "unexpected response from
+    order endpoint" -- which says only that the gateway did not send what
+    was expected, and nothing about what it did send. The run log is the
+    only record an unattended process leaves.
+    """
+
+    def test_a_non_list_response_is_quoted(self):
+        r = broker.place_limit_order(
+            "u", "DUR304183", 1, "BUY", 1, Decimal("1"), "ref",
+            poster=lambda *a, **k: {"error": "Order value exceeds limit"},
+        )
+        self.assertFalse(r.submitted)
+        self.assertIn("Order value exceeds limit", r.message)
+
+    def test_an_empty_list_response_is_quoted(self):
+        r = broker.place_limit_order(
+            "u", "DUR304183", 1, "BUY", 1, Decimal("1"), "ref", poster=lambda *a, **k: [],
+        )
+        self.assertFalse(r.submitted)
+        self.assertIn("[]", r.message)
+
+    def test_a_non_dict_row_is_quoted(self):
+        r = broker.place_limit_order(
+            "u", "DUR304183", 1, "BUY", 1, Decimal("1"), "ref",
+            poster=lambda *a, **k: ["rejected: no market data permissions"],
+        )
+        self.assertFalse(r.submitted)
+        self.assertIn("no market data permissions", r.message)
+
+    def test_a_missing_order_id_quotes_the_row(self):
+        r = broker.place_limit_order(
+            "u", "DUR304183", 1, "BUY", 1, Decimal("1"), "ref",
+            poster=lambda *a, **k: [{"error": "insufficient buying power"}],
+        )
+        self.assertFalse(r.submitted)
+        self.assertIn("insufficient buying power", r.message)
+
+    def test_an_unresolved_prompt_chain_quotes_the_last_response(self):
+        r = broker.place_limit_order(
+            "u", "DUR304183", 1, "BUY", 1, Decimal("1"), "ref",
+            poster=lambda *a, **k: [{"id": "p1", "message": ["are you sure"]}],
+        )
+        self.assertFalse(r.submitted)
+        self.assertIn("are you sure", r.message)
+
+    def test_a_long_response_is_truncated_to_one_log_line(self):
+        r = broker.place_limit_order(
+            "u", "DUR304183", 1, "BUY", 1, Decimal("1"), "ref",
+            poster=lambda *a, **k: {"detail": "x" * 5000},
+        )
+        self.assertLess(len(r.message), 500)
+        self.assertIn("...", r.message)
+
+    def test_a_successful_order_message_is_unchanged(self):
+        r = broker.place_limit_order(
+            "u", "DUR304183", 1, "BUY", 1, Decimal("1"), "ref",
+            poster=lambda *a, **k: [{"order_id": "123", "order_status": "Submitted"}],
+        )
+        self.assertTrue(r.submitted)
+        self.assertEqual(r.message, "Submitted")
