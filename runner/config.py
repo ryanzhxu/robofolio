@@ -17,6 +17,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 
+# The signals service, on a hostname we own rather than Cloudflare's shared
+# workers.dev one. The Worker still answers on
+# https://finance-api.rxlab.workers.dev as well, so this is reversible by
+# setting ROBOFOLIO_SIGNALS_BASE -- but the default is what the box actually
+# runs on, because ~/.env has never set that variable.
+#
+# Two reasons the custom domain is the better default. workers.dev is a
+# shared domain that appears on corporate and regional blocklists wholesale,
+# and this hostname is a hard dependency of an unattended trading runner. And
+# a name we own can be repointed at a different Worker or provider without
+# touching this file at all.
+SIGNALS_BASE_DEFAULT = "https://api.stock.ryanxu.dev"
+
 
 @dataclass(frozen=True)
 class Config:
@@ -41,7 +54,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         max_positions=int(env.get("ROBOFOLIO_MAX_POSITIONS", "5")),
         drawdown_limit=Decimal(env.get("ROBOFOLIO_DRAWDOWN_LIMIT", "0.10")),
         gateway_base=env.get("ROBOFOLIO_GATEWAY_BASE", "https://localhost:5000/v1/api"),
-        signals_base=env.get("ROBOFOLIO_SIGNALS_BASE", "https://finance-api.rxlab.workers.dev"),
+        signals_base=env.get("ROBOFOLIO_SIGNALS_BASE", SIGNALS_BASE_DEFAULT),
         db_path=env.get("ROBOFOLIO_DB_PATH", ""),
         dry_run=env.get("ROBOFOLIO_DRY_RUN") != "false",
         healthcheck_url=env.get("ROBOFOLIO_HEALTHCHECK_URL") or None,

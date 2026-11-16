@@ -165,6 +165,21 @@ class TestLoadConfig(unittest.TestCase):
         self.assertTrue(config.load_config({"ROBOFOLIO_DRY_RUN": "False"}).dry_run)
         self.assertTrue(config.load_config({"ROBOFOLIO_DRY_RUN": "0"}).dry_run)
 
+    def test_the_signals_base_default_is_the_owned_hostname(self):
+        # The box's ~/.env does not set ROBOFOLIO_SIGNALS_BASE, so this
+        # default *is* production. Nothing else pinned it, which is how it
+        # could have been changed silently.
+        self.assertEqual(
+            config.load_config({}).signals_base, "https://api.stock.ryanxu.dev"
+        )
+
+    def test_the_signals_base_is_overridable_from_the_environment(self):
+        # The override is the rollback path if the custom domain ever fails:
+        # workers.dev still answers, and switching back is an ~/.env edit
+        # with no redeploy.
+        out = config.load_config({"ROBOFOLIO_SIGNALS_BASE": "https://example.test"})
+        self.assertEqual(out.signals_base, "https://example.test")
+
 
 if __name__ == "__main__":
     unittest.main()
