@@ -11,8 +11,9 @@ later module's job (it must refuse to act on it); this layer only reports
 what the service said.
 """
 
+import re
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 from runner import http
@@ -36,6 +37,42 @@ class EntrySignal:
     current_price: Decimal | None
     invalidation_level: Decimal | None
     reason: str
+    # The technical levels the assessment was derived from. Parsed because
+    # the service's own near-support comparison reads the *deepest* of
+    # these rather than the nearest one below price, and the correction
+    # (runner/nearsupport.py) needs the same inputs the service had.
+    support_levels: tuple[Decimal, ...] = ()
+    resistance_levels: tuple[Decimal, ...] = ()
+
+
+_RSI_IN_REASON = re.compile(r"RSI\s+(\d+)")
+
+
+def rsi_from_reason(reason: str) -> int | None:
+    """The RSI the service embedded in its prose, or None if not stated.
+
+    RSI is not a field on the response; it appears only inside `reason`
+    ("RSI 61 - vs 20D 2.9% - ..."). The decision rule needs it, so it is
+    recovered here rather than guessed at. An absent or unparseable value
+    is None, which the rule treats the way the service treats a null RSI.
+    """
+    match = _RSI_IN_REASON.search(reason or "")
+    return int(match.group(1)) if match else None
+
+
+def _decimal_tuple(value: Any) -> tuple[Decimal, ...]:
+    """A JSON array of numbers as Decimals, skipping anything unusable."""
+    if not isinstance(value, list):
+        return ()
+    out = []
+    for item in value:
+        if item is None:
+            continue
+        try:
+            out.append(Decimal(str(item)))
+        except InvalidOperation:
+            continue
+    return tuple(out)
 
 
 def _decimal_or_none(value: Any) -> Decimal | None:
@@ -76,4 +113,6 @@ def fetch_entry(
         current_price=_decimal_or_none(body.get("current_price")),
         invalidation_level=_decimal_or_none(body.get("invalidation_level")),
         reason=body.get("reason", ""),
+        support_levels=_decimal_tuple(body.get("support_levels")),
+        resistance_levels=_decimal_tuple(body.get("resistance_levels")),
     )

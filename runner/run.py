@@ -60,18 +60,31 @@ import datetime
 import os
 import sqlite3
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Callable
 
-from runner import book, broker, calendar, decide, finnhub, killswitch, monitor, signals, store
+from runner import (
+    book,
+    broker,
+    calendar,
+    decide,
+    finnhub,
+    killswitch,
+    monitor,
+    nearsupport,
+    signals,
+    store,
+    universe,
+)
 from runner.book import Book, Position
 from runner.config import Config, load_config
 
-# The screener returns exactly 20 names for this universe; all of them are
-# assessed. Nothing is dropped before the decision stage, so a day's log
-# shows every candidate that was considered, and the 5-position cap in
-# `decide` is the only thing limiting how many can be opened.
+# Retained only for the live contract check in contract/. The strategy no
+# longer screens: `limit` makes the service slice its universe *before*
+# fetching, so no request can see more than ~20 names, and the screen ranks
+# on fundamentals rather than proximity to support. Candidates now come from
+# runner/universe.py. See that module for the measurements behind this.
 SCREEN_UNIVERSE = "SP500"
 SCREEN_LIMIT = 20
 
@@ -238,18 +251,53 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     ranks = {symbol: position for position, symbol in enumerate(screened, start=1)}
     entries: dict[str, signals.EntrySignal] = {}
     prices: dict[str, Decimal] = {}
+    held_symbols = set(book.held_symbols(bk))
+    unreachable: list[str] = []
     for symbol in symbols:
         try:
-            entries[symbol] = deps.entry(symbol)
+            signal = deps.entry(symbol)
         except Exception as exc:
-            # Partial signal data is worse than none: a held symbol whose
-            # assessment is unknown cannot be exited correctly, and the
-            # design forbids trading on stale signals.
-            return _stop(deps, today, "degraded", f"entry signal unreachable for {symbol}: {exc!r}")
-        price, source = _resolve_price(deps, entries[symbol])
+            # A *held* symbol whose assessment is unknown cannot be exited
+            # correctly, so the run still stops for one of those -- the
+            # original reasoning, unchanged.
+            #
+            # A screened symbol is different, and this used to stop the run
+            # too. With a 20-name universe that was nearly free; over ~100
+            # names it is not. One flaky symbol would abort the whole day,
+            # and the service does return the occasional 500 -- measured on
+            # WBA, 2026-11-16. Skipping a candidate costs at most one
+            # opportunity; aborting costs every opportunity plus the
+            # mark-to-market the kill switch runs on.
+            if symbol in held_symbols:
+                return _stop(
+                    deps, today, "degraded", f"entry signal unreachable for held {symbol}: {exc!r}"
+                )
+            unreachable.append(symbol)
+            deps.log(f"{symbol}: skipped, entry signal unreachable: {exc!r}")
+            continue
+
+        # The service reads its *deepest* support level when asking whether
+        # price is near support, so `buy_now` is effectively unreachable.
+        # This re-evaluates the service's own rule, with its own thresholds,
+        # against the nearest support instead. See runner/nearsupport.py --
+        # including why this is a temporary workaround.
+        corrected = nearsupport.corrected_assessment(signal)
+        if corrected is not None:
+            deps.log(
+                f"{symbol}: corrected {signal.assessment} -> {corrected}; "
+                f"{nearsupport.explain(signal)}"
+            )
+            signal = replace(signal, assessment=corrected)
+
+        entries[symbol] = signal
+        price, source = _resolve_price(deps, signal)
         if price is not None:
             prices[symbol] = price
-        deps.log(f"{symbol}: {entries[symbol].assessment}, price {price} from {source}")
+        deps.log(f"{symbol}: {signal.assessment}, price {price} from {source}")
+
+    if unreachable:
+        deps.log(f"{len(unreachable)} candidate(s) skipped as unreachable: {', '.join(unreachable)}")
+    symbols = [s for s in symbols if s in entries]
 
     # 6a. Could this day have acted at all? Both clients tolerate a
     #     response that changed shape -- `fetch_screen` returns [] for an
@@ -802,7 +850,7 @@ def _wire(conn: sqlite3.Connection, cfg: Config) -> Deps:
         authenticated=lambda: broker.is_authenticated(cfg.gateway_base),
         accounts=lambda: broker.list_accounts(cfg.gateway_base),
         live_positions=lambda: broker.live_positions(cfg.gateway_base, cfg.account_id),
-        screen=lambda: signals.fetch_screen(cfg.signals_base, SCREEN_UNIVERSE, SCREEN_LIMIT),
+        screen=lambda: list(universe.UNIVERSE),
         entry=lambda symbol: signals.fetch_entry(cfg.signals_base, symbol),
         quote=quote,
         live_quote=live_quote,
