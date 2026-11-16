@@ -76,8 +76,27 @@ def live_positions(
 ) -> dict[str, int]:
     """Current broker-side holdings as {ticker: whole-share quantity}.
 
-    A row missing a usable ticker or quantity is skipped rather than failing
-    the whole read.
+    **The symbol field is `contractDesc`, not `ticker`.** Measured against
+    the live gateway on 2026-11-16, holding four real positions:
+
+        {"acctId": "DUR304183", "conid": 5552, "contractDesc": "CDNS",
+         "position": 6.0, "mktPrice": 309.49, "avgCost": 310.79, ...}
+
+    There is no `ticker` key at all. This had never been verified because
+    no position had ever existed -- the endpoint returns [] when flat,
+    which proves nothing -- and reading the wrong key made every live read
+    return {}. That is the single worst shape this function can return:
+    `_confirm_fills` treats an empty read as "no fill information" and
+    falls back to submitted quantities, and the next run's reconciliation
+    compares {} against a book holding real stock and halts.
+
+    That is exactly what happened on the first day it ever traded. Four
+    orders filled, the book recorded them from the submitted quantities,
+    and the run still went `degraded`.
+
+    `ticker` is still read first, so a gateway that does supply it keeps
+    working. A row missing both, or missing a quantity, is skipped rather
+    than failing the whole read.
     """
     body = getter(f"{base}/portfolio/{account_id}/positions/0")
     if not isinstance(body, list):
@@ -86,7 +105,7 @@ def live_positions(
     for row in body:
         if not isinstance(row, dict):
             continue
-        ticker = row.get("ticker")
+        ticker = row.get("ticker") or row.get("contractDesc")
         quantity = row.get("position")
         if not isinstance(ticker, str) or quantity is None:
             continue

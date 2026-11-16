@@ -468,3 +468,50 @@ class TestTrades(unittest.TestCase):
 
         broker.trades("https://localhost:5000/v1/api", "DUR304183", getter=getter)
         self.assertEqual(seen, ["https://localhost:5000/v1/api/iserver/account/trades"])
+
+
+# The real shape, captured from the live gateway on 2026-11-16 while the
+# account held four positions. Note: no "ticker" key anywhere.
+LIVE_POSITION_ROW = {
+    "acctId": "DUR304183",
+    "conid": 5552,
+    "contractDesc": "CDNS",
+    "position": 6.0,
+    "mktPrice": 309.4881592,
+    "mktValue": 1856.93,
+    "currency": "USD",
+    "avgCost": 310.78666965,
+    "unrealizedPnl": -7.79,
+    "assetClass": "STK",
+}
+
+
+class TestLivePositionsFieldNames(unittest.TestCase):
+    def test_the_symbol_comes_from_contract_desc(self):
+        # The field names had never been verified: the endpoint returns []
+        # when flat, so every earlier check proved nothing. Reading the
+        # wrong key returned {} on the first day the account ever held
+        # stock, which reads as "the account is flat" and halts the next
+        # run on a reconciliation mismatch.
+        out = broker.live_positions("u", "DUR304183", getter=lambda *a, **k: [LIVE_POSITION_ROW])
+        self.assertEqual(out, {"CDNS": 6})
+
+    def test_an_explicit_ticker_still_wins(self):
+        row = LIVE_POSITION_ROW | {"ticker": "OVERRIDE"}
+        out = broker.live_positions("u", "DUR304183", getter=lambda *a, **k: [row])
+        self.assertEqual(out, {"OVERRIDE": 6})
+
+    def test_a_row_with_neither_name_is_skipped(self):
+        row = {k: v for k, v in LIVE_POSITION_ROW.items() if k != "contractDesc"}
+        out = broker.live_positions("u", "DUR304183", getter=lambda *a, **k: [row, LIVE_POSITION_ROW])
+        self.assertEqual(out, {"CDNS": 6})
+
+    def test_the_four_positions_from_the_first_live_day_all_parse(self):
+        rows = [
+            LIVE_POSITION_ROW,
+            LIVE_POSITION_ROW | {"contractDesc": "CSCO", "position": 20.0},
+            LIVE_POSITION_ROW | {"contractDesc": "NOW", "position": 20.0},
+            LIVE_POSITION_ROW | {"contractDesc": "PANW", "position": 6.0},
+        ]
+        out = broker.live_positions("u", "DUR304183", getter=lambda *a, **k: rows)
+        self.assertEqual(out, {"CDNS": 6, "CSCO": 20, "NOW": 20, "PANW": 6})
