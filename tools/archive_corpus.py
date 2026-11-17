@@ -1,28 +1,56 @@
-"""Archive the backtesting price corpus to Cloudflare R2, as a dated snapshot.
+"""Take a local, verified, dated snapshot of the backtesting price corpus.
 
-## Why this exists
+## This is NOT the primary backup. Read this before using it.
 
-`finance-monorepo/backtesting/cache/free_price/` holds ~4,635 symbols of
-daily adjusted OHLCV. It is gitignored, has never been committed, and
-exists on exactly one machine.
+The corpus at `finance-monorepo/backtesting/cache/free_price/` (~4,635
+symbols of daily adjusted OHLCV) **is already backed up**, and in a better
+layout than this script produces:
 
-It also **cannot be recreated**. An adjusted price series is retroactively
-restated every time the company pays a dividend, so refetching the same
-dates later returns different numbers. Measured 2026-11-16 against this
-corpus (built 2026-07-13) versus a fresh fetch of the same dates:
+    r2://finance-research-data/raw/yfinance/us-current-common/
+        full-us-common-v1/prices/<SYMBOL>.csv          4,632 objects
+    r2://finance-research-data/manifests/yfinance/us-current-common/
+        full-us-common-v1/manifest.json
+
+Verified 2026-11-16, not merely observed to exist: AAPL, PFE and CDNS were
+downloaded and are **byte-identical** to the local files by SHA-256, with
+matching row counts (9,198 / 9,199 / 9,199) and matching final dates.
+
+An earlier version of this docstring claimed the corpus "exists on exactly
+one machine." That was wrong, and the mistake was not checking the bucket
+before building a tool. The per-symbol R2 layout is strictly better than a
+monolithic tarball: it supports partial restore and incremental refresh,
+where this does not.
+
+**So reach for R2 first.** This script earns its place in exactly one
+situation, described under "Sequencing" below.
+
+## The one risk the R2 copy does not cover
+
+That dataset is named by **version** (`full-us-common-v1`), not by date. An
+adjusted price series is retroactively restated every time the company pays
+a dividend, so refetching the same dates later returns different numbers.
+Measured 2026-11-16 against this corpus (built 2026-07-13) versus a fresh
+fetch of the same dates:
 
     CDNS 1.00000 (pays no dividend)   AAPL 1.00162
     KO   1.00597                      PFE  1.03235
 
-So the corpus is a **point-in-time artifact**: the only record of what the
-adjusted series looked like on its build date, and therefore the only
-thing that can reproduce a backtest run against it. Losing it does not
-cost rebuild time, it costs the ability to verify past results.
+The corpus is therefore a **point-in-time artifact**: the only record of
+what the adjusted series looked like on its build date, and so the only
+thing that can reproduce a backtest run against it.
 
-That is why snapshots are **dated and never overwritten**, and why the
-date comes from the *data* rather than from the clock — the archive's
+Which means a refresh that writes back to `full-us-common-v1` would
+**silently destroy reproducibility** of every result produced against it.
+A refresh must write `full-us-common-v2`. The convention already half
+exists in that bucket -- `full-us-common-smoke-2026-07-13` carries a date
+suffix -- but whether the upload path bumps the version or overwrites it
+has **not** been established, and the failure is silent and irreversible.
+Confirm that before the first refresh.
+
+That is also why snapshots here are dated and never overwritten, and why
+the date is read from the *data* rather than the clock: the archive's
 identity is the as-of date of the prices inside it, not the day somebody
-got round to uploading.
+got round to running this.
 
 ## What is deliberately NOT archived
 
@@ -30,15 +58,20 @@ got round to uploading.
 so that directory is a genuine cache: refetching gives identical bytes.
 Pass `--include sec_edgar` if you want it anyway.
 
-## Sequencing that matters
+## Sequencing: the situation this script is actually for
 
-**Archive before refreshing the corpus.** A refresh restates every
-historical value, so any result produced against the current corpus
-becomes unreproducible the moment it is refreshed. The monorepo's own
-refresh path is otherwise sound: `free_price_cache.py` refetches the
-whole window per symbol and `normalize_ohlcv` keeps `last` on duplicate
-dates, so fresh values override cached ones everywhere and no seam is
-spliced in.
+**Run it locally immediately before refreshing the corpus**, as a
+belt-and-braces snapshot of a state that a refresh makes unrecoverable.
+That is its whole remaining purpose. For everything else, the R2 dataset
+above is the backup.
+
+The monorepo's own refresh path is otherwise sound, and worth recording
+because it is where a splice bug would live: `free_price_cache.py`
+refetches the whole window per symbol (`fetch_start` is the *minimum* of
+the request and the earliest cached date, not the tail), and
+`normalize_ohlcv` ends with `duplicated(keep="last")`, so freshly fetched
+values override cached ones across the entire range. No seam is spliced
+in. Checked 2026-11-16.
 
 ## Why this lives in robofolio
 
@@ -56,12 +89,16 @@ SigV4 request signing for one upload.
 
 ## Usage
 
-    python3 tools/archive_corpus.py                  # build + manifest, no upload
-    python3 tools/archive_corpus.py --upload         # also push to R2
+    python3 tools/archive_corpus.py                  # build + manifest locally
+    python3 tools/archive_corpus.py --upload         # also push a tarball to R2
     python3 tools/archive_corpus.py --bucket my-name --upload
 
-Uploading is opt-in on purpose: building an archive is local and
-reversible, pushing one to object storage is neither.
+Local build is the default and the expected mode. Uploading is opt-in
+because building an archive is local and reversible while pushing one to
+object storage is neither -- and because the canonical copy is already in
+`finance-research-data`. The upload here deliberately targets a
+*different* bucket (`robofolio-corpus`), so a monolithic tarball cannot
+pollute the per-symbol layout that bucket uses.
 """
 
 import argparse
@@ -185,6 +222,12 @@ def upload(archive: Path, manifest: Path, bucket: str) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.epilog = (
+        "NOTE: the canonical backup is already at "
+        "r2://finance-research-data/raw/yfinance/us-current-common/"
+        "full-us-common-v1/prices/ (4,632 objects, verified byte-identical "
+        "2026-11-16). This tool is for a local pre-refresh snapshot."
+    )
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
     parser.add_argument("--bucket", default=DEFAULT_BUCKET)
     parser.add_argument(
