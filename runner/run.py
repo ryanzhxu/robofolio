@@ -282,7 +282,7 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
         # This re-evaluates the service's own rule, with its own thresholds,
         # against the nearest support instead. See runner/nearsupport.py --
         # including why this is a temporary workaround.
-        corrected = nearsupport.corrected_assessment(signal)
+        corrected = nearsupport.corrected_assessment(signal, cfg.entry_support_band)
         if corrected is not None:
             deps.log(
                 f"{symbol}: corrected {signal.assessment} -> {corrected}; "

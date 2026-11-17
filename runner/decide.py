@@ -141,6 +141,17 @@ def decide(signal: EntrySignal, bk: Book, cfg: Config, price: Decimal | None) ->
             return Action(symbol, "none", 0, None, "already held")
         if len(bk.positions) >= cfg.max_positions:
             return Action(symbol, "none", 0, None, "at position cap")
+        if price < cfg.min_share_price:
+            # A cost control, not a view on the company. At ~$2,000 a
+            # position the commission floor is already ~5bp a side; on a
+            # low-priced name the penny tick adds several more, and the
+            # round trip can exceed any edge this strategy claims. Exits
+            # are deliberately exempt -- never trap a position because it
+            # got cheaper.
+            return Action(
+                symbol, "none", 0, None,
+                f"share price {price} below the {cfg.min_share_price} cost floor",
+            )
         limit = buy_limit(price, cfg.limit_slippage)
         # Sized against the limit, not the quote, so the per-position
         # budget still holds when the fill comes in at the worst allowed

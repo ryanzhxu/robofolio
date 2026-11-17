@@ -189,6 +189,8 @@ class RunTest(unittest.TestCase):
             # cap breach -- and should not move when a pricing knob
             # changes. Spread crossing has its own tests in test_decide.py.
             limit_slippage=Decimal("0"),
+            entry_support_band=Decimal("0.03"),
+            min_share_price=Decimal("0"),
             healthcheck_url=None,
             finnhub_key=None,
         )
