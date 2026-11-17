@@ -191,6 +191,8 @@ class RunTest(unittest.TestCase):
             limit_slippage=Decimal("0"),
             entry_support_band=Decimal("0.03"),
             min_share_price=Decimal("0"),
+            take_profit=Decimal("0"),
+            max_hold_days=0,
             healthcheck_url=None,
             finnhub_key=None,
         )

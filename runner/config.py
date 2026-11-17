@@ -45,6 +45,8 @@ class Config:
     limit_slippage: Decimal
     entry_support_band: Decimal
     min_share_price: Decimal
+    take_profit: Decimal
+    max_hold_days: int
     healthcheck_url: str | None
     finnhub_key: str | None
 
@@ -93,6 +95,21 @@ def load_config(env: Mapping[str, str]) -> Config:
         # but 4.2bp on a $12 one, which doubles the round trip. $20 is the
         # price at which the half-spread stays under 2.5bp.
         min_share_price=Decimal(env.get("ROBOFOLIO_MIN_SHARE_PRICE") or "20"),
+        # The strategy buys within 2.5% of nearest support expecting a
+        # bounce, and until now nothing acted when the bounce arrived.
+        # 5% is a starting value, not a measured one: it is ~12x the
+        # round-trip cost on Tiered and ~5x on Fixed, so it clears costs
+        # with real margin while staying inside the range a support bounce
+        # plausibly reaches. Revise it from closed-trade evidence, which
+        # does not exist yet because nothing has ever been closed.
+        take_profit=Decimal(env.get("ROBOFOLIO_TAKE_PROFIT") or "0.05"),
+        # A backstop against a permanent position, not a horizon. The
+        # invalidation stops sit 13-27% below entry and `avoid` has never
+        # once been returned, so a name that neither bounces nor collapses
+        # would otherwise be held forever. Deliberately generous: signal is
+        # the mid-to-long-term book and this must not quietly turn it into
+        # a swing strategy.
+        max_hold_days=int(env.get("ROBOFOLIO_MAX_HOLD_DAYS") or "90"),
         healthcheck_url=env.get("ROBOFOLIO_HEALTHCHECK_URL") or None,
         finnhub_key=env.get("ROBOFOLIO_FINNHUB_KEY") or None,
     )

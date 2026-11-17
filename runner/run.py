@@ -501,7 +501,7 @@ def _decide_all(
     opened_at = deps.now().isoformat(timespec="seconds")
     for symbol in symbols:
         signal = entries[symbol]
-        action = decide.decide(signal, projected, cfg, prices.get(symbol))
+        action = decide.decide(signal, projected, cfg, prices.get(symbol), today)
         if action.kind == "open":
             cost = action.limit_price * action.quantity
             if cost > available:
