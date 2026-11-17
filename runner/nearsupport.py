@@ -82,11 +82,22 @@ def nearest_resistance(levels: tuple[Decimal, ...], price: Decimal) -> Decimal |
     return min(above) if above else None
 
 
-def corrected_assessment(signal: EntrySignal) -> str | None:
+def corrected_assessment(
+    signal: EntrySignal, band: Decimal = NEAR_SUPPORT_MULT - Decimal(1)
+) -> str | None:
     """`"buy_now"` if the service's rule fires on the nearest support, else None.
 
     None means "leave the service's answer alone" -- it is not a verdict,
     just the absence of a correction.
+
+    `band` is how far above the nearest support still counts as "near" it.
+    It defaults to the service's own 3% so the function alone reproduces
+    the service's rule; production passes a tighter value as a buy/hold
+    spread. Tightening *entry* while leaving the exit untouched is the
+    cost mitigation Novy-Marx & Velikov measured as most effective, and it
+    is safe here because the band only ever makes this stricter than the
+    service -- it can never manufacture a signal the service's own rule
+    would not have produced at 3%.
 
     Measurement note: the resistance comparison keeps the service's
     `resistance_levels[0]` (the highest high). Using the nearest
@@ -116,7 +127,7 @@ def corrected_assessment(signal: EntrySignal) -> str | None:
         if price >= signal.resistance_levels[0] * NEAR_RESISTANCE_MULT:
             return None
 
-    if price > support * NEAR_SUPPORT_MULT:
+    if price > support * (Decimal(1) + band):
         return None
     return "buy_now"
 

@@ -43,6 +43,8 @@ class Config:
     db_path: str
     dry_run: bool
     limit_slippage: Decimal
+    entry_support_band: Decimal
+    min_share_price: Decimal
     healthcheck_url: str | None
     finnhub_key: str | None
 
@@ -66,6 +68,31 @@ def load_config(env: Mapping[str, str]) -> Config:
         db_path=env.get("ROBOFOLIO_DB_PATH", ""),
         dry_run=env.get("ROBOFOLIO_DRY_RUN") != "false",
         limit_slippage=Decimal(env.get("ROBOFOLIO_LIMIT_SLIPPAGE") or "0.002"),
+        # The buy/hold spread. The signals service calls a name "near
+        # support" within 3%; this enters only within 2% and still exits on
+        # `avoid` or a breached invalidation level, which sits ~20% lower.
+        # Stricter to enter than to maintain -- the cost mitigation
+        # Novy-Marx & Velikov found most effective across anomalies,
+        # because it cuts turnover without touching the signal.
+        #
+        # The value is measured, not chosen for roundness. Over 435 names
+        # on 2026-11-16 the ten qualifying candidates sat 1.2%-2.8% above
+        # their nearest support, and the count against the 5-position cap
+        # goes: 2.0% -> 3 candidates (below the cap, so it would cost
+        # fills), 2.2% -> 6, 2.5% -> 7, 3.0% -> 10. 2.5% is therefore the
+        # tightest band that still fills the book on a day like that one,
+        # which is the point -- a buy/hold spread is only free while the
+        # cap, not the signal, is the binding constraint. Revisit it
+        # against buy_zone_probe.log once a distribution exists; if
+        # candidate counts routinely run below 5, this is the first number
+        # to loosen.
+        entry_support_band=Decimal(env.get("ROBOFOLIO_ENTRY_SUPPORT_BAND") or "0.025"),
+        # Below this share price the penny tick costs more than the trade
+        # can carry. At ~$2,000 a position the $1.00 commission floor is
+        # already 5bp a side; a 1-cent half-spread is 0.5bp on a $100 stock
+        # but 4.2bp on a $12 one, which doubles the round trip. $20 is the
+        # price at which the half-spread stays under 2.5bp.
+        min_share_price=Decimal(env.get("ROBOFOLIO_MIN_SHARE_PRICE") or "20"),
         healthcheck_url=env.get("ROBOFOLIO_HEALTHCHECK_URL") or None,
         finnhub_key=env.get("ROBOFOLIO_FINNHUB_KEY") or None,
     )

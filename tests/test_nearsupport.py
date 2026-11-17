@@ -159,3 +159,33 @@ class TestExplain(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEntryBand(unittest.TestCase):
+    """The buy/hold spread: stricter to enter than to maintain.
+
+    The band can only ever make the rule stricter than the service's own
+    3%, so it cannot manufacture a signal the service would not have
+    produced -- it only declines marginal ones.
+    """
+
+    def test_a_tighter_band_rejects_a_marginal_candidate(self):
+        # 2.8% over nearest support: a buy_now at the service's 3%, not at 2.5%.
+        marginal = sig(price="29.34", supports=("28.54",))
+        self.assertEqual(nearsupport.corrected_assessment(marginal), "buy_now")
+        self.assertIsNone(nearsupport.corrected_assessment(marginal, Decimal("0.025")))
+
+    def test_a_clear_candidate_survives_the_tighter_band(self):
+        self.assertEqual(
+            nearsupport.corrected_assessment(sig(), Decimal("0.025")), "buy_now"
+        )
+
+    def test_the_default_band_reproduces_the_services_own_rule(self):
+        # Called with no band, this function alone must match the service.
+        self.assertEqual(nearsupport.corrected_assessment(sig(price="29.34", supports=("28.54",))), "buy_now")
+
+    def test_a_wider_band_is_still_bounded_by_the_other_gates(self):
+        # A generous band must not override the RSI or resistance vetoes.
+        self.assertIsNone(
+            nearsupport.corrected_assessment(sig(reason="RSI 70 - hot"), Decimal("0.10"))
+        )

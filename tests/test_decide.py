@@ -27,6 +27,8 @@ def cfg(**overrides):
         db_path=":memory:",
         dry_run=True,
         limit_slippage=Decimal("0.002"),
+        entry_support_band=Decimal("0.03"),
+        min_share_price=Decimal("0"),
         healthcheck_url=None,
         finnhub_key=None,
     )
@@ -243,3 +245,47 @@ class TestCrossTheSpread(unittest.TestCase):
         a = decide.decide(sig("AAPL", "wait_for_pullback"), bk, cfg(), Decimal("299"))
         self.assertEqual(a.kind, "close")
         self.assertLess(a.limit_price, Decimal("299"))
+
+
+class TestCostFloors(unittest.TestCase):
+    """Two cost controls, both of which only ever refuse to open.
+
+    Turnover and per-trade cost, not signal quality, are what destroy
+    high-frequency equity strategies -- measured independently by
+    Novy-Marx & Velikov (cost drag ~= 100bp x monthly one-sided turnover,
+    with almost nothing surviving above 50%) and by Frazzini, Israel &
+    Moskowitz (per-trade impact flat at 18-24bp while annual drag ranges
+    1.46% to 6.75% purely on turnover). Both measured institutions, who
+    pay no per-order minimum at all.
+    """
+
+    def test_a_cheap_stock_is_not_opened(self):
+        # At ~$2,000 a position the commission floor is already ~5bp a
+        # side; a penny tick on a $12 stock adds ~4bp more each way.
+        a = decide.decide(
+            sig("F", "buy_now"), empty_book(), cfg(min_share_price=Decimal("20")), Decimal("11.91")
+        )
+        self.assertEqual(a.kind, "none")
+        self.assertIn("cost floor", a.reason)
+
+    def test_a_stock_at_the_floor_is_opened(self):
+        a = decide.decide(
+            sig("T", "buy_now"), empty_book(), cfg(min_share_price=Decimal("20")), Decimal("20.00")
+        )
+        self.assertEqual(a.kind, "open")
+
+    def test_the_floor_never_traps_a_held_position(self):
+        # Exits are exempt on purpose: a position that got cheaper is
+        # exactly the one that may need to be sold.
+        bk = book_holding("F", invalidation=Decimal("15"))
+        a = decide.decide(
+            sig("F", "avoid"), bk, cfg(min_share_price=Decimal("20")), Decimal("11.91")
+        )
+        self.assertEqual(a.kind, "close")
+
+    def test_an_invalidation_exit_also_ignores_the_floor(self):
+        bk = book_holding("F", invalidation=Decimal("15"))
+        a = decide.decide(
+            sig("F", "wait_for_pullback"), bk, cfg(min_share_price=Decimal("20")), Decimal("14.00")
+        )
+        self.assertEqual(a.kind, "close")
