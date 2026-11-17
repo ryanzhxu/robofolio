@@ -1,3 +1,4 @@
+import datetime
 import unittest
 from decimal import Decimal
 
@@ -29,6 +30,8 @@ def cfg(**overrides):
         limit_slippage=Decimal("0.002"),
         entry_support_band=Decimal("0.03"),
         min_share_price=Decimal("0"),
+        take_profit=Decimal("0.05"),
+        max_hold_days=90,
         healthcheck_url=None,
         finnhub_key=None,
     )
@@ -115,7 +118,10 @@ class TestDecide(unittest.TestCase):
         self.assertEqual((a.kind, a.quantity), ("open", 5))
 
     def test_buy_now_is_a_noop_when_already_held(self):
-        a = decide.decide(sig("AAPL", "buy_now"), book_holding("AAPL"), cfg(), Decimal("355.00"))
+        # Priced below the take-profit target on purpose. At 355 against a
+        # 300 entry this position is 18% up and the take-profit exit fires,
+        # which is correct but tests a different thing.
+        a = decide.decide(sig("AAPL", "buy_now"), book_holding("AAPL"), cfg(), Decimal("305.00"))
         self.assertEqual(a.kind, "none")
 
     def test_buy_now_is_a_noop_at_the_position_cap(self):
@@ -289,3 +295,94 @@ class TestCostFloors(unittest.TestCase):
             sig("F", "wait_for_pullback"), bk, cfg(min_share_price=Decimal("20")), Decimal("14.00")
         )
         self.assertEqual(a.kind, "close")
+
+
+class TestRealExits(unittest.TestCase):
+    """The three exits, and why they had to exist.
+
+    Before these, the only ways out were an invalidation level sitting
+    13-27% below entry and an `avoid` assessment that has never once been
+    returned in any observed run -- not in 193 logged decisions, not in a
+    435-name sweep. A position was, in practice, permanent. A strategy
+    that buys a dip expecting reversion and does nothing when reversion
+    arrives is not the strategy it claims to be.
+    """
+
+    def today(self):
+        return datetime.date(2026, 11, 17)
+
+    def test_reaching_the_target_closes_the_position(self):
+        # entry 300, 5% target = 315
+        bk = book_holding("AAPL")
+        a = decide.decide(sig("AAPL", "wait_for_pullback"), bk, cfg(), Decimal("315"), self.today())
+        self.assertEqual(a.kind, "close")
+        self.assertIn("take profit", a.reason)
+
+    def test_just_below_the_target_holds(self):
+        bk = book_holding("AAPL")
+        a = decide.decide(sig("AAPL", "wait_for_pullback"), bk, cfg(), Decimal("314.99"), self.today())
+        self.assertEqual(a.kind, "none")
+
+    def test_the_exit_crosses_the_spread_like_every_other_exit(self):
+        bk = book_holding("AAPL")
+        a = decide.decide(sig("AAPL", "wait_for_pullback"), bk, cfg(), Decimal("320"), self.today())
+        self.assertLess(a.limit_price, Decimal("320"))
+
+    def test_the_stop_wins_when_both_bands_are_breached_in_one_session(self):
+        # A gap through both: getting out matters more than the label.
+        bk = book_holding("AAPL", invalidation=Decimal("330"))
+        a = decide.decide(sig("AAPL", "wait_for_pullback"), bk, cfg(), Decimal("325"), self.today())
+        self.assertEqual(a.kind, "close")
+        self.assertIn("invalidation", a.reason)
+
+    def test_a_position_at_the_maximum_hold_is_closed(self):
+        bk = book_holding("AAPL")  # opened_at 2026-11-01
+        a = decide.decide(
+            sig("AAPL", "wait_for_pullback"), bk, cfg(max_hold_days=10),
+            Decimal("300"), datetime.date(2026, 11, 11),
+        )
+        self.assertEqual(a.kind, "close")
+        self.assertIn("maximum", a.reason)
+
+    def test_a_younger_position_is_left_alone(self):
+        bk = book_holding("AAPL")
+        a = decide.decide(
+            sig("AAPL", "wait_for_pullback"), bk, cfg(max_hold_days=10),
+            Decimal("300"), datetime.date(2026, 11, 9),
+        )
+        self.assertEqual(a.kind, "none")
+
+    def test_an_unreadable_opened_at_does_not_reset_the_clock(self):
+        # None rather than 0: treating it as "opened today" would make the
+        # maximum-hold exit permanently unreachable, which is the exact
+        # failure this exit exists to prevent.
+        self.assertIsNone(decide.held_days("not a date", self.today()))
+        self.assertIsNone(decide.held_days("", self.today()))
+
+    def test_held_days_counts_calendar_days(self):
+        self.assertEqual(decide.held_days("2026-11-01T10:00:00", datetime.date(2026, 11, 11)), 10)
+
+    def test_both_exits_can_be_switched_off(self):
+        # Zero restores the previous behaviour exactly, with no code change.
+        bk = book_holding("AAPL")
+        a = decide.decide(
+            sig("AAPL", "wait_for_pullback"), bk,
+            cfg(take_profit=Decimal("0"), max_hold_days=0), Decimal("999"), self.today(),
+        )
+        self.assertEqual(a.kind, "none")
+
+    def test_the_exits_do_not_fire_on_something_not_held(self):
+        a = decide.decide(sig("AAPL", "wait_for_pullback"), empty_book(), cfg(), Decimal("999"), self.today())
+        self.assertEqual(a.kind, "none")
+
+    def test_a_missing_clock_disables_only_the_hold_exit(self):
+        # decide stays callable without a date; take-profit still works.
+        bk = book_holding("AAPL")
+        self.assertEqual(
+            decide.decide(sig("AAPL", "wait_for_pullback"), bk, cfg(), Decimal("320")).kind, "close"
+        )
+
+    def test_the_target_is_measured_from_entry_not_from_the_quote(self):
+        self.assertEqual(
+            decide.take_profit_price(Decimal("300"), Decimal("0.05")), Decimal("315.00")
+        )

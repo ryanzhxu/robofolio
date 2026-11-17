@@ -25,6 +25,7 @@ account's ~1,000,000 CAD balance instead of its 10,000 USD allocation.
 Fractional shares are never used.
 """
 
+import datetime
 from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -115,7 +116,33 @@ def sell_limit(price: Decimal, slippage: Decimal) -> Decimal:
     return price * (Decimal(1) - slippage)
 
 
-def decide(signal: EntrySignal, bk: Book, cfg: Config, price: Decimal | None) -> Action:
+def take_profit_price(entry_price: Decimal, take_profit: Decimal) -> Decimal:
+    """The price at which a position has done what it was opened to do."""
+    return entry_price * (Decimal(1) + take_profit)
+
+
+def held_days(opened_at: str, today: datetime.date) -> int | None:
+    """Calendar days a position has been open, or None if unparseable.
+
+    None rather than 0: an unreadable `opened_at` must not read as "opened
+    today" and silently reset the clock on every run, which would make the
+    maximum-hold exit unreachable -- the exact failure this exit exists to
+    prevent.
+    """
+    try:
+        opened = datetime.date.fromisoformat(opened_at[:10])
+    except (ValueError, TypeError):
+        return None
+    return (today - opened).days
+
+
+def decide(
+    signal: EntrySignal,
+    bk: Book,
+    cfg: Config,
+    price: Decimal | None,
+    today: datetime.date | None = None,
+) -> Action:
     symbol = signal.symbol
 
     if signal.assessment not in KNOWN_ASSESSMENTS:
@@ -127,6 +154,16 @@ def decide(signal: EntrySignal, bk: Book, cfg: Config, price: Decimal | None) ->
     held_position = next((p for p in bk.positions if p.symbol == symbol), None)
     held = held_position is not None
 
+    # The three exits, all ahead of the assessment table. Until these
+    # existed the only ways out were a breached invalidation level sitting
+    # 13-27% below entry and an `avoid` assessment that has never once been
+    # returned in any observed run -- so a position was, in practice,
+    # permanent. A strategy that buys a dip expecting reversion and then
+    # does nothing when reversion arrives is not the strategy it claims to
+    # be.
+    #
+    # The stop is checked first: when a name gaps through both bands in one
+    # session, getting out matters more than the reason recorded for it.
     if held and held_position.invalidation_level is not None and price <= held_position.invalidation_level:
         return Action(
             symbol,
@@ -135,6 +172,28 @@ def decide(signal: EntrySignal, bk: Book, cfg: Config, price: Decimal | None) ->
             sell_limit(price, cfg.limit_slippage),
             "invalidation level breached",
         )
+
+    if held and cfg.take_profit > 0:
+        target = take_profit_price(held_position.entry_price, cfg.take_profit)
+        if price >= target:
+            return Action(
+                symbol,
+                "close",
+                held_position.quantity,
+                sell_limit(price, cfg.limit_slippage),
+                f"take profit: {price} reached target {target}",
+            )
+
+    if held and cfg.max_hold_days > 0 and today is not None:
+        age = held_days(held_position.opened_at, today)
+        if age is not None and age >= cfg.max_hold_days:
+            return Action(
+                symbol,
+                "close",
+                held_position.quantity,
+                sell_limit(price, cfg.limit_slippage),
+                f"held {age} days, at the {cfg.max_hold_days}-day maximum",
+            )
 
     if signal.assessment == "buy_now":
         if held:
