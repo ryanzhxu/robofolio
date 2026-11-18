@@ -44,6 +44,30 @@
 0 16 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/latency_probe.py >> $HOME/robofolio/latency_probe.log 2>&1
 30 20 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/latency_probe.py >> $HOME/robofolio/latency_probe.log 2>&1
 
+# --- ONE-SHOT: prove a round trip, 2026-11-18 only ---------------------
+# The exit path has never executed. Four positions opened 2026-11-16, and
+# nothing has ever been sold, so the sell order, the realised P&L, the
+# post-sale reconciliation and the digest's Trades section with a SELL in
+# it are all unproven.
+#
+# This runs the strategy once with ROBOFOLIO_MAX_HOLD_DAYS=2 inline, which
+# makes the four 2-day-old positions hit the maximum-hold exit and close
+# through the real code path. MSFT (opened 2026-11-17, age 1) is untouched,
+# so the book stays non-empty and reconciliation is still exercised against
+# a real holding rather than against flat.
+#
+# Deliberately an inline override on a one-shot rather than an edit to
+# ~/.env: a persistent max_hold of 2 would turn signal into a two-day swing
+# strategy, and the revert would be a thing to remember. Date-pinned so it
+# cannot fire twice. 14:55 UTC = 09:55 ET, in a liquid market, five minutes
+# ahead of the normal run.
+#
+# Running twice in one day is safe by design: order_ref is stable for a
+# (date, symbol, side), so the 15:00 run cannot re-place any of these.
+#
+# DELETE THIS BLOCK once it has run.
+55 14 18 11 * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && ROBOFOLIO_MAX_HOLD_DAYS=2 python3 -m runner.run --once >> $HOME/robofolio/runner.log 2>&1
+
 # --- the one email: 21:15 UTC = 16:15 ET, after the last probe ----------
 15 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
 # --- the one-shot order path test has been REMOVED -------------------
