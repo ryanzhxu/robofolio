@@ -214,6 +214,11 @@ class RunTest(unittest.TestCase):
             place_order=w.place_order,
             log=self.logs.append,
             now=lambda: datetime.datetime(2026, 11, 12, 10, 0, 0),
+            # No-op sleeper, so the execution poll in _confirm_fills does
+            # not spend 8 real seconds per test waiting for a broker that
+            # is not there. The wait itself is covered by
+            # TestAwaitExecutions, which injects and asserts on its own.
+            sleep=lambda _seconds: None,
         )
         defaults.update(overrides)
         return run.Deps(**defaults)
@@ -1187,3 +1192,100 @@ class TestBookRecordsActualFills(RunTest):
         self.world.executions = []
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
         self.assertTrue(any("no execution found" in line for line in self.logs))
+
+
+class TestAwaitExecutions(RunTest):
+    """The trades endpoint lags submission, so the read has to wait.
+
+    Measured in production 2026-11-17: MSFT was submitted and the
+    executions read back in the same second, found nothing, and the book
+    fell back to the limit price -- which is exactly the drift that
+    reading executions was added to remove.
+    """
+
+    def _execution(self, ref, symbol="AAPL", qty="20", price="99.00"):
+        return broker.Trade(
+            symbol=symbol, side="BUY", quantity=Decimal(qty), price=Decimal(price),
+            time="20261117-15:05:41", exchange="BATS",
+            commission=Decimal("1.00"), order_ref=ref,
+        )
+
+    def test_an_execution_reported_immediately_costs_no_wait(self):
+        slept = []
+        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        deps = self.deps(fills=lambda: [self._execution(ref)], sleep=slept.append)
+        out = run._await_executions(deps, [ref])
+        self.assertIn(ref, out)
+        self.assertEqual(slept, [])
+
+    def test_it_waits_and_retries_when_the_endpoint_lags(self):
+        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        calls = {"n": 0}
+
+        def fills():
+            calls["n"] += 1
+            return [self._execution(ref)] if calls["n"] >= 3 else []
+
+        slept = []
+        out = run._await_executions(self.deps(fills=fills, sleep=slept.append), [ref])
+        self.assertIn(ref, out)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(len(slept), 2)
+
+    def test_it_gives_up_after_the_budget_and_says_so(self):
+        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        slept = []
+        out = run._await_executions(self.deps(fills=lambda: [], sleep=slept.append), [ref])
+        self.assertEqual(out, {})
+        self.assertEqual(len(slept), run._EXECUTION_POLL_ATTEMPTS - 1)
+        self.assertTrue(any("no execution reported" in line for line in self.logs))
+
+    def test_it_waits_for_every_ref_not_just_the_first(self):
+        # A partial report must not end the wait, or the second order
+        # silently records at its limit.
+        a = run.order_ref(TODAY, "AAPL", "BUY")
+        b = run.order_ref(TODAY, "MSFT", "BUY")
+        calls = {"n": 0}
+
+        def fills():
+            calls["n"] += 1
+            out = [self._execution(a)]
+            if calls["n"] >= 2:
+                out.append(self._execution(b, symbol="MSFT"))
+            return out
+
+        out = run._await_executions(self.deps(fills=fills, sleep=lambda _: None), [a, b])
+        self.assertEqual(sorted(out), sorted([a, b]))
+
+    def test_nothing_submitted_means_no_call_and_no_wait(self):
+        slept = []
+        called = {"n": 0}
+
+        def fills():
+            called["n"] += 1
+            return []
+
+        out = run._await_executions(self.deps(fills=fills, sleep=slept.append), [])
+        self.assertEqual((out, called["n"], slept), ({}, 0, []))
+
+    def test_a_raising_fills_call_is_tolerated_rather_than_fatal(self):
+        def boom():
+            raise OSError("connection reset")
+
+        out = run._await_executions(
+            self.deps(fills=boom, sleep=lambda _: None), [run.order_ref(TODAY, "AAPL", "BUY")]
+        )
+        self.assertEqual(out, {})
+
+    def test_the_wait_duration_is_logged_so_it_can_be_measured(self):
+        # The right wait is not known; it is being measured in production,
+        # and the log is the only place that measurement can come from.
+        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        calls = {"n": 0}
+
+        def fills():
+            calls["n"] += 1
+            return [self._execution(ref)] if calls["n"] >= 2 else []
+
+        run._await_executions(self.deps(fills=fills, sleep=lambda _: None), [ref])
+        self.assertTrue(any("executions reported after" in line for line in self.logs))
