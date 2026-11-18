@@ -60,6 +60,7 @@ import datetime
 import os
 import sqlite3
 import sys
+import time
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Callable
@@ -124,6 +125,7 @@ class Deps:
     place_order: Callable[[str, str, int, Decimal, str], broker.OrderResult]
     log: Callable[[str], None] = _stdout_log
     now: Callable[[], datetime.datetime] = calendar.now_et
+    sleep: Callable[[float], Any] = time.sleep
 
 
 @dataclass(frozen=True)
@@ -699,9 +701,7 @@ def _confirm_fills(
             "quantities instead. An empty read is not proof the account is flat -- "
             "verify the /portfolio positions response fields."
         )
-    executions = broker.fills_by_ref(
-        _safely(deps, "broker executions after ordering", deps.fills, [])
-    )
+    executions = _await_executions(deps, [order_ref(today, a.symbol, side) for a, side in submitted])
     for action, side in submitted:
         quantity = _confirmed_quantity(
             deps, action, reported, held_before.get(action.symbol, 0), provisional[action.symbol]
@@ -736,6 +736,55 @@ def _confirm_fills(
         except ValueError as exc:
             deps.log(f"{action.symbol}: could not apply fill of {quantity}, book unchanged: {exc!r}")
     return bk
+
+
+# The trades endpoint does not report an execution the instant the order
+# is submitted. Measured in production on 2026-11-17: MSFT was submitted
+# and the executions read back in the same second, found nothing, and the
+# book fell back to the limit price -- which is exactly the drift that
+# reading executions was added to remove. Five attempts two seconds apart
+# gives the endpoint ten seconds, which is ample next to a daily run and
+# is the same remedy `broker.quote` already uses for the snapshot
+# endpoint's identical lag.
+_EXECUTION_POLL_ATTEMPTS = 5
+_EXECUTION_POLL_WAIT_SECONDS = 2.0
+
+
+def _await_executions(deps: Deps, refs: list[str]) -> dict[str, broker.Fill]:
+    """Executions for `refs`, waiting for the endpoint to catch up.
+
+    Returns as soon as every submitted ref is present, so a fast report
+    costs nothing. Gives up after the budget and returns whatever arrived;
+    the caller already falls back to the limit price per missing ref and
+    says so in the log.
+
+    How long it actually took is logged, because the right wait is not
+    known -- it is being measured here rather than assumed, and the log is
+    the only place that measurement can come from on an unattended box.
+    """
+    if not refs:
+        return {}
+    wanted = set(refs)
+    executions: dict[str, broker.Fill] = {}
+    for attempt in range(_EXECUTION_POLL_ATTEMPTS):
+        executions = broker.fills_by_ref(
+            _safely(deps, "broker executions after ordering", deps.fills, [])
+        )
+        if wanted <= executions.keys():
+            if attempt:
+                waited = attempt * _EXECUTION_POLL_WAIT_SECONDS
+                deps.log(f"executions reported after ~{waited:.0f}s ({len(wanted)} order(s))")
+            return executions
+        if attempt < _EXECUTION_POLL_ATTEMPTS - 1:
+            deps.sleep(_EXECUTION_POLL_WAIT_SECONDS)
+    missing = sorted(wanted - executions.keys())
+    if missing:
+        budget = (_EXECUTION_POLL_ATTEMPTS - 1) * _EXECUTION_POLL_WAIT_SECONDS
+        deps.log(
+            f"no execution reported within ~{budget:.0f}s for: {', '.join(missing)}; "
+            "the book falls back to the limit for those"
+        )
+    return executions
 
 
 def _confirmed_quantity(
