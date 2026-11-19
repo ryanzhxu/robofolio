@@ -703,10 +703,11 @@ def _confirm_fills(
         )
     executions = _await_executions(deps, [order_ref(today, a.symbol, side) for a, side in submitted])
     for action, side in submitted:
-        quantity = _confirmed_quantity(
-            deps, action, reported, held_before.get(action.symbol, 0), provisional[action.symbol]
-        )
         fill = executions.get(order_ref(today, action.symbol, side))
+        quantity = _confirmed_quantity(
+            deps, action, reported, held_before.get(action.symbol, 0),
+            provisional[action.symbol], fill,
+        )
         if fill is None:
             # Falls back to the limit and no commission, which is what the
             # book did for every run before this. Logged because it is a
@@ -793,18 +794,79 @@ def _confirmed_quantity(
     reported: dict[str, int],
     held_before: int,
     provisional: int,
+    fill: broker.Fill | None = None,
 ) -> int:
     """How many shares actually moved, per the broker where it can say.
 
-    A non-empty `reported` means the response's fields parsed, so a symbol
-    missing from it genuinely holds nothing. An empty `reported` carries no
-    information at all and the provisional quantity stands.
+    Sources in order of authority:
+
+    1. **The execution.** If the broker reported a fill for this order's
+       `cOID`, that is what moved. Nothing outranks it.
+    2. **The positions snapshot**, but only when it *supports* a fill.
+    3. **The submitted quantity**, when neither of the above can say.
+
+    The third case is the important one, and it reverses what this used to
+    do. The old rule was "a non-empty `reported` means a symbol missing
+    from it genuinely holds nothing" -- which is false whenever the
+    positions endpoint lags the order, because an older holding keeps
+    `reported` non-empty while the new ones are still absent.
+
+    That happened in production on 2026-11-19. Four positions were opened,
+    MSFT was already held, so `reported` was non-empty and believed; the
+    four new symbols were missing from it and were each recorded as a zero
+    fill. The book kept 8,335 of cash it no longer had, the broker held
+    four positions the book had never heard of, and the next run would
+    have halted on reconciliation.
+
+    The `contractDesc` bug used to hide this: `reported` was always empty,
+    so this fell through to the provisional quantity and happened to be
+    right. Fixing #10 activated the broken branch.
+
+    Which way to lean is decided by one rule: **never overstate cash**.
+    That number feeds the settled-cash guard, the one thing standing
+    between a 10,000 allocation and the ~1,000,000 sitting in the account,
+    so the conservative direction is whichever leaves it lower. That flips
+    by side, and getting it backwards for closes is a mistake this
+    function made in draft:
+
+    - an **open** that may have filled is recorded as filled. Cash is
+      spent, stock is held. If the order really missed, the next
+      reconciliation finds a position the broker does not have.
+    - a **close** that may have filled is recorded as *not* filled. The
+      position stays on the book and no cash appears. Assuming the sale
+      went through would credit proceeds that may not exist, which is
+      precisely the overstatement this rule exists to prevent.
+
+    Both directions are caught by the next reconciliation. Only one of
+    them can overspend in the meantime.
     """
+    if fill is not None and fill.quantity is not None:
+        settled = max(0, min(int(fill.quantity), action.quantity))
+        if settled != action.quantity:
+            deps.log(
+                f"{action.symbol}: broker executed {fill.quantity} of "
+                f"{action.quantity} ordered"
+            )
+        return settled
+
     if not reported:
         return provisional
 
     held_now = reported.get(action.symbol, 0)
-    filled = held_now if action.kind == "open" else held_before - held_now
+    filled = held_now - held_before if action.kind == "open" else held_before - held_now
+
+    if filled <= 0 and action.kind == "open":
+        # The snapshot does not show the new holding. It may simply be
+        # stale -- an older position keeps `reported` non-empty while a
+        # just-opened one is still absent -- so this must not conclude the
+        # order failed and hand the cash back.
+        deps.log(
+            f"{action.symbol}: no execution and the positions snapshot does not "
+            f"show the {action.quantity} ordered yet; recording the submitted "
+            "quantity, for the next run to reconcile"
+        )
+        return provisional
+
     clamped = max(0, min(filled, action.quantity))
     if clamped != filled:
         deps.log(

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from unittest import mock
 
-from runner import broker, calendar, config, killswitch, run, store
+from runner import broker, calendar, config, decide, killswitch, run, store
 from runner.broker import OrderResult
 from runner.signals import EntrySignal
 from tests.support import FailingConnection, fail_on_state_key
@@ -1289,3 +1289,77 @@ class TestAwaitExecutions(RunTest):
 
         run._await_executions(self.deps(fills=fills, sleep=lambda _: None), [ref])
         self.assertTrue(any("executions reported after" in line for line in self.logs))
+
+
+class TestNeverConcludeZeroFillOnAnOpen(RunTest):
+    """A stale positions snapshot must not read as "the order missed".
+
+    Production, 2026-11-19: four positions were opened while MSFT was
+    already held. MSFT kept the positions response non-empty, so it was
+    believed; the four new symbols had not appeared in it yet and were
+    each recorded as a zero fill. The book kept 8,335 of cash it had
+    already spent, the broker held four positions the book had never
+    heard of, and the next run would have halted on reconciliation.
+    """
+
+    def _execution(self, ref, symbol, qty, price="100.00"):
+        return broker.Trade(
+            symbol=symbol, side="BUY", quantity=Decimal(qty), price=Decimal(price),
+            time="20261119-15:09:50", exchange="BATS",
+            commission=Decimal("1.00"), order_ref=ref,
+        )
+
+    def test_an_execution_outranks_a_stale_positions_snapshot(self):
+        action = decide.Action("AAPL", "open", 20, Decimal("100"), "test")
+        fill = broker.Fill(Decimal("20"), Decimal("99.00"), Decimal("1.00"))
+        out = run._confirmed_quantity(self.deps(), action, {"MSFT": 3}, 0, 20, fill)
+        self.assertEqual(out, 20)
+
+    def test_an_open_missing_from_a_non_empty_snapshot_records_the_submitted_quantity(self):
+        # The exact production shape: MSFT present, the new symbol absent.
+        action = decide.Action("AAPL", "open", 20, Decimal("100"), "test")
+        out = run._confirmed_quantity(self.deps(), action, {"MSFT": 3}, 0, 20, None)
+        self.assertEqual(out, 20)
+        self.assertTrue(any("does not show the 20 ordered yet" in line for line in self.logs))
+
+    def test_a_close_missing_from_the_snapshot_is_still_treated_as_unfilled(self):
+        # The opposite lean, and deliberately so: assuming a sale went
+        # through would credit proceeds that may not exist, overstating
+        # the cash the settled-cash guard reads.
+        action = decide.Action("AAPL", "close", 10, Decimal("100"), "test")
+        out = run._confirmed_quantity(self.deps(), action, {"AAPL": 10}, 10, 0, None)
+        self.assertEqual(out, 0)
+
+    def test_a_confirmed_close_is_recorded_from_its_execution(self):
+        action = decide.Action("AAPL", "close", 10, Decimal("100"), "test")
+        fill = broker.Fill(Decimal("10"), Decimal("101.00"), Decimal("1.00"))
+        out = run._confirmed_quantity(self.deps(), action, {"AAPL": 10}, 10, 0, fill)
+        self.assertEqual(out, 10)
+
+    def test_an_execution_larger_than_the_order_is_clamped(self):
+        action = decide.Action("AAPL", "open", 20, Decimal("100"), "test")
+        fill = broker.Fill(Decimal("50"), Decimal("99.00"), Decimal("1.00"))
+        self.assertEqual(run._confirmed_quantity(self.deps(), action, {}, 0, 20, fill), 20)
+
+    def test_a_partial_execution_is_recorded_and_reported(self):
+        action = decide.Action("AAPL", "open", 20, Decimal("100"), "test")
+        fill = broker.Fill(Decimal("7"), Decimal("99.00"), Decimal("1.00"))
+        self.assertEqual(run._confirmed_quantity(self.deps(), action, {}, 0, 20, fill), 7)
+        self.assertTrue(any("executed 7 of 20" in line for line in self.logs))
+
+    def test_an_empty_snapshot_still_falls_back_as_it_always_did(self):
+        action = decide.Action("AAPL", "open", 20, Decimal("100"), "test")
+        self.assertEqual(run._confirmed_quantity(self.deps(), action, {}, 0, 20, None), 20)
+
+    def test_the_whole_run_records_an_open_the_snapshot_has_not_caught_up_with(self):
+        # End to end, as it happened: the order fills, neither the
+        # executions nor the positions snapshot shows it in time, and the
+        # book must still hold the stock rather than the cash.
+        self.world.screen = ["AAPL"]
+        self.world.assessments = {"AAPL": "buy_now"}
+        self.world.prices = {"AAPL": Decimal("100")}
+        self.world.live_positions_result = {"MSFT": 3}   # stale: no AAPL yet
+        self.world.executions = []
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+        self.assertIn("AAPL", self.held_symbols_in_db())
+        self.assertLess(self.uninvested_in_db(), Decimal("10000"))
