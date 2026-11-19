@@ -126,3 +126,137 @@ class TestTradeCountSuffix(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPortfolioSection(unittest.TestCase):
+    """The question the mail exists to answer, so it goes first."""
+
+    def section(self, **kw):
+        args = dict(
+            equity=Decimal("9720.16"), cash=Decimal("1052.02"), stock=Decimal("8668.14"),
+            high_water=Decimal("10000"), total=Decimal("-279.84"),
+            unrealised=Decimal("-180.00"), allocation=Decimal("10000"),
+            drawdown_limit=Decimal("0.10"), open_count=5,
+        )
+        args.update(kw)
+        return daily_digest.portfolio_section(**args)
+
+    def test_it_states_equity_and_the_drawdown(self):
+        out = self.section()
+        self.assertIn("9,720.16", out)
+        self.assertIn("-2.80%", out)
+
+    def test_it_states_how_much_room_is_left_before_the_halt(self):
+        # A drawdown percentage alone does not say how close the halt is.
+        self.assertIn("+7.20 points", self.section())
+
+    def test_missing_state_is_stated_rather_than_guessed(self):
+        self.assertIn("unavailable", self.section(equity=None))
+        self.assertIn("unavailable", self.section(high_water=None))
+
+    def test_a_zero_high_water_does_not_divide_by_it(self):
+        self.assertIn("unavailable", self.section(high_water=Decimal("0")))
+
+
+class TestPositionsSection(unittest.TestCase):
+    def row(self, **kw):
+        base = dict(
+            symbol="ACN", quantity=8, entry=Decimal("222.98"), now=Decimal("218.58"),
+            pnl=Decimal("-35.20"), pct=Decimal("-1.97"),
+            target=Decimal("234.13"), stop=Decimal("111.61"),
+        )
+        base.update(kw)
+        return base
+
+    def test_a_position_shows_its_target_and_its_stop(self):
+        out = daily_digest.positions_section([self.row()])
+        for expected in ("ACN", "222.98", "218.58", "-35.20", "234.13", "111.61"):
+            self.assertIn(expected, out)
+
+    def test_an_unquotable_position_still_appears(self):
+        # Dropping it would hide a holding; the row shows dashes instead.
+        out = daily_digest.positions_section([self.row(now=None, pnl=None, pct=None)])
+        self.assertIn("ACN", out)
+
+    def test_no_positions_says_none_rather_than_printing_a_bare_header(self):
+        self.assertIn("none", daily_digest.positions_section([]))
+
+    def test_unavailable_is_distinct_from_empty(self):
+        self.assertIn("unavailable", daily_digest.positions_section(None))
+
+
+class TestRunSummary(unittest.TestCase):
+    LINES = [
+        "2026-11-19T10:00:02-05:00 run 2026-11-19 starting in live mode",
+        "2026-11-19T10:00:12-05:00 screened 435 candidates: AAPL, MSFT",
+        "2026-11-19T10:00:17-05:00 ADBE: corrected wait_for_pullback -> buy_now; 0.2% over",
+        "2026-11-19T10:00:33-05:00 ANSS: skipped, entry signal unreachable: <HTTPError 503",
+        "2026-11-19T10:09:38-05:00 IBM: open 8 @ 230.33976 -- screen rank 42/435",
+        "2026-11-19T10:09:50-05:00 ADBE: no execution found for this order; recording at",
+        "2026-11-19T10:09:50-05:00 run finished: ok, 4 action(s), 4 action(s) executed",
+    ]
+
+    def test_counts_come_from_the_log_because_only_it_knows_them(self):
+        out = daily_digest.summarise_run(self.LINES)
+        self.assertEqual(out["screened"], "435")
+        self.assertEqual(out["unreachable"], 1)
+        self.assertEqual(out["candidates"], 1)
+        self.assertEqual(out["opened"], 1)
+        self.assertEqual(out["fallbacks"], 1)
+        self.assertIn("ok", out["verdict"])
+
+    def test_no_runner_entry_is_said_plainly(self):
+        self.assertIn("no runner entry", daily_digest.summarise_run([])["verdict"])
+
+    def test_assessed_is_screened_minus_unreachable(self):
+        out = daily_digest.run_section(daily_digest.summarise_run(self.LINES), True)
+        self.assertIn("435 screened, 434 assessed, 1 unreachable", out)
+
+    def test_a_failed_reconciliation_is_stated_with_its_consequence(self):
+        out = daily_digest.run_section(daily_digest.summarise_run(self.LINES), False)
+        self.assertIn("the next run will halt", out)
+
+    def test_an_unknown_reconciliation_is_not_reported_as_fine(self):
+        out = daily_digest.run_section(daily_digest.summarise_run(self.LINES), None)
+        self.assertIn("unknown", out)
+
+
+class TestProblemsSection(unittest.TestCase):
+    def test_a_repeated_problem_is_counted_not_listed(self):
+        # 72 unreachable symbols is one problem repeated, not 72 problems.
+        # Listing them one per line is what made the old mail unreadable.
+        lines = [f"2026-11-19 SYM{i}: skipped, entry signal unreachable: <HTTPError 503"
+                 for i in range(72)]
+        out = daily_digest.problems_section(lines)
+        self.assertIn("x72", out)
+        self.assertLess(len(out.splitlines()), 4)
+
+    def test_a_clean_day_says_none(self):
+        self.assertIn("none", daily_digest.problems_section(["run finished: ok"]))
+
+    def test_a_halt_is_surfaced(self):
+        self.assertIn("halted", daily_digest.problems_section(["run halted: drawdown"]))
+
+    def test_a_very_long_line_is_truncated(self):
+        out = daily_digest.problems_section(["2026-11-19 x: not submitted " + "y" * 500])
+        self.assertIn("...", out)
+        self.assertLess(max(len(l) for l in out.splitlines()), 200)
+
+
+class TestWholeShareQuantities(unittest.TestCase):
+    def test_an_integral_quantity_loses_its_decimal_point(self):
+        # Decimal("6.0") formats as "6.0" under :g because it keeps its
+        # coefficient -- correct of Decimal, wrong for a share count.
+        self.assertEqual(daily_digest._number(Decimal("6.0"), "g"), "6")
+        self.assertEqual(daily_digest._number(Decimal("20"), "g"), "20")
+
+    def test_a_fractional_quantity_keeps_its_precision(self):
+        self.assertEqual(daily_digest._number(Decimal("6.5"), "g"), "6.5")
+
+
+class TestTradesAreChronological(unittest.TestCase):
+    def test_the_day_reads_in_the_order_it_happened(self):
+        later = trade(time="20261119-15:10:13", symbol="INTU")
+        earlier = trade(time="20261119-15:09:52", symbol="IBM")
+        section, _ = daily_digest.trades_section(lambda: [later, earlier], "2026-11-19")
+        self.assertLess(section.index("IBM"), section.index("INTU"))
