@@ -235,23 +235,38 @@ memory, but the measured requirement is ~167 MB stdlib and 2–3 GB with
 pandas, so 8 GB was never the constraint. The mini is sufficient and is
 already standing.
 
-The genuinely interesting target is the **live** path. The trading boxes
-are E2.1.Micro with 954 MB total and ~475 MB free, running a stdlib
-runner plus IBeam in Docker — that envelope is what forces the
-stdlib-only invariant in `runner/`, and it is tight rather than
-comfortable. A free 24 GB box in the same tenancy and the same region
-would remove it.
+For the **live** path the answer was "probably, the 954 MB envelope is
+tight" — until it was measured. It is not tight. Both boxes, 2026-11-19:
 
-Two things to establish before treating that as a plan, neither of them
-checked yet:
+    box                     total   used   available   oom kills   ibeam
+    autotrade-signal-ca     954 MB  484    469 MB      0           up 8d, 0 restarts
+    autotrade-quant-ca      954 MB  459    494 MB      0           up 8d, 0 restarts
 
-- **A1 is aarch64.** IBeam ships a Docker image; whether it publishes an
-  arm64 manifest is unverified. The IBKR gateway underneath is Java and
-  so portable in principle, which is an argument, not evidence.
-- **Migrating the live box risks IBeam session continuity**, which is the
-  one thing the live path cannot afford to lose. Research is batch and
-  restartable; a 10:00 ET slot is not. Any move happens as a parallel
-  box proven over days, never as a cutover.
+Host uptime 3 weeks 4 days on both, zero OOM events in `dmesg`, zero
+container restarts. A runner plus IBeam in Docker fits this box with
+~50% headroom and has never once been squeezed.
+
+So **migrating the live path to A1 solves a problem that does not
+exist**, and the stdlib-only invariant it would relax is not a cost
+being paid — it is the thing keeping a trading box free of dependency
+drift and `pip` failures at 10:00 ET.
+
+Two further points, because the obvious objection ("test it in parallel
+first") does not survive contact either:
+
+- **A parallel box is not parallel.** IBKR permits one session per
+  *username* — already learned the hard way and recorded in
+  `HANDOFF.md`. A second gateway authenticating as `ryanzhxu8paper`
+  logs the live one out. The only safe version of this test is to move
+  the **quant** box, which currently executes nothing, or to obtain a
+  third paper username.
+- **A1 is aarch64**, and whether IBeam publishes an arm64 manifest is
+  unverified. The IBKR gateway underneath is Java and so portable in
+  principle, which is an argument, not evidence.
+
+The trigger that would change this: a single OOM kill, an IBeam restart
+that is not explained by a deliberate deploy, or `available` dropping
+below ~200 MB. Until then this stays a recorded option, not a plan.
 
 ## Once it is up
 
