@@ -151,14 +151,21 @@ def _number(value, places: str = "2") -> str:
 def format_trade(t: broker.Trade) -> str:
     """One trade, narrow enough to read on a phone without wrapping.
 
-    The order ref is dropped from this line and the venue with it: both
-    are in the log, and a line that wraps on a narrow screen is harder to
-    read than one that omits a detail nobody checks daily.
+    The order ref is dropped from this line and the venue with it, and
+    the clock keeps only hours and minutes: all three are in the log, and
+    a line that wraps on a narrow screen is harder to read than one that
+    omits a detail nobody checks daily.
+
+    Columns are sized for the values this account can actually produce --
+    up to 9,999 shares and a 9,999.99 price, which is already far beyond
+    a 10,000 allocation. A genuinely absurd row would exceed the budget,
+    and in HTML each line is its own `white-space: pre` block, so it
+    clips rather than wrapping the rest of the mail.
     """
-    clock = et_clock(t.time).replace(" ET", "")
+    clock = et_clock(t.time).replace(" ET", "")[:5]
     return (
-        f"  {clock:>8}  {t.side:<4}{_number(t.quantity, 'g'):>4} "
-        f"{t.symbol:<6}{_number(t.price):>9}"
+        f"  {clock:>5} {t.side:<4}{_number(t.quantity, 'g'):>5} "
+        f"{t.symbol:<5}{_number(t.price):>8}"
     )
 
 
@@ -191,13 +198,23 @@ def trade_count_suffix(count: int | None) -> str:
     return f"{count} trade" if count == 1 else f"{count} trades"
 
 
-# 36 columns, chosen from the narrowest standard phone rather than from
-# taste. A monospace glyph advances ~0.60 x font-size, so at a readable
-# 16px an iPhone SE (375px, less 24px of padding) fits 36 characters and
-# an iPhone 13 Pro fits 38. Anything wider makes iOS Mail shrink-to-fit
-# the whole message instead of rendering it at size, which is how the
-# previous 45-column layout read on a phone.
-WIDTH = 36
+# 32 columns at 15px. The previous attempt said 36 at 16px and still
+# wrapped on an iPhone 13 Pro, because it budgeted for this layout's own
+# padding and forgot that iOS Mail adds its own message insets of about
+# 16px a side:
+#
+#   36 cols x 16px x 0.60 advance + 16 own + 32 Mail  = 394px
+#   available on a 13 Pro                             = 390px
+#
+# Four pixels over, and a monospace line that does not fit wraps, which
+# is worse than any amount of narrowness.
+#
+#   32 cols x 15px x 0.60 + 16 + 32 = 336px, inside 375px on the
+#   narrowest standard phone, with room to spare.
+#
+# Derived from the narrowest device rather than the one in hand, so it
+# holds on an SE and a mini as well as a Pro.
+WIDTH = 32
 RULE_HEAVY = "  " + "=" * (WIDTH - 2)
 RULE_LIGHT = "  " + "-" * (WIDTH - 2)
 
@@ -258,16 +275,17 @@ def positions_section(rows) -> list[str]:
         return ["  (positions unavailable)"]
     if not rows:
         return ["  (none)"]
-    out = [f"  {'sym':<6}{'qty':>4}{'entry':>9}{'now':>8}{'%':>7}"]
+    out = [f"  {'sym':<5}{'entry':>8}{'now':>8}{'%':>8}"]
     for r in rows:
         out.append(
-            f"  {r['symbol']:<6}{r['quantity']:>4}{_fmt(r['entry'], 2, 9)}"
-            f"{_fmt(r['now'], 2, 8)}{arrow_pct(r['pct']):>7}"
+            f"  {r['symbol']:<5}{_fmt(r['entry'], 2, 8)}"
+            f"{_fmt(r['now'], 2, 8)}{arrow_pct(r['pct']):>8}"
         )
-    out += ["", f"  {'':<6}{'target':>10}{'stop':>10}"]
+    out += ["", f"  {'':<5}{'qty':>4}{'target':>10}{'stop':>10}"]
     for r in rows:
         out.append(
-            f"  {r['symbol']:<6}{_fmt(r['target'], 2, 10)}{_fmt(r['stop'], 2, 10)}"
+            f"  {r['symbol']:<5}{r['quantity']:>4}"
+            f"{_fmt(r['target'], 2, 10)}{_fmt(r['stop'], 2, 10)}"
         )
     return out
 
@@ -302,7 +320,7 @@ def summarise_run(lines: list[str]) -> dict:
 
 
 def run_section(summary: dict, reconciled) -> list[str]:
-    rec = {True: "yes", False: "NO - next run halts", None: "unknown"}[reconciled]
+    rec = {True: "yes", False: "NO - will halt", None: "unknown"}[reconciled]
     assessed = "-"
     if summary["screened"] and summary["screened"].isdigit():
         assessed = int(summary["screened"]) - summary["unreachable"]
@@ -361,14 +379,14 @@ def probe_line(title: str, path: Path, date_stamp: str) -> list[str]:
     if not lines:
         return []
     runs = sum(1 for line in lines if line.startswith("===")) or 1
-    out = [f"  {title:<17}ran {runs}x"]
+    out = [f"  {title[:14]:<15}ran {runs}x"]
     for line in lines:
         text = " ".join(line.split())
         if text.startswith("nearest support") and "/" in text and "+" not in text:
-            # The counts sit at the far right of a padded column, so
-            # truncating from the left would drop the only part worth
-            # reading. Collapse the padding instead.
-            out.append(f"    {text}"[: WIDTH + 8])
+            # Only the fraction and the rate matter; the label is implied
+            # by the probe it came from.
+            numbers = text.replace("nearest support", "").strip()
+            out.append(f"    near-sup {' '.join(numbers.split())}"[:WIDTH])
     return out
 
 
@@ -459,14 +477,16 @@ def to_html(lines: list[str], subject: str) -> str:
       judges too small and breaks the column alignment it is inflating.
     - **color-scheme: light**, so iOS does not force-invert the block and
       fight the background it carries for contrast.
-    - **overflow-x: auto** as a safety net. If a line ever does exceed the
-      width, the reader scrolls that block rather than the whole message
-      being scaled down.
+    - **one div per line, each `white-space: pre`**, rather than a single
+      <pre> wrapping everything. Per-line is strictly more robust: a
+      client that drops or rewrites the outer element still cannot wrap
+      an individual row, and `pre` preserves the leading and internal
+      spaces the columns are built from, which `nowrap` would collapse.
 
-    Font size is 16px: at ~0.60 advance that is 36 columns inside 375px
-    less padding, which is the narrowest standard phone. Smaller would fit
-    more columns and read worse, which is the wrong trade for a mail whose
-    whole purpose is being read.
+    Font size is 15px against a 32-column layout: 288px of glyphs inside
+    375px less padding and Mail's own insets. See WIDTH for the arithmetic
+    and for why the previous 16px/36-column pair overflowed by four
+    pixels.
     """
     from html import escape
 
@@ -475,10 +495,11 @@ def to_html(lines: list[str], subject: str) -> str:
         tone = tone_of(line)
         text = escape(line) or "&nbsp;"
         if tone:
-            out.append(f'<span style="color:{TONES[tone]}">{text}</span>')
-        else:
-            out.append(text)
-    body = "\n".join(out)
+            text = f'<span style="color:{TONES[tone]}">{text}</span>'
+        out.append(text)
+    rows = "\n".join(
+        f'<div style="white-space:pre">{line}</div>' for line in out
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -490,10 +511,10 @@ def to_html(lines: list[str], subject: str) -> str:
 </head>
 <body style="margin:0;padding:8px;background:{BACKGROUND};
  -webkit-text-size-adjust:100%;text-size-adjust:100%">
-<div style="background:{BACKGROUND};color:{FOREGROUND};padding:10px 12px;
- border-radius:6px;max-width:520px;
- font:16px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
-<pre style="margin:0;white-space:pre;overflow-x:auto;font:inherit;color:inherit">{body}</pre>
+<div style="background:{BACKGROUND};color:{FOREGROUND};padding:10px 8px;
+ border-radius:6px;max-width:460px;
+ font:15px/1.38 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+{rows}
 </div>
 </body>
 </html>
@@ -570,6 +591,42 @@ def gather(cfg, date_stamp: str) -> dict:
     return out
 
 
+def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
+                trade_count, probes: list[str]) -> list[str]:
+    """The whole message as lines.
+
+    Separate from `main` so the column budget can be asserted against the
+    *assembled* message rather than block by block. Per-block tests passed
+    while the header and footer -- written inline in `main` and therefore
+    untested -- overflowed twice, which is how a two-character footer made
+    the mail wrap on a phone.
+    """
+    lines = [
+        f"robofolio \u00b7 {now_et:%a %d %b %Y}",
+        f"{summary['verdict']}",
+        "",
+    ]
+    lines += portfolio_section(
+        state["equity"], state["cash"], state["stock"], state["high_water"],
+        state["total"], state["unrealised"], cfg.allocation_usd,
+        cfg.drawdown_limit, len(state["positions"] or []),
+    )
+    lines += [""] + heading("TRADES", trade_count if trade_count is not None else "?") + trades
+    lines += [""] + heading("OPEN POSITIONS", len(state["positions"] or []))
+    lines += positions_section(state["positions"])
+    lines += [""] + heading("TODAY'S RUN") + run_section(summary, state["reconciled"])
+    lines += [""] + heading("PROBLEMS") + problems_section(summary["lines"])
+    if probes:
+        lines += [""] + heading("PROBES") + probes
+    lines += [
+        "",
+        "  healthchecks.io alerts if a",
+        "  run never happened; this",
+        "  reports the runs that did.",
+    ]
+    return lines
+
+
 def main() -> int:
     now_et = datetime.now(EASTERN)
     date_stamp = now_et.date().isoformat()
@@ -577,10 +634,14 @@ def main() -> int:
 
     runner_lines = todays_entries(SOURCES[0][1], date_stamp)
     summary = summarise_run(runner_lines)
+    summary["lines"] = runner_lines
     state = gather(cfg, date_stamp)
     trades, trade_count = trades_section(
         lambda: broker.trades(cfg.gateway_base, cfg.account_id), date_stamp
     )
+    probes: list[str] = []
+    for title, path in SOURCES[1:]:
+        probes += probe_line(title, path, date_stamp)
 
     equity = state["equity"]
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"
@@ -588,34 +649,7 @@ def main() -> int:
         headline += f" ({equity / state['high_water'] * 100 - 100:+.2f}%)"
     subject = f"robofolio {date_stamp}: {trade_count_suffix(trade_count)} \u00b7 {headline}"
 
-    lines = [
-        f"robofolio \u00b7 {now_et:%a %d %b %Y}",
-        f"{summary['verdict']}",
-        "",
-    ]
-    lines += portfolio_section(
-        equity, state["cash"], state["stock"], state["high_water"],
-        state["total"], state["unrealised"], cfg.allocation_usd,
-        cfg.drawdown_limit, len(state["positions"] or []),
-    )
-    lines += [""] + heading("TRADES", trade_count if trade_count is not None else "?") + trades
-    lines += [""] + heading("OPEN POSITIONS", len(state["positions"] or [])) + positions_section(state["positions"])
-    lines += [""] + heading("TODAY'S RUN") + run_section(summary, state["reconciled"])
-    lines += [""] + heading("PROBLEMS") + problems_section(runner_lines)
-
-    probes: list[str] = []
-    for title, path in SOURCES[1:]:
-        probes += probe_line(title, path, date_stamp)
-    if probes:
-        lines += [""] + heading("PROBES") + probes
-
-    lines += [
-        "",
-        "  healthchecks.io alerts on a run",
-        "  that never happened. This reports",
-        "  runs that did.",
-    ]
-
+    lines = build_lines(now_et, cfg, summary, state, trades, trade_count, probes)
     body = "\n".join(lines) + "\n"
     sent = notify.send(subject, body, html=to_html(lines, subject))
     print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
