@@ -1,7 +1,22 @@
 # Research machine setup
 
-For the Mac mini (Late 2014, 2.6 GHz i5, 8 GB). Written 2026-11-16, before
-the hardware arrived, so tomorrow is execution rather than design.
+For the Mac mini (Late 2014, 2.6 GHz i5, 8 GB). Written 2026-11-16 before
+the hardware arrived; revised 2026-11-19 against the machine as actually
+configured, which differs from the plan in one important way — see
+"Linux was not installed, and does not need to be".
+
+## As-built, measured 2026-11-19 over ssh
+
+    host         mac-mini.local      ssh alias `mini`, key auth already works
+    os           macOS 12.7.6 (Monterey), Darwin 21.6.0, x86_64
+    cpu/mem      4 logical cores, 8 GB
+    disk         439 GB free of 466 GB        (corpus is 1.6 GB)
+    python       3.9.6 (Command Line Tools)   -- too old, see below
+    homebrew     not installed
+    uptime       1d 22h at time of check
+
+Reachable, always on, and roomy. Two things stand between it and running
+this repository, and neither is the operating system.
 
 ## What this machine is for, and what it must not do
 
@@ -27,29 +42,62 @@ which is correct for a stdlib runner plus an IBeam container, and is why
 `runner/bars.py` is stdlib-only. The live path fits that envelope; research
 does not have to.
 
-## Install Linux, not an old macOS
+## Linux was not installed, and does not need to be
 
-A Late 2014 mini officially tops out at **macOS Monterey (12)**, and
-Homebrew no longer ships prebuilt bottles that far back — Python, numpy
-and pandas would build from source.
+The original plan was Ubuntu Server, on the reasoning that a Late 2014
+mini tops out at Monterey and Homebrew no longer bottles that far back,
+so numpy and pandas would build from source. **The premise was right and
+the conclusion was wrong: Homebrew is not in the path at all.**
 
-Ubuntu Server LTS (x86_64) sidesteps that entirely and makes this machine
-match the Oracle boxes, so the same steps work in both places and nothing
-is Mac-specific. Desktop is unnecessary; this will be driven over ssh.
+Checked on the machine 2026-11-19 — PyPI still publishes
+`macosx_10_9_x86_64` wheels, and they resolve on Monterey today:
+
+```
+pandas-2.3.3-cp39-cp39-macosx_10_9_x86_64.whl
+numpy-2.0.2-cp39-cp39-macosx_10_9_x86_64.whl
+```
+
+So `pip install pandas` is a download, not a build, and the reason to
+reinstall the OS evaporates. Monterey stays.
+
+### The one real blocker: Python 3.9 cannot run this repository
+
+Not a preference. `runner/` and `tools/` annotate with PEP 604 unions
+(`set[str] | None`), which Python evaluates at function-definition time,
+so a 3.9 interpreter raises `TypeError` on import rather than failing a
+test. `tools/restore_corpus.py` — the first thing this machine needs to
+run — is one of those files.
+
+3.12 also happens to match the Oracle boxes, which matters for a
+different reason: a reconciliation between the pandas path and the stdlib
+path is meaningless if the two run different interpreters.
+
+Install it from python.org rather than Homebrew, which works headless:
+
+```bash
+ssh mini
+cd /tmp
+curl -LO https://www.python.org/ftp/python/3.12.8/python-3.12.8-macos11.pkg
+sudo installer -pkg python-3.12.8-macos11.pkg -target /
+/usr/local/bin/python3.12 --version      # expect 3.12.8
+```
+
+The `macos11` installer is the universal2 build and supports macOS
+10.13+, so Monterey is well inside its range. Use the full path or add
+`/usr/local/bin` ahead of the CLT python in `PATH`; do not replace the
+system `python3`.
+
+**3.12.8 specifically, and it is not an arbitrary pin.** 3.12 entered
+security-fix-only phase after it, so 3.12.9 and later are source
+releases with no macOS installer — verified 2026-11-19, those URLs
+return 404. 3.12.8 is the newest 3.12 obtainable as a pkg.
 
 ## Steps
 
 ### 1. Base system
 
-```bash
-sudo apt update && sudo apt install -y python3 python3-venv python3-pip git curl
-python3 --version        # 3.12 preferred, to match the trading boxes
-```
-
-Pin the Python version to whatever the Oracle boxes run (3.12.3 as of
-writing). Not because research needs it, but because a reconciliation
-between the pandas path and the stdlib path is meaningless if the two run
-different interpreters.
+Git comes with the Command Line Tools, already present. After the Python
+install above there is nothing else to add.
 
 ### 2. Credentials
 
@@ -68,7 +116,7 @@ The token needs **R2 read** on `finance-research-data`. Verify before
 relying on it:
 
 ```bash
-python3 tools/restore_corpus.py --list-datasets
+python3.12 tools/restore_corpus.py --list-datasets
 # expect: full-us-common-v1   4632 objects   <- default
 ```
 
@@ -76,16 +124,25 @@ python3 tools/restore_corpus.py --list-datasets
 
 ```bash
 git clone git@github.com:ryanzhxu/robofolio.git && cd robofolio
-make test            # expect 374 passing, no network, ~0.03s
+make test            # expect 434 passing, no network, ~0.05s
 ```
 
 If `make test` needs the network or takes more than a second, something is
 wrong — the unit suite is hermetic by design.
 
+The `Makefile` calls bare `python3`, which on this machine is the
+Command Line Tools 3.9. Put the new interpreter first for the session,
+or the suite fails on import rather than on a test:
+
+```bash
+export PATH=/usr/local/bin:$PATH
+python3 --version        # must say 3.12.8, not 3.9.6
+```
+
 ### 4. Restore the corpus from R2
 
 ```bash
-python3 tools/restore_corpus.py --dest "$ROBOFOLIO_CORPUS_DIR" --verify
+python3.12 tools/restore_corpus.py --dest "$ROBOFOLIO_CORPUS_DIR" --verify
 ```
 
 ~1.6 GB over 4,632 objects. Resumable: re-run after an interruption and
@@ -124,9 +181,11 @@ On a machine **without** the corpus those skip. So:
 ### 6. Research environment (third-party libraries allowed here)
 
 ```bash
-python3 -m venv ~/research && source ~/research/bin/activate
+python3.12 -m venv ~/research && source ~/research/bin/activate
 pip install pandas yfinance
 ```
+
+Wheels, not builds — see the Monterey note above.
 
 **The venv is the boundary.** Research may use anything; `runner/` may not.
 That split is what lets the live path stay stdlib-only on a 475 MB box
@@ -147,6 +206,52 @@ deploy workflows exist only on an unmerged feature branch. Establish which
 branch you want **before** cloning for research, or you will be
 backtesting against a different engine than production runs. See
 `docs/superpowers/specs/2026-11-15-near-support-buy-zone-screen-design.md`.
+
+## There is a bigger free box already in the Oracle account
+
+Checked 2026-11-19 with the `oci` CLI against both tenancies (see
+`~/Developer/ORACLE-CLOUD-ACCOUNTS.md`). The Ampere A1 pool, which that
+inventory recorded as unused and often unavailable, **has host capacity
+in Toronto right now**:
+
+    tenancy    A1 service limit     A1 in use   E2.1.Micro
+    Toronto    41 OCPU / 277 GB     0 / 0       1 of 2 used
+    Tokyo       2 OCPU /  12 GB     0 / 0       1 of 2 used
+
+`VM.Standard.A1.Flex` is provisionable in Toronto today, which is the
+part that is usually blocked — this is why `personal-vpn` fell back to
+E2.1.Micro in the first place.
+
+**The limit is not the free allowance.** Oracle Always Free covers 4
+OCPU / 24 GB of A1 per tenancy; the 41/277 figure is the tenancy's
+service limit, and the CLI does not expose whether this tenancy is
+Always Free or pay-as-you-go. Anything beyond 4 OCPU / 24 GB may bill.
+Confirm in the console before provisioning, and size to 4/24.
+
+### What that is worth, and what it is not
+
+For *research*, not much: 4 OCPU / 24 GB is three times this mini's
+memory, but the measured requirement is ~167 MB stdlib and 2–3 GB with
+pandas, so 8 GB was never the constraint. The mini is sufficient and is
+already standing.
+
+The genuinely interesting target is the **live** path. The trading boxes
+are E2.1.Micro with 954 MB total and ~475 MB free, running a stdlib
+runner plus IBeam in Docker — that envelope is what forces the
+stdlib-only invariant in `runner/`, and it is tight rather than
+comfortable. A free 24 GB box in the same tenancy and the same region
+would remove it.
+
+Two things to establish before treating that as a plan, neither of them
+checked yet:
+
+- **A1 is aarch64.** IBeam ships a Docker image; whether it publishes an
+  arm64 manifest is unverified. The IBKR gateway underneath is Java and
+  so portable in principle, which is an argument, not evidence.
+- **Migrating the live box risks IBeam session continuity**, which is the
+  one thing the live path cannot afford to lose. Research is batch and
+  restartable; a 10:00 ET slot is not. Any move happens as a parallel
+  box proven over days, never as a cutover.
 
 ## Once it is up
 
