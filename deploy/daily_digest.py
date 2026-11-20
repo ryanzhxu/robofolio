@@ -191,7 +191,13 @@ def trade_count_suffix(count: int | None) -> str:
     return f"{count} trade" if count == 1 else f"{count} trades"
 
 
-WIDTH = 41
+# 36 columns, chosen from the narrowest standard phone rather than from
+# taste. A monospace glyph advances ~0.60 x font-size, so at a readable
+# 16px an iPhone SE (375px, less 24px of padding) fits 36 characters and
+# an iPhone 13 Pro fits 38. Anything wider makes iOS Mail shrink-to-fit
+# the whole message instead of rendering it at size, which is how the
+# previous 45-column layout read on a phone.
+WIDTH = 36
 RULE_HEAVY = "  " + "=" * (WIDTH - 2)
 RULE_LIGHT = "  " + "-" * (WIDTH - 2)
 
@@ -252,17 +258,16 @@ def positions_section(rows) -> list[str]:
         return ["  (positions unavailable)"]
     if not rows:
         return ["  (none)"]
-    out = [f"  {'sym':<6}{'qty':>4}{'entry':>10}{'now':>9}{'%':>9}"]
+    out = [f"  {'sym':<6}{'qty':>4}{'entry':>9}{'now':>8}{'%':>7}"]
     for r in rows:
         out.append(
-            f"  {r['symbol']:<6}{r['quantity']:>4}{_fmt(r['entry'], 2, 10)}"
-            f"{_fmt(r['now'], 2, 9)}{arrow_pct(r['pct']):>9}"
+            f"  {r['symbol']:<6}{r['quantity']:>4}{_fmt(r['entry'], 2, 9)}"
+            f"{_fmt(r['now'], 2, 8)}{arrow_pct(r['pct']):>7}"
         )
-    out += ["", "  to exit"]
+    out += ["", f"  {'':<6}{'target':>10}{'stop':>10}"]
     for r in rows:
         out.append(
-            f"  {r['symbol']:<6}target{_fmt(r['target'], 2, 10)}"
-            f"  stop{_fmt(r['stop'], 2, 9)}"
+            f"  {r['symbol']:<6}{_fmt(r['target'], 2, 10)}{_fmt(r['stop'], 2, 10)}"
         )
     return out
 
@@ -273,6 +278,13 @@ def summarise_run(lines: list[str]) -> dict:
         (l.split("run finished: ")[-1] for l in reversed(lines) if "run finished" in l),
         "no runner entry today",
     )
+    # The runner says "ok, 4 action(s), 4 action(s) executed" -- the count
+    # twice, and 37 characters against a 36-column budget. The headline
+    # needs the status, not the repetition.
+    verdict = verdict.replace(" action(s) executed", " executed")
+    if verdict.count(", ") >= 2:
+        head, _, tail = verdict.partition(", ")
+        verdict = f"{head}, {tail.split(', ')[-1]}"
     screened = next(
         (l.split("screened ")[-1].split(" candidates")[0]
          for l in lines if "screened" in l and "candidates" in l),
@@ -290,15 +302,17 @@ def summarise_run(lines: list[str]) -> dict:
 
 
 def run_section(summary: dict, reconciled) -> list[str]:
-    rec = {True: "yes", False: "NO - the next run will halt", None: "unknown"}[reconciled]
+    rec = {True: "yes", False: "NO - next run halts", None: "unknown"}[reconciled]
     assessed = "-"
     if summary["screened"] and summary["screened"].isdigit():
         assessed = int(summary["screened"]) - summary["unreachable"]
     return [
-        f"  universe      {summary['screened'] or '-'} screened, {assessed} assessed",
+        f"  screened      {summary['screened'] or '-'}",
+        f"  assessed      {assessed}",
         f"  unreachable   {summary['unreachable']}",
-        f"  candidates    {summary['candidates']} qualified",
-        f"  orders        {summary['opened']} opened, {summary['closed']} closed",
+        f"  candidates    {summary['candidates']}",
+        f"  opened        {summary['opened']}",
+        f"  closed        {summary['closed']}",
         f"  reconciled    {rec}",
     ]
 
@@ -308,10 +322,10 @@ _PROBLEM_KINDS = (
     ("halt", "HALTED"),
     ("reconciliation failed", "book/broker mismatch"),
     ("not submitted", "order not submitted"),
-    ("no execution found", "fill priced at limit, not broker"),
-    ("could not apply fill", "fill not applied to book"),
+    ("no execution found", "fill priced at limit"),
+    ("could not apply fill", "fill not applied"),
     ("SIGNALS UNUSABLE", "signals unusable"),
-    ("entry signal unreachable", "symbol skipped, signals 5xx"),
+    ("entry signal unreachable", "signals 5xx, skipped"),
     ("degraded", "run degraded"),
 )
 
@@ -428,11 +442,31 @@ def tone_of(line: str) -> str | None:
 
 
 def to_html(lines: list[str], subject: str) -> str:
-    """The same lines, in a monospace block, tinted.
+    """The same lines, in a monospace block, tinted and sized for a phone.
 
     Everything stays inside one <pre>: the layout is columnar, and
     reflowing it into table markup is how aligned numbers stop being
     aligned across mail clients.
+
+    Four things here exist specifically for mobile, and each fixes a real
+    iOS Mail behaviour:
+
+    - a full document with a **viewport** declaration. Without one, iOS
+      Mail shrink-to-fits the message, so a 45-column block arrives
+      correctly laid out and unreadably small. This is the single change
+      that mattered most.
+    - **text-size-adjust: 100%**, because iOS otherwise inflates text it
+      judges too small and breaks the column alignment it is inflating.
+    - **color-scheme: light**, so iOS does not force-invert the block and
+      fight the background it carries for contrast.
+    - **overflow-x: auto** as a safety net. If a line ever does exceed the
+      width, the reader scrolls that block rather than the whole message
+      being scaled down.
+
+    Font size is 16px: at ~0.60 advance that is 36 columns inside 375px
+    less padding, which is the narrowest standard phone. Smaller would fit
+    more columns and read worse, which is the wrong trade for a mail whose
+    whole purpose is being read.
     """
     from html import escape
 
@@ -445,13 +479,25 @@ def to_html(lines: list[str], subject: str) -> str:
         else:
             out.append(text)
     body = "\n".join(out)
-    return (
-        '<div style="background:%s;color:%s;padding:18px 14px;'
-        'font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-        'border-radius:6px">\n'
-        '<pre style="margin:0;white-space:pre;font:inherit;color:inherit">%s</pre>\n'
-        "</div>\n" % (BACKGROUND, FOREGROUND, body)
-    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="supported-color-schemes" content="light">
+<title>{escape(subject)}</title>
+</head>
+<body style="margin:0;padding:8px;background:{BACKGROUND};
+ -webkit-text-size-adjust:100%;text-size-adjust:100%">
+<div style="background:{BACKGROUND};color:{FOREGROUND};padding:10px 12px;
+ border-radius:6px;max-width:520px;
+ font:16px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+<pre style="margin:0;white-space:pre;overflow-x:auto;font:inherit;color:inherit">{body}</pre>
+</div>
+</body>
+</html>
+"""
 
 
 def gather(cfg, date_stamp: str) -> dict:
@@ -565,8 +611,9 @@ def main() -> int:
 
     lines += [
         "",
-        "  healthchecks.io is the alert for a run that",
-        "  never happened. This reports runs that did.",
+        "  healthchecks.io alerts on a run",
+        "  that never happened. This reports",
+        "  runs that did.",
     ]
 
     body = "\n".join(lines) + "\n"

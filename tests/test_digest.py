@@ -229,12 +229,15 @@ class TestRunSummary(unittest.TestCase):
 
     def test_assessed_is_screened_minus_unreachable(self):
         out = "\n".join(daily_digest.run_section(daily_digest.summarise_run(self.LINES), True))
-        self.assertIn("435 screened, 434 assessed", out)
+        # One fact per line: a sentence spanning them overflowed the
+        # 36-column budget.
+        self.assertIn("screened      435", out)
+        self.assertIn("assessed      434", out)
         self.assertIn("unreachable   1", out)
 
     def test_a_failed_reconciliation_is_stated_with_its_consequence(self):
         out = "\n".join(daily_digest.run_section(daily_digest.summarise_run(self.LINES), False))
-        self.assertIn("the next run will halt", out)
+        self.assertIn("next run halts", out)
 
     def test_an_unknown_reconciliation_is_not_reported_as_fine(self):
         out = "\n".join(daily_digest.run_section(daily_digest.summarise_run(self.LINES), None))
@@ -281,3 +284,109 @@ class TestTradesAreChronological(unittest.TestCase):
         earlier = trade(time="20261119-15:09:52", symbol="IBM")
         section = "\n".join(daily_digest.trades_section(lambda: [later, earlier], "2026-11-19")[0])
         self.assertLess(section.index("IBM"), section.index("INTU"))
+
+
+class TestMobileWidth(unittest.TestCase):
+    """Nothing the digest renders may exceed the column budget.
+
+    Encoded as a test because the constraint is invisible while writing a
+    line on a wide screen, and the symptom is remote: iOS Mail
+    shrink-to-fits the whole message rather than wrapping one line, so a
+    single long row makes the entire mail unreadable on a phone.
+
+    36 columns comes from the narrowest standard phone, not from taste. A
+    monospace glyph advances ~0.60 x font-size, so at a readable 16px an
+    iPhone SE (375px, less 24px padding) fits 36.
+    """
+
+    def every_line(self, lines):
+        over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
+        self.assertEqual(over, [], f"lines exceed {daily_digest.WIDTH} columns: {over}")
+
+    def test_the_portfolio_block_fits(self):
+        self.every_line(daily_digest.portfolio_section(
+            Decimal("9720.16"), Decimal("1052.02"), Decimal("8668.14"),
+            Decimal("10000"), Decimal("-279.84"), Decimal("-180.00"),
+            Decimal("10000"), Decimal("0.10"), 5,
+        ))
+
+    def test_a_large_portfolio_still_fits(self):
+        # Six-figure equity must not push the columns out.
+        self.every_line(daily_digest.portfolio_section(
+            Decimal("987654.32"), Decimal("123456.78"), Decimal("864197.54"),
+            Decimal("1000000"), Decimal("-12345.68"), Decimal("-9999.99"),
+            Decimal("1000000"), Decimal("0.10"), 5,
+        ))
+
+    def test_the_positions_block_fits(self):
+        rows = [{
+            "symbol": "GOOGL", "quantity": 1234, "entry": Decimal("3456.78"),
+            "now": Decimal("3399.99"), "pnl": Decimal("-70078.26"),
+            "pct": Decimal("-1.64"), "target": Decimal("3629.62"),
+            "stop": Decimal("2765.42"),
+        }]
+        self.every_line(daily_digest.positions_section(rows))
+
+    def test_the_run_block_fits(self):
+        summary = daily_digest.summarise_run([
+            "2026-11-19 screened 435 candidates: AAPL",
+            "2026-11-19 run finished: degraded, 4 action(s), 4 action(s) executed",
+        ])
+        for reconciled in (True, False, None):
+            self.every_line(daily_digest.run_section(summary, reconciled))
+
+    def test_every_problem_label_fits(self):
+        # Each kind, rendered at a four-digit count.
+        lines = []
+        for needle, _label in daily_digest._PROBLEM_KINDS:
+            lines += [f"2026-11-19 x: {needle} detail here"] * 1234
+        self.every_line(daily_digest.problems_section(lines))
+
+    def test_a_trade_line_fits_at_implausible_sizes(self):
+        wide = trade(symbol="GOOGL", quantity=Decimal("123456"),
+                     price=Decimal("98765.43"), commission=Decimal("12.34"))
+        rows, _ = daily_digest.trades_section(lambda: [wide], "2026-11-19")
+        self.every_line(rows)
+
+    def test_the_verdict_is_trimmed_to_fit(self):
+        # The runner reports the action count twice, which overflows.
+        out = daily_digest.summarise_run(
+            ["2026-11-19 run finished: ok, 4 action(s), 4 action(s) executed"]
+        )
+        self.assertLessEqual(len(out["verdict"]), daily_digest.WIDTH)
+
+
+class TestMobileHtml(unittest.TestCase):
+    """The HTML part has to survive iOS Mail's defaults."""
+
+    def html(self):
+        return daily_digest.to_html(["  EQUITY  9,720.16", "  ----"], "subject")
+
+    def test_it_declares_a_viewport(self):
+        # Without this iOS Mail shrink-to-fits the message, so a correct
+        # layout arrives unreadably small. The single most important line.
+        self.assertIn('name="viewport"', self.html())
+        self.assertIn("width=device-width", self.html())
+
+    def test_it_pins_text_size_adjustment(self):
+        # iOS otherwise inflates text it judges too small, breaking the
+        # column alignment it is inflating.
+        self.assertIn("text-size-adjust:100%", self.html().replace(" ", ""))
+
+    def test_it_declares_a_colour_scheme(self):
+        # So iOS does not force-invert and fight the background the block
+        # carries for contrast.
+        self.assertIn('name="color-scheme"', self.html())
+
+    def test_an_overlong_line_scrolls_rather_than_shrinking_the_mail(self):
+        self.assertIn("overflow-x:auto", self.html().replace(" ", ""))
+
+    def test_it_is_a_complete_document(self):
+        out = self.html()
+        self.assertTrue(out.startswith("<!DOCTYPE html>"))
+        self.assertIn("</html>", out)
+
+    def test_the_subject_is_escaped_into_the_title(self):
+        out = daily_digest.to_html(["x"], 'a & b <script>')
+        self.assertIn("&amp;", out)
+        self.assertNotIn("<script>", out)
