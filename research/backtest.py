@@ -47,11 +47,66 @@ its beta implies. `--signal all` runs the three side by side, which is
 the only way the comparison means anything -- same periods, same floor,
 same costs.
 
-## What the three rankings measured (2026-11-19), so nobody re-runs this
+## The liquidity defect, which invalidated every number measured before it
+
+**Read this before trusting any figure in this file's history.** Every
+result produced before 2026-11-20 was measured on a universe containing
+names that could not be traded at all, and the numbers below have been
+re-measured.
+
+It surfaced from a single outlier. The short book's worst position was
+-310% of notional in RTB, 2018-05-17, and a 3x adverse move in ten days
+is worth looking at rather than accepting. The prices were:
+
+    2018-05-16   126.00      volume      5
+    2018-05-17   210.00      volume    189
+    2018-05-18   420.00      volume     21
+
+Two tells. Every price is an exact multiple of 21 -- a 1:21 reverse
+split -- so the real stock traded at $6, and the **$100 floor was being
+applied to the adjusted price, not the price that traded**. And the
+volume is five shares a day.
+
+The floor existed as a cost control, to keep the universe in names whose
+quote sits on a penny tick. Applied to adjusted prices it does the
+opposite: it *admits* former microcaps, because a reverse split
+multiplies their whole history above the threshold. The corpus was built
+with `auto_adjust=True` and does not store raw closes, so a raw-price
+floor is not available from this data.
+
+The real fix is better than the one that broke: **median dollar volume
+over a trailing window** (`MIN_DOLLAR_VOLUME`, `LIQUIDITY_WINDOW`),
+which is what a price floor was a weak proxy for in the first place. It
+removes **21%** of the price-floor universe, 531 names down to 419 per
+decision date.
+
+And it removes far more than 21% of the *signal*, because ranking on the
+largest N-day move is a filter for the largest data artefacts and the
+thinnest books. Selecting on extremes selects on bad prints. The
+correction shows up most clearly in the benchmark, which is where it
+should have been noticed earlier: the equal-weighted universe went from
+**2.61%/yr to 10.97%/yr**. A liquid US equity universe compounding at
+~11% from 2018 to 2026 is credible; 2.6% never was.
+
+## What the three rankings measured (re-measured 2026-11-20)
 
 Lookback 5, hold 10, 5 positions, alpha against the same universe:
 
-    raw      -4.97%      sector    -14.01%      beta    -11.85%
+    raw      -6.79%      sector    -5.49%      beta    -5.21%
+
+The conclusion survives the correction and its explanation does not.
+Reversal still loses to its own universe on all three rankings, but the
+two controls no longer make it dramatically *worse* -- they are now
+slightly better than raw and all three sit in a -5% to -7% band. So the
+earlier reading ("removing sector and beta triples the loss, therefore
+idiosyncratic weakness continues") was an artefact of illiquid names
+dominating the residual rankings. What is left is simpler and duller:
+long-only short-horizon reversal has no edge here on any of the three,
+and the differences between them are inside the noise.
+
+For the record, the superseded figures, measured on the polluted
+universe: raw -4.97%, sector -14.01%, beta -11.85%, against a 2.61%
+universe.
 
 **Both controls made it worse, and they agree.** That is not a null
 result, it inverts the hypothesis. If removing the sector move and
@@ -61,35 +116,68 @@ and the raw version only looked less bad because it was partly long a
 market factor that did revert. Two independent controls reaching the
 same conclusion is the reason to believe it.
 
-The obvious next question is the sign flip, so it was tested rather than
-argued about: `--reverse`, buying the top of the ranking, returns
-**-64%** alpha on all three rankings. So both tails of the 5-day
-cross-section underperform -- extreme movers of either sign are a
-high-volatility cohort that bleeds, and the exploitable asymmetry (the
-winners fall much harder than the losers) lives on the **short** side,
-which `runner/book.py` forbids by refusing a negative position.
+`--grid --signal sector` on the clean universe: **11 of 12 cells
+negative**, the one positive cell being lookback 5 / hold 5 at +5.64%
+alpha and Sharpe 0.37.
 
-`--grid --signal sector` repeats the shape the raw grid showed: 10 of 12
-cells deeply negative, and the only positive region at lookback 3
-(+22.68% at hold 5, +13.17% at hold 10) carrying Sharpe 0.15 and 0.09 on
-a 42% and 39% win rate. The breadth test is what settles it:
+The informative part is *which* cell. On the polluted universe the only
+positive region was lookback 3, at +22.68% and +13.17%; on the clean one
+lookback 3 is -22.01% and -0.02% and the positive cell has moved to a
+place that was negative before. **A real effect does not relocate when
+you fix the data.** One positive cell in twelve, which moves under
+perturbation, is what chance looks like.
+
+Breadth agrees, and is now uniform rather than decaying:
 
     positions      5       10       20       40       80
-    alpha     +22.68%  +15.00%   +2.03%   +4.85%   +2.38%
-    sharpe       0.15     0.19     0.06     0.20     0.04
-    cost/yr     0.55%    0.93%    1.70%    3.27%    6.57%
+    alpha     -22.01%   -5.92%   -4.27%   -7.23%   -7.52%
+    sharpe      -0.27     0.16     0.25     0.09    -0.16
 
-A real per-name expectancy would hold alpha roughly flat while breadth
-raised Sharpe. Instead alpha falls ~10x and Sharpe never clears 0.20:
-the return lived in a few extreme observations, which five positions
-can catch and eighty cannot.
+No breadth level produces positive alpha. The earlier version of this
+table decayed from +22.68% to +2.38%, which prompted a story about
+lottery distributions and the $1.00 commission minimum forbidding the
+cure. That story was built on the polluted universe. The commission
+arithmetic in it is still correct -- at 80 positions each is $1,250 and
+the $1.00 minimum is 0.08% a side -- but it is no longer load-bearing,
+because there is no edge for costs to be forbidding the diversification
+of.
 
-And the cost column is the sting in it. Breadth is the only cure for a
-lottery distribution, and breadth is exactly what a $100k book cannot
-buy: at 80 positions each is $1,250, so the **$1.00 minimum commission
-is 0.08% a side**, and the schedule that was irrelevant at 5 positions
-(0.55%/yr) costs 6.57%/yr against 2.38% of alpha. Costs are not what
-kills this strategy -- but they are what forbids the fix.
+## The short side, priced (2026-11-20)
+
+Buying extreme winners lost badly, which implied the money was in
+shorting them -- a direction `runner/book.py` forbids by refusing a
+negative position. So borrow was modelled and the side was measured
+rather than argued about. `--side short --reverse`, lookback 5 / hold
+10 / 5 positions:
+
+    borrow      0%      3%     10%     25%     50%    100%
+    net/yr  +13.21%  +9.98%  +2.78% -11.16% -30.44% -57.67%
+    alpha   +23.13% +19.90% +12.70%  -1.23% -20.52% -47.75%
+    sharpe     0.27    0.20    0.06   -0.25   -0.77   -1.81
+    COMPOUND     -5%    -26%    -58%    -87%    -98%   -100%
+
+**Borrow is not what kills it, and the mean is a mirage.** The
+annualised figure is positive up to roughly an 11%/yr borrow rate, and
+the book is ~fully invested every period, so the annual borrow drag
+lands near the annual rate -- which makes the break-even easy to reason
+about and irrelevant. The row that matters is the last one: the
+compounded path is **already negative with free borrow**. A +13.21%
+annualised mean over eight years ends the account down 5%.
+
+That gap is the whole result. Max drawdown -67.3% at zero borrow, worst
+period -60.4% of the book in ten days, and worst position **-200.7% of
+notional in AMC from 2021-05-25**. The liquidity filter does not save
+you from that one; AMC was the most heavily traded stock in the country
+that week. A short book of extreme winners is short the squeeze, and one
+squeeze pays for every winner.
+
+And it is worse than -5%, because nothing here issues a margin call or
+force-covers. The backtest holds a -200% position to its exit date. A
+real account would have been liquidated inside it, so the compounded
+path is an optimistic bound on a negative number.
+
+The conclusion is that `runner/book.py`'s long-only invariant was
+protecting the account rather than constraining it.
 
 ## Costs are modelled, not assumed away
 
@@ -118,13 +206,22 @@ The corpus is a snapshot of *currently listed* names. Companies that
 failed are absent, so any strategy that buys losers is being tested on a
 sample where the losers survived by construction. This overstates
 returns, and it overstates them most for exactly this strategy. Treat
-every figure below as an upper bound.
+every long figure as an upper bound.
+
+For a **short** book the bias runs the other way: names that spiked and
+then failed are the ones missing, so the best shorts are absent and the
+result is understated. That does not rescue it, because the binding
+constraint there is the squeeze tail rather than the mean, and the
+absence of force-covering overstates a short result by more than
+survivorship understates it.
 
 Usage:
     python3 research/backtest.py
     python3 research/backtest.py --signal all
     python3 research/backtest.py --signal sector --lookback 5 --hold 10
     python3 research/backtest.py --grid --signal sector
+    python3 research/backtest.py --side short --reverse --detail
+    python3 research/backtest.py --side short --reverse --borrow 0.10
 """
 
 import argparse
@@ -132,6 +229,7 @@ import statistics
 import sys
 from array import array
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -142,6 +240,13 @@ CORPUS = Path.home() / "Developer" / "finance-monorepo" / "backtesting" / "cache
 
 MIN_PRICE = 100.0      # the design's cost floor for quant
 MIN_BARS = 1500
+# Median dollar volume a name must trade over the trailing window to be
+# considered. This is the filter whose absence invalidated every earlier
+# result in this file -- see "The liquidity defect" in the docstring.
+# $5M/day against a $20,000 position is 0.4% of a session's volume,
+# inside the range where the square-root impact law stays small.
+MIN_DOLLAR_VOLUME = 5_000_000.0
+LIQUIDITY_WINDOW = 20
 START = "2018-01-01"   # keeps the working set small; ~8 years of sessions
 
 HALF_SPREAD = 0.005    # half a penny a share, each way
@@ -157,27 +262,49 @@ BETA_WINDOW = 120      # trailing sessions used to estimate beta
 BETA_MIN_OBS = 40      # below this the beta is noise, so the name is skipped
 NAN = float("nan")
 
+# Annualised borrow rates to sweep for a short book. Spread wide on
+# purpose: we have no borrow-fee data, so the useful output is not "the
+# return at the right rate" but "the rate at which the return dies",
+# which can then be argued against reality. 0% is included as the
+# reference, 1.00 covers names that are genuinely hard to locate.
+BORROW_SWEEP = (0.0, 0.03, 0.10, 0.25, 0.50, 1.00)
 
-def load(start: str = START) -> dict[str, dict[str, float]]:
-    """{symbol: {date: adjusted close}}, with NO price filter applied here.
 
-    The price floor is applied at each decision date instead, in `run`.
+def load(start: str = START) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
+    """(closes, dollar volumes), with NO filter applied here.
+
+    Both filters are applied at each decision date instead, in `run`.
     Filtering on the *last* bar -- which the first version of this did --
     selects names that had risen by the end of the sample and hands the
     backtest a universe of winners chosen with hindsight. It produced
     84%/yr for the strategy and 32%/yr for the universe, and the second
     number is what gave it away: an equal-weighted universe does not
     compound at 32% a year, so the universe was the artefact.
+
+    Dollar volume is `close * volume` and is therefore approximate: the
+    corpus was built with `auto_adjust=True`, so `close` is adjusted
+    while `volume` is raw. For a name that later reverse-split those
+    disagree by the split factor, and the product **overstates** real
+    dollar volume. That direction is the safe one -- the liquidity
+    filter in `run` is lenient rather than strict -- and the magnitude
+    of the thresholds involved makes it immaterial, as the RTB case in
+    the module docstring shows: $630 of apparent volume against $30 of
+    real, both of them many orders below any usable floor.
     """
-    out: dict[str, dict[str, float]] = {}
+    closes: dict[str, dict[str, float]] = {}
+    volumes: dict[str, dict[str, float]] = {}
     for path in sorted(CORPUS.glob("*.csv")):
         rows = bars.read_cache(path)
         if len(rows) < MIN_BARS:
             continue
         series = {r.date: float(r.close) for r in rows if r.date >= start}
         if len(series) > 250:
-            out[path.stem] = series
-    return out
+            closes[path.stem] = series
+            volumes[path.stem] = {
+                r.date: float(r.close) * float(r.volume)
+                for r in rows if r.date >= start
+            }
+    return closes, volumes
 
 
 def sessions(data: dict[str, dict[str, float]], coverage: float = 0.9) -> list[str]:
@@ -296,59 +423,121 @@ def one_way_cost(price: float, shares: int, per_share: float, minimum: float) ->
     return max(minimum, per_share * shares) + HALF_SPREAD * shares
 
 
-def run(data, days, lookback: int, hold: int, positions: int, allocation: float,
-        per_share: float, minimum: float, signal: str = "raw",
+class Spec(NamedTuple):
+    """The strategy knobs, kept together so `run` does not take fourteen."""
+    lookback: int
+    hold: int
+    positions: int
+    signal: str = "raw"
+    side: str = "long"
+    borrow: float = 0.0       # annualised borrow rate, shorts only
+    reverse: bool = False
+
+
+class Result(NamedTuple):
+    periods: list[tuple[str, float, float]]   # (entry day, net return, benchmark)
+    trades: int
+    costs: float
+    borrow_paid: float
+    worst: tuple[float, str, str] | None      # (position return, symbol, entry day)
+
+
+def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: float,
         sector_of: dict[str, str] | None = None,
         returns: dict[str, array] | None = None, universe: array | None = None,
-        reverse: bool = False):
+        volumes: dict[str, dict[str, float]] | None = None) -> Result:
     """Walk forward over non-overlapping holding periods.
 
     Non-overlapping deliberately: it makes every period an independent
     observation and removes any question about how overlapping books
     would have been financed.
+
+    ## Shorts
+
+    `spec.side == "short"` flips the position payoff to `entry - exit`
+    and charges borrow. The benchmark flips with it: a short book is
+    compared against **shorting the whole universe**, not against owning
+    it, because the question is what the selection adds over the passive
+    version of the same exposure.
+
+    Two things a short costs here that a long does not, and one it does
+    not pay:
+
+    - **Borrow**, accrued on the position's notional at entry for the
+      holding period. Charged, not assumed away.
+    - **Unbounded loss**, which is tracked as `worst` rather than
+      modelled: nothing here issues a margin call or force-covers, so
+      the backtest always survives to the exit date. Reality does not.
+    - Short sale proceeds earn **credit interest**, which is not
+      modelled. That understates the strategy, deliberately -- it is the
+      one simplification here that works against the result rather than
+      for it.
     """
-    strategy, benchmark, trades, costs_paid = [], [], 0, 0.0
+    lookback, hold, positions = spec.lookback, spec.hold, spec.positions
+    short = spec.side == "short"
+    # Accrued on calendar-ish trading days; the book is ~fully invested
+    # every period, which is why the annual drag lands near the annual
+    # rate. See the break-even note in the module docstring.
+    borrow_fraction = spec.borrow * hold / 252
+
+    periods: list[tuple[str, float, float]] = []
+    trades, costs_paid, borrow_paid = 0, 0.0, 0.0
+    worst: tuple[float, str, str] | None = None
     index = lookback
     while index + hold < len(days):
-        formed, entry_day, exit_day = days[index], days[index], days[index + hold]
+        entry_day, exit_day = days[index], days[index + hold]
         past = days[index - lookback]
 
+        liquidity_window = days[max(0, index - LIQUIDITY_WINDOW):index]
         rows = []
         for symbol, series in data.items():
             a, b = series.get(past), series.get(entry_day)
             c = series.get(exit_day)
-            # The price floor is a cost control, so it is applied to the
-            # price on the day the decision is made -- never to the end of
-            # the sample, which would be selecting on the outcome.
-            if a and b and c and a > 0 and b >= MIN_PRICE:
-                rows.append((b / a - 1.0, symbol, b, c))
-        ranked = rank(rows, signal, sector_of or {}, returns or {}, universe, index)
+            # Both filters are cost controls, so both are applied to the
+            # day the decision is made -- never to the end of the sample,
+            # which would be selecting on the outcome.
+            if not (a and b and c and a > 0 and b >= MIN_PRICE):
+                continue
+            if volumes is not None:
+                traded = volumes.get(symbol) or {}
+                recent = [traded[day] for day in liquidity_window if day in traded]
+                if len(recent) < LIQUIDITY_WINDOW // 2:
+                    continue
+                if statistics.median(recent) < MIN_DOLLAR_VOLUME:
+                    continue
+            rows.append((b / a - 1.0, symbol, b, c))
+        ranked = rank(rows, spec.signal, sector_of or {}, returns or {}, universe, index)
         if len(ranked) < positions * 4:
             index += hold
             continue
 
-        ranked.sort(reverse=reverse)
+        ranked.sort(reverse=spec.reverse)
         picked = ranked[:positions]
         per_position = allocation / positions
 
-        gross, net = 0.0, 0.0
-        for _signal, _symbol, entry, exit_price in picked:
+        net = 0.0
+        for _score, symbol, entry, exit_price in picked:
             shares = int(per_position // entry)
             if shares <= 0:
                 continue
+            notional = entry * shares
+            move = (entry - exit_price) if short else (exit_price - entry)
             cost = one_way_cost(entry, shares, per_share, minimum) + one_way_cost(
                 exit_price, shares, per_share, minimum
             )
-            gross += (exit_price - entry) * shares
-            net += (exit_price - entry) * shares - cost
+            fee = notional * borrow_fraction if short else 0.0
+            net += move * shares - cost - fee
             costs_paid += cost
+            borrow_paid += fee
             trades += 2
-        strategy.append(net / allocation)
-        benchmark.append(
-            statistics.fmean((c / b - 1.0) for _s, _sym, b, c in ranked)
-        )
+            position_return = (move * shares - cost - fee) / notional
+            if worst is None or position_return < worst[0]:
+                worst = (position_return, symbol, entry_day)
+
+        passive = statistics.fmean((c / b - 1.0) for _s, _sym, b, c in ranked)
+        periods.append((entry_day, net / allocation, -passive if short else passive))
         index += hold
-    return strategy, benchmark, trades, costs_paid
+    return Result(periods, trades, costs_paid, borrow_paid, worst)
 
 
 def annualise(period_returns: list[float], hold: int) -> float:
@@ -359,7 +548,50 @@ def annualise(period_returns: list[float], hold: int) -> float:
     return ((1 + mean) ** periods_per_year - 1) * 100
 
 
-def report(label, strat, bench, trades, costs, hold, allocation):
+def compounded(period_returns: list[float]) -> float:
+    """Total growth of $1, as a percentage.
+
+    Reported alongside the annualised mean because the two diverge
+    violently on a lottery distribution: a mean period return of +3.8%
+    annualises to +155%, and a single -60% period inside the same series
+    can leave the compounded path below where it started. The mean is
+    what a strategy earns on average; this is what the account actually
+    ends up with.
+    """
+    equity = 1.0
+    for r in period_returns:
+        equity *= 1.0 + r
+    return (equity - 1.0) * 100
+
+
+def max_drawdown(period_returns: list[float]) -> float:
+    equity, peak, worst = 1.0, 1.0, 0.0
+    for r in period_returns:
+        equity *= 1.0 + r
+        peak = max(peak, equity)
+        worst = min(worst, equity / peak - 1.0)
+    return worst * 100
+
+
+def by_year(periods: list[tuple[str, float, float]]) -> dict[str, tuple[float, float, int]]:
+    """{year: (strategy compounded %, benchmark compounded %, n periods)}.
+
+    The decisive robustness check on any large result: a strategy whose
+    whole return lives in one year is a description of that year.
+    """
+    grouped: dict[str, list[tuple[float, float]]] = {}
+    for day, net, bench in periods:
+        grouped.setdefault(day[:4], []).append((net, bench))
+    return {
+        year: (compounded([n for n, _b in rows]), compounded([b for _n, b in rows]), len(rows))
+        for year, rows in sorted(grouped.items())
+    }
+
+
+def report(label, result: Result, hold, allocation):
+    strat = [net for _d, net, _b in result.periods]
+    bench = [b for _d, _n, b in result.periods]
+    costs = result.costs + result.borrow_paid
     if not strat:
         print(f"  {label}: no periods")
         return
@@ -381,6 +613,33 @@ def report(label, strat, bench, trades, costs, hold, allocation):
     )
 
 
+def report_tail(result: Result, allocation: float) -> None:
+    """The statistics that decide whether a large mean is tradeable.
+
+    Printed separately from the summary row because they are the ones
+    that kill a strategy a good annualised figure would sell you.
+    """
+    strat = [net for _d, net, _b in result.periods]
+    if not strat:
+        return
+    worst_period = min(enumerate(strat), key=lambda pair: pair[1])
+    day = result.periods[worst_period[0]][0]
+    print(f"    compounded total {compounded(strat):>12,.0f}%"
+          f"      max drawdown {max_drawdown(strat):>8.1f}%")
+    print(f"    worst period     {worst_period[1] * 100:>12.1f}%  ({day})"
+          f"   borrow paid {result.borrow_paid / allocation * 100:>8.1f}% of book")
+    if result.worst:
+        value, symbol, when = result.worst
+        print(f"    worst position   {value * 100:>12.1f}%  ({symbol} from {when})")
+
+
+def report_years(result: Result) -> None:
+    rows = by_year(result.periods)
+    print(f"    {'year':<8}{'strategy':>12}{'passive':>12}{'periods':>9}")
+    for year, (net, bench, count) in rows.items():
+        print(f"    {year:<8}{net:>11.1f}%{bench:>11.1f}%{count:>9}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--lookback", type=int, default=5)
@@ -393,15 +652,26 @@ def main() -> int:
     parser.add_argument("--signal", default="raw", choices=(*SIGNALS, "all"),
                         help="how to rank: raw return, sector-relative, or beta-residual")
     parser.add_argument("--reverse", action="store_true",
-                        help="buy the top of the ranking instead of the bottom "
-                             "(momentum rather than reversal)")
+                        help="take the top of the ranking instead of the bottom")
+    parser.add_argument("--side", default="long", choices=("long", "short"))
+    parser.add_argument("--borrow", type=float, default=None,
+                        help="annualised borrow rate for shorts, e.g. 0.10 for 10%%; "
+                             "omit to sweep a range")
+    parser.add_argument("--detail", action="store_true",
+                        help="also print the tail statistics and the per-year breakdown")
     args = parser.parse_args()
+
+    if args.borrow is not None and args.side == "long":
+        parser.error("--borrow applies to --side short")
+    borrows = [args.borrow] if args.borrow is not None else (
+        BORROW_SWEEP if args.side == "short" else [0.0]
+    )
 
     wanted = list(SIGNALS) if args.signal == "all" else [args.signal]
 
     print(f"loading corpus (>= {MIN_BARS} bars, from {START}; "
           f"${MIN_PRICE:.0f} floor applied per decision) ...")
-    data = load()
+    data, volumes = load()
     days = sessions(data)
     print(f"  {len(data)} symbols, {len(days)} sessions {days[0]} -> {days[-1]}")
     print(f"  allocation ${args.allocation:,.0f} across {args.positions} positions")
@@ -423,12 +693,24 @@ def main() -> int:
         print(f"  aligning daily returns for {BETA_WINDOW}d betas ...", flush=True)
         returns, market = daily_returns(data, days)
 
+    print(f"  side {args.side}"
+          + (f", ranking {'top' if args.reverse else 'bottom'} of the sort")
+          + (f", borrow {', '.join(f'{b:.0%}' for b in borrows)}"
+             if args.side == "short" else ""))
+
     print()
-    print("  SURVIVORSHIP: the corpus holds currently-listed names only, so a")
-    print("  loser-buying strategy is tested where losers survived. Upper bound.")
+    if args.side == "short":
+        print("  SURVIVORSHIP cuts the other way for a short book: names that")
+        print("  spiked and then failed are absent, so the best shorts are the")
+        print("  ones missing. This understates a short result. But nothing here")
+        print("  margin-calls or force-covers, so every squeeze is survived --")
+        print("  which overstates it, and by more.")
+    else:
+        print("  SURVIVORSHIP: the corpus holds currently-listed names only, so a")
+        print("  loser-buying strategy is tested where losers survived. Upper bound.")
     print()
     header = (
-        f"  {'signal':<8}{'sched':<8}{'periods':>9}{'net/yr':>9}{'universe':>9}"
+        f"  {'signal':<8}{'sched':<8}{'periods':>9}{'net/yr':>9}{'passive':>9}"
         f"{'alpha':>9}{'win':>8}{'sharpe':>7}{'cost/yr':>8}{'turn/mo':>9}"
     )
 
@@ -446,17 +728,20 @@ def main() -> int:
         print(f"lookback {lookback}d, hold {hold}d, {positions} positions")
         print(header)
         for signal in wanted:
-            for label, per_share, minimum in (
-                ("fixed", FIXED_PER_SHARE, FIXED_MIN),
-                ("tiered", TIERED_PER_SHARE, TIERED_MIN),
-            ):
-                strat, bench, trades, costs = run(
-                    data, days, lookback, hold, positions, args.allocation,
-                    per_share, minimum, signal, sector_of, returns, market,
-                    args.reverse,
-                )
-                report(f"{signal:<8}{label}", strat, bench, trades, costs,
-                       hold, args.allocation)
+            for borrow in borrows:
+                for label, per_share, minimum in (
+                    ("fixed", FIXED_PER_SHARE, FIXED_MIN),
+                    ("tiered", TIERED_PER_SHARE, TIERED_MIN),
+                ):
+                    spec = Spec(lookback, hold, positions, signal, args.side,
+                                borrow, args.reverse)
+                    result = run(data, days, spec, args.allocation, per_share,
+                                 minimum, sector_of, returns, market, volumes)
+                    tag = label if args.side == "long" else f"{label}@{borrow:.0%}"
+                    report(f"{signal:<8}{tag}", result, hold, args.allocation)
+                    if args.detail and label == "fixed":
+                        report_tail(result, args.allocation)
+                        report_years(result)
         print()
     return 0
 
