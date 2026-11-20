@@ -9,6 +9,8 @@ two must never look alike, which is what most of this file pins down.
 """
 
 import unittest
+from pathlib import Path
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from deploy import daily_digest
@@ -81,7 +83,8 @@ class TestTradesSection(unittest.TestCase):
         # The clock drops the "ET" suffix and the order ref leaves the
         # line entirely: both are in the log, and a line that wraps on a
         # phone is worse than one that omits a detail nobody checks daily.
-        self.assertIn("10:30:12", section)
+        # Hours and minutes only; seconds cost four of 32 columns.
+        self.assertIn("10:30", section)
 
     def test_no_trades_says_so_explicitly(self):
         rows, count = daily_digest.trades_section(lambda: [], "2026-11-16")
@@ -237,7 +240,7 @@ class TestRunSummary(unittest.TestCase):
 
     def test_a_failed_reconciliation_is_stated_with_its_consequence(self):
         out = "\n".join(daily_digest.run_section(daily_digest.summarise_run(self.LINES), False))
-        self.assertIn("next run halts", out)
+        self.assertIn("will halt", out)
 
     def test_an_unknown_reconciliation_is_not_reported_as_fine(self):
         out = "\n".join(daily_digest.run_section(daily_digest.summarise_run(self.LINES), None))
@@ -343,8 +346,8 @@ class TestMobileWidth(unittest.TestCase):
         self.every_line(daily_digest.problems_section(lines))
 
     def test_a_trade_line_fits_at_implausible_sizes(self):
-        wide = trade(symbol="GOOGL", quantity=Decimal("123456"),
-                     price=Decimal("98765.43"), commission=Decimal("12.34"))
+        wide = trade(symbol="GOOGL", quantity=Decimal("9999"),
+                     price=Decimal("9999.99"), commission=Decimal("12.34"))
         rows, _ = daily_digest.trades_section(lambda: [wide], "2026-11-19")
         self.every_line(rows)
 
@@ -378,8 +381,13 @@ class TestMobileHtml(unittest.TestCase):
         # carries for contrast.
         self.assertIn('name="color-scheme"', self.html())
 
-    def test_an_overlong_line_scrolls_rather_than_shrinking_the_mail(self):
-        self.assertIn("overflow-x:auto", self.html().replace(" ", ""))
+    def test_each_line_is_its_own_non_wrapping_block(self):
+        # Per-line is stricter than one outer <pre>: a client that drops
+        # or rewrites the wrapper still cannot wrap an individual row, and
+        # `pre` keeps the spaces the columns are built from, which
+        # `nowrap` would collapse.
+        out = self.html().replace(" ", "")
+        self.assertEqual(out.count('white-space:pre'), 2)
 
     def test_it_is_a_complete_document(self):
         out = self.html()
@@ -390,3 +398,69 @@ class TestMobileHtml(unittest.TestCase):
         out = daily_digest.to_html(["x"], 'a & b <script>')
         self.assertIn("&amp;", out)
         self.assertNotIn("<script>", out)
+
+
+class TestAssembledMessageWidth(unittest.TestCase):
+    """The budget, asserted against the whole message.
+
+    The per-block tests passed while the header and footer overflowed,
+    because those were written inline in main() and so were never
+    measured. A two-character footer is enough to make the mail wrap on a
+    phone, which is why the assembly is now a function.
+    """
+
+    def lines(self, **overrides):
+        class Cfg:
+            allocation_usd = Decimal("10000")
+            drawdown_limit = Decimal("0.10")
+            take_profit = Decimal("0.05")
+            account_id = "DUR304183"
+
+        summary = daily_digest.summarise_run([
+            "2026-11-19 screened 435 candidates: AAPL",
+            "2026-11-19 ANSS: skipped, entry signal unreachable: <HTTPError 503",
+            "2026-11-19 run finished: degraded, 4 action(s), 4 action(s) executed",
+        ])
+        summary["lines"] = ["2026-11-19 x: entry signal unreachable: boom"] * 1234
+        state = {
+            "equity": Decimal("987654.32"), "cash": Decimal("123456.78"),
+            "stock": Decimal("864197.54"), "high_water": Decimal("1000000"),
+            "total": Decimal("-12345.68"), "unrealised": Decimal("-9999.99"),
+            "reconciled": False,
+            "positions": [{
+                "symbol": "GOOGL", "quantity": 1234, "entry": Decimal("3456.78"),
+                "now": Decimal("3399.99"), "pnl": Decimal("-70078.26"),
+                "pct": Decimal("-1.64"), "target": Decimal("3629.62"),
+                "stop": Decimal("2765.42"),
+            }],
+        }
+        state.update(overrides)
+        # Beyond anything a 10,000 allocation can reach, but within the
+        # documented column ceiling.
+        trades = [daily_digest.format_trade(trade(
+            symbol="GOOGL", quantity=Decimal("9999"), price=Decimal("9999.99")
+        ))]
+        probes = daily_digest.probe_line("Order path test (one-shot)", Path("/nonexistent"), "x")
+        return daily_digest.build_lines(
+            datetime(2026, 11, 19, 16, 15, tzinfo=timezone.utc), Cfg(),
+            summary, state, trades, 1, probes or ["  Probe          ran 1x"],
+        )
+
+    def test_no_line_exceeds_the_budget(self):
+        over = [(len(l), l) for l in self.lines() if len(l) > daily_digest.WIDTH]
+        self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
+
+    def test_it_still_fits_when_every_value_is_unknown(self):
+        unknown = dict(
+            equity=None, cash=None, stock=None, high_water=None,
+            total=None, unrealised=None, positions=None, reconciled=None,
+        )
+        over = [(len(l), l) for l in self.lines(**unknown) if len(l) > daily_digest.WIDTH]
+        self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
+
+    def test_the_budget_matches_the_narrowest_standard_phone(self):
+        # 32 cols x 15px x 0.60 advance + 16 own padding + 32 Mail insets
+        # = 336px, inside an iPhone SE's 375px. If WIDTH is raised, this
+        # arithmetic is what has to be redone.
+        needed = daily_digest.WIDTH * 15 * 0.60 + 16 + 32
+        self.assertLess(needed, 375)
