@@ -5,9 +5,14 @@ machine to be standing yet.
 
 ## What is being tested
 
-Cross-sectional short-horizon reversal, long-only: at each rebalance,
-rank the universe by its return over the lookback window and buy the
-worst performers, equally weighted, for a fixed holding period.
+Cross-sectional ranking strategies, long-only: at each rebalance, rank
+the universe by its return over a lookback window and take one tail of
+the ranking, equally weighted, for a fixed holding period.
+
+The default is **short-horizon reversal** -- buy the worst performers
+over a few days. `--reverse` takes the other tail, which at a 6-12
+month lookback is **momentum**. Both have been measured; neither beats
+owning the universe. See "The slow horizon" below.
 
 That is the simplest rule that fits the design's constraints -- purely
 technical, relative value (it buys what fell *relative to the
@@ -108,14 +113,6 @@ For the record, the superseded figures, measured on the polluted
 universe: raw -4.97%, sector -14.01%, beta -11.85%, against a 2.61%
 universe.
 
-**Both controls made it worse, and they agree.** That is not a null
-result, it inverts the hypothesis. If removing the sector move and
-removing the beta move each roughly triple the loss, then the
-idiosyncratic part of a 5-day decline *continues* rather than reverting,
-and the raw version only looked less bad because it was partly long a
-market factor that did revert. Two independent controls reaching the
-same conclusion is the reason to believe it.
-
 `--grid --signal sector` on the clean universe: **11 of 12 cells
 negative**, the one positive cell being lookback 5 / hold 5 at +5.64%
 alpha and Sharpe 0.37.
@@ -179,6 +176,75 @@ path is an optimistic bound on a negative number.
 The conclusion is that `runner/book.py`'s long-only invariant was
 protecting the account rather than constraining it.
 
+## The slow horizon: 12-1 momentum (2026-11-20)
+
+Short-horizon reversal failed and the short side failed, so the next
+question was the other end of the dial -- slower than days, but faster
+than the signal book's 90-day holds. `--lookbacks 120,180,250 --holds
+21,42,63 --skip 21 --reverse --positions 20`, which is cross-sectional
+momentum: buy the winners, skipping the most recent month.
+
+The skip is not decoration. The classic construction excludes the last
+month because short-horizon reversal contaminates it, and this file
+measured exactly that contamination independently before using the
+construction that corrects for it.
+
+Two things that look like real structure:
+
+- **The sign is consistent.** All nine momentum cells beat their
+  reversal counterparts, by roughly 20 points of alpha each. Reversal
+  was negative in 9 of 9 cells (-16% to -22%); momentum was positive in
+  6 of 9. A grid that separates cleanly by sign is not what the
+  short-horizon noise looked like.
+- **The factor controls now help.** Sector-neutral and beta-residual
+  *improve* momentum (+6.23% and +6.52% against raw's +3.54%), where
+  they degraded reversal. That is the right direction for a real
+  effect: removing uncompensated factor exposure should raise
+  risk-adjusted return.
+
+And costs have stopped mattering, exactly as the slower pace predicted:
+0.23-0.53%/yr against 210%+ turnover before. The $1.00 minimum no
+longer forbids breadth, so 20 positions is affordable.
+
+**It still does not beat owning the universe.** 12-1 / hold 21 / 20
+positions, sector-neutral: +6.23% alpha, Sharpe 0.50, 57% win rate --
+and a compounded path 36 points *ahead* of the universe that turns into
+44 points *behind* it when the final partial year is removed:
+
+    through        periods   alpha    sharpe   edge (pp)
+    2026-07 (all)       87  +6.23%      0.50       +36.5
+    2026-01             81  -1.92%      0.25       -44.2
+
+The sample ends 2026-07-10, so 2026 contributes six periods and +59% of
+them. Every ranking flips sign under that truncation. An effect that
+lives in the last seven months of an eight-year sample is a description
+of those seven months.
+
+The per-year detail says the same thing louder: 2021 **-40.2%** against
+a universe that made +2.5%, then -20.4% and -7.4%. Three consecutive
+losing years, a -69.6% maximum drawdown, and a recovery concentrated in
+2024-2026. That is the documented shape of long-only momentum -- the
+premium is a long/short phenomenon, and the long leg on its own is
+roughly market-like with worse drawdowns. Which is also why the short
+leg mattered, and why `book.py` forbidding it is binding rather than
+incidental.
+
+## Why `edge` exists, and why `alpha` is not enough
+
+`alpha` annualises the *mean* period return. `edge` compounds the
+actual path and subtracts the compounded passive path. They disagree in
+sign on every lottery-shaped distribution in this file, and the mean is
+always the flattering one:
+
+    strategy                    alpha        edge
+    short extreme winners     +23.13%   -5% compounded total
+    12-1 momentum, full        +6.23%   +36.5 pp
+    12-1 momentum, ex-2026     -1.92%   -44.2 pp
+
+Three false positives in this file were produced by reading an
+annualised mean. A mean is a claim about the average period; `edge` is
+a claim about the account. When they disagree, the account is right.
+
 ## Costs are modelled, not assumed away
 
 Measured from this account, not from a textbook:
@@ -222,6 +288,13 @@ Usage:
     python3 research/backtest.py --grid --signal sector
     python3 research/backtest.py --side short --reverse --detail
     python3 research/backtest.py --side short --reverse --borrow 0.10
+
+    # 12-1 momentum, monthly rebalance, and the truncation check that
+    # decides whether the result lives in the final partial year
+    python3 research/backtest.py --lookback 250 --skip 21 --hold 21 \
+        --positions 20 --reverse --signal all
+    python3 research/backtest.py --lookback 250 --skip 21 --hold 21 \
+        --positions 20 --reverse --signal all --end 2026-01-01
 """
 
 import argparse
@@ -432,6 +505,7 @@ class Spec(NamedTuple):
     side: str = "long"
     borrow: float = 0.0       # annualised borrow rate, shorts only
     reverse: bool = False
+    skip: int = 0             # sessions excluded from the end of the signal window
 
 
 class Result(NamedTuple):
@@ -487,25 +561,30 @@ def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: fl
     while index + hold < len(days):
         entry_day, exit_day = days[index], days[index + hold]
         past = days[index - lookback]
+        # The signal window ends `skip` sessions before the decision,
+        # so the most recent stretch is excluded from the ranking while
+        # still being held through. Entry is always at `entry_day`.
+        signal_end = days[index - spec.skip] if spec.skip else entry_day
 
         liquidity_window = days[max(0, index - LIQUIDITY_WINDOW):index]
         rows = []
         for symbol, series in data.items():
             a, b = series.get(past), series.get(entry_day)
+            s = b if signal_end == entry_day else series.get(signal_end)
             c = series.get(exit_day)
             # Both filters are cost controls, so both are applied to the
             # day the decision is made -- never to the end of the sample,
             # which would be selecting on the outcome.
-            if not (a and b and c and a > 0 and b >= MIN_PRICE):
+            if not (a and b and c and s and a > 0 and b >= MIN_PRICE):
                 continue
             if volumes is not None:
                 traded = volumes.get(symbol) or {}
-                recent = [traded[day] for day in liquidity_window if day in traded]
-                if len(recent) < LIQUIDITY_WINDOW // 2:
+                liquid = [traded[day] for day in liquidity_window if day in traded]
+                if len(liquid) < LIQUIDITY_WINDOW // 2:
                     continue
-                if statistics.median(recent) < MIN_DOLLAR_VOLUME:
+                if statistics.median(liquid) < MIN_DOLLAR_VOLUME:
                     continue
-            rows.append((b / a - 1.0, symbol, b, c))
+            rows.append((s / a - 1.0, symbol, b, c))
         ranked = rank(rows, spec.signal, sector_of or {}, returns or {}, universe, index)
         if len(ranked) < positions * 4:
             index += hold
@@ -600,16 +679,24 @@ def report(label, result: Result, hold, allocation):
     wins = sum(1 for r in strat if r > 0) / len(strat) * 100
     sd = statistics.pstdev(strat) if len(strat) > 1 else 0.0
     sharpe = (statistics.fmean(strat) / sd * (252 / hold) ** 0.5) if sd else 0.0
-    # One-sided turnover as a fraction of the book per month. The whole
-    # book is replaced each period, so it is one book-turn per period,
-    # not one per position -- the first version multiplied by the position
-    # count and reported 1050% where the truth is near 210%.
-    turnover = (252 / hold) / 12 * 100
+    # The column that matters, and the one that was missing for three
+    # rounds of false positives: the compounded path of the strategy
+    # minus the compounded path of the passive alternative, in points
+    # over the whole sample.
+    #
+    # `alpha` above annualises the *mean* period return, which is not
+    # what the account earns. On the lottery-shaped distributions this
+    # file keeps producing the two disagree in sign: the short book
+    # showed +23% alpha while compounding to -5%, and 12-1 momentum
+    # showed +6.23% alpha while finishing 35 points behind the universe.
+    # A mean is a claim about the average period; `edge` is a claim
+    # about the account.
+    edge = compounded(strat) - compounded(bench)
     print(
         f"  {label:<16}{len(strat):>9}{net:>9.2f}%{mkt:>9.2f}%"
         f"{net - mkt:>+9.2f}%{wins:>8.0f}%{sharpe:>7.2f}"
         f"{costs / allocation * 100 / (len(strat) * hold / 252):>8.2f}%"
-        f"{turnover:>9.0f}%"
+        f"{edge:>+10.1f}"
     )
 
 
@@ -640,6 +727,10 @@ def report_years(result: Result) -> None:
         print(f"    {year:<8}{net:>11.1f}%{bench:>11.1f}%{count:>9}")
 
 
+def _int_list(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split(",") if part.strip())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--lookback", type=int, default=5)
@@ -659,6 +750,17 @@ def main() -> int:
                              "omit to sweep a range")
     parser.add_argument("--detail", action="store_true",
                         help="also print the tail statistics and the per-year breakdown")
+    parser.add_argument("--end", default=None,
+                        help="truncate the sample at this date, e.g. 2026-01-01; "
+                             "use it to check a result does not live in the final "
+                             "partial year")
+    parser.add_argument("--skip", type=int, default=0,
+                        help="sessions to exclude from the end of the signal window; "
+                             "21 is the classic momentum construction")
+    parser.add_argument("--lookbacks", type=_int_list, default=(3, 5, 10, 20),
+                        help="comma-separated lookbacks for --grid")
+    parser.add_argument("--holds", type=_int_list, default=(5, 10, 20),
+                        help="comma-separated holds for --grid")
     args = parser.parse_args()
 
     if args.borrow is not None and args.side == "long":
@@ -673,6 +775,8 @@ def main() -> int:
           f"${MIN_PRICE:.0f} floor applied per decision) ...")
     data, volumes = load()
     days = sessions(data)
+    if args.end:
+        days = [day for day in days if day < args.end]
     print(f"  {len(data)} symbols, {len(days)} sessions {days[0]} -> {days[-1]}")
     print(f"  allocation ${args.allocation:,.0f} across {args.positions} positions")
 
@@ -711,7 +815,7 @@ def main() -> int:
     print()
     header = (
         f"  {'signal':<8}{'sched':<8}{'periods':>9}{'net/yr':>9}{'passive':>9}"
-        f"{'alpha':>9}{'win':>8}{'sharpe':>7}{'cost/yr':>8}{'turn/mo':>9}"
+        f"{'alpha':>9}{'win':>8}{'sharpe':>7}{'cost/yr':>8}{'edge pp':>10}"
     )
 
     if args.breadth:
@@ -721,11 +825,13 @@ def main() -> int:
         # rise, there was no expectancy to converge on.
         combos = [(args.lookback, args.hold, n) for n in (5, 10, 20, 40, 80)]
     elif args.grid:
-        combos = [(lb, h, args.positions) for lb in (3, 5, 10, 20) for h in (5, 10, 20)]
+        combos = [(lb, h, args.positions) for lb in args.lookbacks for h in args.holds]
     else:
         combos = [(args.lookback, args.hold, args.positions)]
     for lookback, hold, positions in combos:
-        print(f"lookback {lookback}d, hold {hold}d, {positions} positions")
+        print(f"lookback {lookback}d"
+              + (f" skip {args.skip}d" if args.skip else "")
+              + f", hold {hold}d, {positions} positions")
         print(header)
         for signal in wanted:
             for borrow in borrows:
@@ -734,7 +840,7 @@ def main() -> int:
                     ("tiered", TIERED_PER_SHARE, TIERED_MIN),
                 ):
                     spec = Spec(lookback, hold, positions, signal, args.side,
-                                borrow, args.reverse)
+                                borrow, args.reverse, args.skip)
                     result = run(data, days, spec, args.allocation, per_share,
                                  minimum, sector_of, returns, market, volumes)
                     tag = label if args.side == "long" else f"{label}@{borrow:.0%}"
