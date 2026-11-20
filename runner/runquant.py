@@ -44,6 +44,7 @@ import datetime
 import os
 import sqlite3
 import sys
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -63,6 +64,43 @@ CACHE_DIR = Path(os.environ.get("ROBOFOLIO_BARS_CACHE") or Path.home() / ".robof
 # feed mostly failed would otherwise produce a confident ranking over
 # whatever happened to load. Reported as degraded rather than traded.
 MIN_RANKED = 50
+
+# Live quotes per minute this run will ask for. Finnhub's free tier
+# allows 60, and the key is shared with the signal box -- whose log
+# already carries 42 rate-limit responses, so the budget is demonstrably
+# tight rather than theoretically tight.
+#
+# A rate-limited quote comes back as None, and a None quote silently
+# drops a candidate. So the failure of *not* throttling is not an error
+# in the log, it is a book that quietly opens fewer positions than it
+# chose to -- which is why this is paced in code rather than left to the
+# schedule. The schedules are staggered as well; see
+# deploy/robofolio-quant.cron.
+QUOTE_PER_MINUTE = 50
+
+
+def _throttled(quote, sleep, per_minute: int = QUOTE_PER_MINUTE):
+    """`quote`, paced to at most `per_minute` calls.
+
+    Spaced evenly rather than burst-then-wait: a burst of 60 inside one
+    second is within a per-minute budget arithmetically and gets
+    rate-limited anyway, because the limiter is a window and not a
+    quota.
+
+    `sleep` is injected so tests do not actually wait, the same reason
+    `Deps.sleep` exists.
+    """
+    interval = 60.0 / per_minute
+    last = [0.0]
+
+    def throttled(symbol: str):
+        wait = interval - (time.monotonic() - last[0])
+        if wait > 0:
+            sleep(wait)
+        last[0] = time.monotonic()
+        return quote(symbol)
+
+    return throttled
 
 
 def _load_universe_bars(deps: run.Deps, symbols: list[str]) -> tuple[dict[str, list[Bar]], int]:
@@ -206,6 +244,7 @@ def _wire(conn: sqlite3.Connection, cfg: Config) -> run.Deps:
         signal_deps,
         screen=signal_only,
         entry=signal_only,
+        live_quote=_throttled(signal_deps.live_quote, time.sleep),
         bars=lambda symbol: bars_module.load_bars(symbol, CACHE_DIR),
     )
 

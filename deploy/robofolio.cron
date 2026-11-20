@@ -21,22 +21,16 @@
 
 # --- the strategy: 15:00 UTC = 10:00 ET, every day ---------------------
 #
-# Which strategy runs is a property of the *box*, set by
-# ROBOFOLIO_STRATEGY in that box's ~/.env, not of this file -- one cron
-# file is installed on both boxes and duplicating the line would mean
-# every future change to the schedule had to be made twice.
+# This file is the SIGNAL box's crontab. The quant box has its own,
+# deploy/robofolio-quant.cron, because the two differ in more than the
+# module they invoke: different run times (they share one Finnhub key
+# and must not burst in the same minute) and different probes (the
+# buy-zone probe queries the signals service, which the quant book does
+# not use).
 #
-#   signal box (ryanzhxu8paper)      unset, or ROBOFOLIO_STRATEGY=run
-#   quant box  (ryanzhxupaperquant)  ROBOFOLIO_STRATEGY=runquant
-#
-# The default is `run`, so a box whose ~/.env predates this change keeps
-# doing exactly what it did before.
-#
-# The two must never point at the same IBKR username: one session per
-# username, and a second gateway logging in as the first one's user
-# signs it out. They must also never share ROBOFOLIO_DB_PATH -- one book
-# per strategy, or the position reconciliation halts both.
-0 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.${ROBOFOLIO_STRATEGY:-run} --once >> $HOME/robofolio/runner.log 2>&1
+#   deploy/install.sh ubuntu@<signal-box>
+#   deploy/install.sh ubuntu@<quant-box> robofolio-quant.cron
+0 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.run --once >> $HOME/robofolio/runner.log 2>&1
 
 # --- price probe: is IBKR's feed live? weekdays -------------------------
 # 14:35=09:35 ET  15:05=10:05 ET  17:00=12:00 ET  20:55=15:55 ET
