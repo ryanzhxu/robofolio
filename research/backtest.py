@@ -229,6 +229,36 @@ roughly market-like with worse drawdowns. Which is also why the short
 leg mattered, and why `book.py` forbidding it is binding rather than
 incidental.
 
+## The split-sample test (2026-11-20), which should have come first
+
+Everything above picks a cell out of a grid and then argues about
+whether it is real. The honest version chooses on one period and
+measures on another. Sector-neutral, 20 positions, select on 2018-2022
+(`--end 2023-01-01`) and validate on 2023-2026 (`--start 2023-01-01`):
+
+    lookback/hold   in-sample alpha   out-of-sample alpha
+    3 / 10              +1.35% (best)           -4.17%
+    5 / 10              +0.38%                  -0.97%
+    5 /  5              -7.05% (near-worst)     +4.76% (best)
+
+**No cell is positive in both halves.** The in-sample winner fails out
+of sample and the out-of-sample winner was nearly the worst in sample.
+Twelve cells, zero persistence. That is what selecting on noise looks
+like, and it retires the short-horizon family rather than any single
+configuration of it.
+
+An incidental trap in the same table: out-of-sample `net/yr` is higher
+than in-sample for *every* cell, because passive went from 7-9% to
+13-15%. That is the market, not the strategy. `net/yr` must never be
+read without `alpha` and `edge` beside it.
+
+If a short-horizon book is run anyway as a live experiment, the
+defensible pick is **lookback 5 / hold 10 / 20 positions,
+sector-neutral** -- not because it is best in either half, but because
+it is the only cell that is approximately flat in both (+0.38%,
+-0.97%) rather than swinging by ten points. A consistent zero is a
+better basis for a comparison than an inconsistent positive.
+
 ## Why `edge` exists, and why `alpha` is not enough
 
 `alpha` annualises the *mean* period return. `edge` compounds the
@@ -750,6 +780,9 @@ def main() -> int:
                              "omit to sweep a range")
     parser.add_argument("--detail", action="store_true",
                         help="also print the tail statistics and the per-year breakdown")
+    parser.add_argument("--start", default=None,
+                        help="begin the sample at this date; with --end it gives a "
+                             "split-sample out-of-sample test")
     parser.add_argument("--end", default=None,
                         help="truncate the sample at this date, e.g. 2026-01-01; "
                              "use it to check a result does not live in the final "
@@ -775,6 +808,8 @@ def main() -> int:
           f"${MIN_PRICE:.0f} floor applied per decision) ...")
     data, volumes = load()
     days = sessions(data)
+    if args.start:
+        days = [day for day in days if day >= args.start]
     if args.end:
         days = [day for day in days if day < args.end]
     print(f"  {len(data)} symbols, {len(days)} sessions {days[0]} -> {days[-1]}")
