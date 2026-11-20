@@ -1,0 +1,79 @@
+# >>> robofolio quant managed block >>>
+# robofolio: the QUANT book's runner and digest.
+#
+# Installed with:
+#   deploy/install.sh ubuntu@<quant-box> robofolio-quant.cron
+#
+# install.sh copies this file's content in verbatim between the markers
+# and uses them to find and replace the block on a re-run. Do not remove
+# either marker line.
+#
+# This box previously carried a note saying it deliberately had no
+# robofolio runner, because installing the shared block would have
+# started the SIGNAL strategy against the quant account. That is what
+# this file exists to fix: a separate crontab that runs the quant
+# strategy, so the two books never share a schedule or a module.
+#
+# Times are UTC; the box's clock is UTC. ET offsets below are EST
+# (UTC-5). Under EDT each fires an hour later in ET, which is harmless:
+# runner.resolve_run_date recomputes the correct ET date itself rather
+# than trusting cron to know what "today" means in ET.
+#
+# ROBOFOLIO_* configuration and the IBEAM_* gateway secrets live in
+# ~/.env, outside this file and outside git, so `crontab -l` never shows
+# a secret.
+
+# --- why 10:20 ET and not 10:00 like the signal box --------------------
+#
+# Both books price every order from Finnhub, because IBKR market data on
+# this account is DPB -- delayed about 15 minutes, measured by the price
+# probe on 2026-11-19 -- and a delayed quote cannot be used to place an
+# order meant to execute at a live price.
+#
+# One Finnhub key serves both boxes, and the signal box's log already
+# carries 42 rate-limit responses on its own. A rate-limited quote comes
+# back as None and a None quote silently drops a candidate, so a
+# collision does not show up as an error: it shows up as a book that
+# quietly opened fewer positions than it chose to.
+#
+# So the two are separated in time as well as paced in code
+# (QUOTE_PER_MINUTE in runner/runquant.py). 20 minutes is comfortably
+# more than either run takes -- the signal run finishes around 10:02,
+# and a 435-symbol pass measured about 6 minutes.
+
+# --- the quant strategy: 15:20 UTC = 10:20 ET, weekdays ----------------
+20 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.runquant --once >> $HOME/robofolio/runner.log 2>&1
+
+# --- the digest: 21:25 UTC = 16:25 ET, after the session ---------------
+# Ten minutes after the signal box's digest, for the same reason the
+# runs are staggered: both read prices to value their books.
+25 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
+
+# --- going live: reset the book first ----------------------------------
+#
+# ROBOFOLIO_DRY_RUN starts at `true`, and a dry run still writes a book
+# -- simulated fills go into quant.db exactly as real ones would. So on
+# the day this flips to live the book believes it holds whatever the
+# dry runs accumulated while the broker holds nothing, and _preflight's
+# position reconciliation halts the run on the spot.
+#
+# That halt is correct behaviour and it is not self-healing, so clear
+# the book in the same change that flips the flag:
+#
+#   ssh <quant-box> 'mv ~/robofolio/quant.db ~/robofolio/quant.db.dryrun'
+#   # then set ROBOFOLIO_DRY_RUN=false in ~/.env
+#
+# The account was verified flat (zero positions, 2026-11-20), so an
+# empty book reconciles. Check it is still flat before flipping.
+
+# --- deliberately NOT installed here ----------------------------------
+# buy_zone_probe.py  queries the signals service, which the quant book
+#                    does not use. It measures a rate for the signal
+#                    strategy's entry rule and would mean nothing here.
+# latency_probe.py   answers whether a speed edge is reachable. It was
+#                    answered: no. The probe stays on the signal box
+#                    until that log is long enough to retire.
+# price_probe.py     this box already runs its own standalone copy from
+#                    an earlier cron block, on its own schedule. Two
+#                    copies writing one log would interleave.
+# <<< robofolio quant managed block <<<

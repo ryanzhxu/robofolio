@@ -7,16 +7,22 @@
 # runs it for you, and it is not executed as part of implementing it.
 #
 # What it does, in order:
-#   1. rsyncs runner/ to ~/robofolio/runner/ on the target box over ssh.
-#      Only that package is copied; nothing outside runner/ is needed on
-#      the box, since the project is stdlib-only (Python 3.12, no
-#      third-party packages, no venv -- the target box does not have
-#      python3-venv installed, and does not need it).
-#   2. Copies deploy/robofolio.cron to ~/robofolio/deploy/robofolio.cron
-#      on the box, then merges just that file's BEGIN/END-marked block
-#      into the target user's own crontab, replacing a prior robofolio
-#      block if one is there. Every other existing crontab entry, if
-#      any, is left untouched.
+#   1. rsyncs runner/ to ~/robofolio/runner/ on the target box over ssh,
+#      plus research/data/ -- the sector labels. The project stays
+#      stdlib-only (Python 3.12, no third-party packages, no venv --
+#      the target box does not have python3-venv installed and does not
+#      need it); what is copied from research/ is a JSON file, never any
+#      of its pandas-dependent code.
+#
+#      The labels are not optional for the quant book: runner/sectors.py
+#      reads research/data/sic_sectors.json, and without it every quant
+#      run degrades with "no sector labels" rather than trading. The
+#      signal book does not read them and is unaffected either way.
+#   2. Copies deploy/ to the box, then merges the selected cron file's
+#      BEGIN/END-marked block into the target user's own crontab,
+#      replacing a prior copy of *that* block if one is there. Every
+#      other existing crontab entry, including the other book's block
+#      and any standalone probe block, is left untouched.
 #   3. Prints a reminder of what to configure on healthchecks.io and in
 #      ~/.env on the box. It never reads, prints, copies, or logs any
 #      secret value -- ROBOFOLIO_* configuration and the IBEAM_* gateway
@@ -24,10 +30,19 @@
 #      and this script does not touch that file at all.
 #
 # Usage:
-#   deploy/install.sh user@host
+#   deploy/install.sh user@host [cron-file]
 #
-# Example (the box this was written for):
-#   deploy/install.sh ubuntu@40.233.110.191
+# The cron file selects which book the box runs, and defaults to the
+# signal one:
+#   deploy/install.sh ubuntu@<signal-box>
+#   deploy/install.sh ubuntu@<quant-box> robofolio-quant.cron
+#
+# The two files use *different* marker lines, which is what lets each
+# box be re-deployed without disturbing the other's block -- and what
+# stops a mistaken argument from silently converting one box into the
+# other. Installing the wrong file would point a box at the wrong
+# strategy, so the marker is read back out of the chosen file rather
+# than hardcoded.
 #
 # Safe to re-run: rsync only copies changed files, and the crontab merge
 # is idempotent -- running it twice leaves exactly one robofolio block,
@@ -37,8 +52,26 @@
 
 set -euo pipefail
 
-HOST="${1:?usage: deploy/install.sh user@host}"
+HOST="${1:?usage: deploy/install.sh user@host [cron-file]}"
+CRON_FILE="${2:-robofolio.cron}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ ! -f "${SCRIPT_DIR}/${CRON_FILE}" ]]; then
+  echo "no such cron file: deploy/${CRON_FILE}" >&2
+  exit 2
+fi
+
+# The marker lines come out of the file itself. Hardcoding them would
+# mean a new cron file silently reusing the old one's markers, and the
+# merge would then delete the other book's block.
+BEGIN_MARKER="$(head -n 1 "${SCRIPT_DIR}/${CRON_FILE}")"
+END_MARKER="$(grep -m1 '^# <<<' "${SCRIPT_DIR}/${CRON_FILE}")"
+if [[ -z "${BEGIN_MARKER}" || -z "${END_MARKER}" ]]; then
+  echo "deploy/${CRON_FILE} is missing its >>> / <<< marker lines" >&2
+  exit 2
+fi
+echo "==> Target ${HOST}, cron file deploy/${CRON_FILE}"
+echo "    block: ${BEGIN_MARKER}"
 
 echo "==> Copying runner/ to ${HOST}:~/robofolio/runner/"
 # rsync will not create a missing *parent* of its destination, so on a first
@@ -47,6 +80,14 @@ echo "==> Copying runner/ to ${HOST}:~/robofolio/runner/"
 ssh "${HOST}" "mkdir -p robofolio/runner"
 rsync -av --exclude='__pycache__' --exclude='*.pyc' \
   "${SCRIPT_DIR}/../runner/" "${HOST}:robofolio/runner/"
+
+echo "==> Copying research/data/ to ${HOST}:~/robofolio/research/data/"
+# Data, not code. runner/sectors.py reads the sector labels from here,
+# and reads them by path precisely so that runner/ never imports from
+# research/ -- which is free to depend on pandas and would break the
+# stdlib-only invariant the boxes rely on.
+ssh "${HOST}" "mkdir -p robofolio/research/data"
+rsync -av "${SCRIPT_DIR}/../research/data/" "${HOST}:robofolio/research/data/"
 
 echo "==> Copying deploy/ to ${HOST}:~/robofolio/deploy/"
 # The whole directory, not just the cron file: the cron entries invoke
@@ -57,21 +98,33 @@ rsync -av --exclude='__pycache__' --exclude='*.pyc' \
   "${SCRIPT_DIR}/" "${HOST}:robofolio/deploy/"
 ssh "${HOST}" "chmod +x robofolio/deploy/*.sh"
 
-echo "==> Installing the robofolio cron entry on ${HOST}"
+echo "==> Installing the cron block on ${HOST}"
 # Everything in this remote command runs on the box, not locally: it is
 # single-quoted so this shell never expands $HOME, $tmp, etc. itself.
 # The merge removes any prior block between the marker lines (a no-op on
 # a first install, where crontab -l has nothing) before appending the
 # current robofolio.cron content, so a re-run replaces rather than
 # duplicates the entry.
-ssh "${HOST}" '
-  set -euo pipefail
-  tmp="$(mktemp)"
-  trap "rm -f \"$tmp\"" EXIT
-  crontab -l 2>/dev/null | sed "/^# >>> robofolio managed block >>>\$/,/^# <<< robofolio managed block <<<\$/d" > "$tmp" || true
-  cat "$HOME/robofolio/deploy/robofolio.cron" >> "$tmp"
-  crontab "$tmp"
-'
+# Passed as positional arguments to `bash -s`, not as an env prefix.
+# ssh concatenates its arguments into one command string, so an
+# assignment written before the script would apply only to the script's
+# first word instead of being exported to it.
+ssh "${HOST}" "bash -s -- '${CRON_FILE}' '${BEGIN_MARKER}' '${END_MARKER}'" <<'REMOTE'
+set -euo pipefail
+cron_file="$1"; begin="$2"; end="$3"
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+# Deleted by literal marker rather than by pattern, and the markers come
+# from the chosen file -- so this can only ever remove the block it is
+# about to replace, leaving the other book's block and any standalone
+# probe block alone.
+crontab -l 2>/dev/null > "$tmp.old" || : > "$tmp.old"
+awk -v b="$begin" -v e="$end" \
+  '$0 == b {skip=1} skip==0 {print} $0 == e {skip=0}' "$tmp.old" > "$tmp"
+rm -f "$tmp.old"
+cat "$HOME/robofolio/deploy/$cron_file" >> "$tmp"
+crontab "$tmp"
+REMOTE
 
 echo "==> Done."
 echo
