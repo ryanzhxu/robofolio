@@ -49,6 +49,17 @@ class Config:
     max_hold_days: int
     healthcheck_url: str | None
     finnhub_key: str | None
+    # The quant book's knobs, and the only fields here with dataclass
+    # defaults. `load_config` always sets them explicitly, so production
+    # never sees these values; they exist so that constructing a Config
+    # for the signal book -- in a test, or anywhere else -- does not have
+    # to name parameters belonging to a different strategy. The rationale
+    # for each number is in `load_config` below.
+    quant_lookback: int = 5
+    quant_hold_days: int = 10
+    quant_stop: Decimal = Decimal("0.15")
+    quant_min_dollar_volume: Decimal = Decimal("5000000")
+    quant_liquidity_window: int = 20
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -112,4 +123,33 @@ def load_config(env: Mapping[str, str]) -> Config:
         max_hold_days=int(env.get("ROBOFOLIO_MAX_HOLD_DAYS") or "90"),
         healthcheck_url=env.get("ROBOFOLIO_HEALTHCHECK_URL") or None,
         finnhub_key=env.get("ROBOFOLIO_FINNHUB_KEY") or None,
+        # The quant book's knobs. Only `runner/quant.py` reads these, and
+        # the signal book is unaffected by all of them.
+        #
+        # 5 and 10 are not tuned -- they are the one cell of twelve that
+        # was approximately flat in *both* halves of a split-sample test
+        # (+0.38% in 2018-2022, -0.97% in 2023-2026) rather than swinging
+        # ten points between them. No cell was positive in both halves, so
+        # consistency was the only honest selection criterion left. See
+        # the module docstring in runner/quant.py before changing either.
+        quant_lookback=int(env.get("ROBOFOLIO_QUANT_LOOKBACK") or "5"),
+        quant_hold_days=int(env.get("ROBOFOLIO_QUANT_HOLD_DAYS") or "10"),
+        # A disaster brake, not a strategy parameter. The backtest
+        # modelled no stop at all, so any stop makes the live book differ
+        # from the measured one; 15% is wide enough to be a brake on an
+        # unattended account rather than a signal contributing to
+        # returns. Narrowing it is a strategy change and should be
+        # backtested as one.
+        quant_stop=Decimal(env.get("ROBOFOLIO_QUANT_STOP") or "0.15"),
+        # The filter that matters. Its absence invalidated four rounds of
+        # backtest results, because a price floor applied to adjusted
+        # closes admits former microcaps -- one corpus name passed a $100
+        # floor while really trading at $6 on five shares a day. $5M/day
+        # against a $2,000 position is 0.04% of a session, far inside
+        # where market impact stays negligible, and it is the same
+        # threshold the monorepo's screener already uses.
+        quant_min_dollar_volume=Decimal(
+            env.get("ROBOFOLIO_QUANT_MIN_DOLLAR_VOLUME") or "5000000"
+        ),
+        quant_liquidity_window=int(env.get("ROBOFOLIO_QUANT_LIQUIDITY_WINDOW") or "20"),
     )

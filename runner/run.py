@@ -66,6 +66,7 @@ from decimal import Decimal
 from typing import Any, Callable
 
 from runner import (
+    bars,
     book,
     broker,
     calendar,
@@ -123,6 +124,11 @@ class Deps:
     quote: Callable[[str], Decimal | None]
     live_quote: Callable[[str], Decimal | None]
     place_order: Callable[[str, str, int, Decimal, str], broker.OrderResult]
+    # The quant book's input, and the only optional outward call. It is
+    # optional because the signal book never loads bars and the quant
+    # book never screens; `runner/runquant.py` supplies this one and
+    # replaces `screen` and `entry` with stubs that raise.
+    bars: Callable[[str], tuple[list[bars.Bar], str]] | None = None
     log: Callable[[str], None] = _stdout_log
     now: Callable[[], datetime.datetime] = calendar.now_et
     sleep: Callable[[float], Any] = time.sleep
@@ -351,7 +357,9 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     #    book so the position cap and "already held" hold within one run;
     #    the real book only moves on a fill.
     actions = _decide_all(deps, cfg, bk, entries, prices, symbols, ranks, today)
-    return _place_actions(deps, cfg, bk, entries, actions, today, signal_health)
+    stops = {symbol: signal.invalidation_level for symbol, signal in entries.items()}
+    labels = {symbol: signal.assessment for symbol, signal in entries.items()}
+    return _place_actions(deps, cfg, bk, stops, labels, actions, today, signal_health)
 
 
 def _signal_health(screened: list[str], assessments: list[str]) -> str | None:
@@ -555,7 +563,8 @@ def _place_actions(
     deps: Deps,
     cfg: Config,
     bk: Book,
-    entries: dict[str, signals.EntrySignal],
+    stops: dict[str, Decimal | None],
+    labels: dict[str, str],
     actions: list[decide.Action],
     today: datetime.date,
     signal_health: str | None,
@@ -565,6 +574,21 @@ def _place_actions(
     `signal_health` is a reason the day's signals were unusable, and it
     downgrades an otherwise clean run to `degraded` -- a day the strategy
     could not have acted on must not report success to the monitor.
+
+    `stops` and `labels` replace the `EntrySignal` this used to take.
+    Only two fields were ever read off it -- `invalidation_level`, to
+    record on the position, and `assessment`, as the decision log's
+    reason column -- so they are passed as plain per-symbol maps.
+
+    That is what lets a second strategy reuse this function, which
+    matters more than the tidiness: the fill accounting below took three
+    separate bug fixes to get right (stale snapshots, execution-versus-
+    snapshot authority, and the close-side fallback) and must not be
+    reimplemented next to it.
+
+    `labels` is whatever the strategy wants recorded as the reason --
+    the signals service's assessment for the signal book, the
+    cross-sectional rank for the quant one.
     """
     opened_at = deps.now().isoformat(timespec="seconds")
     submitted: list[tuple[decide.Action, str]] = []
@@ -582,16 +606,15 @@ def _place_actions(
             deps.log("halt flag set mid-run; placing no further orders")
             break
 
-        signal = entries[action.symbol]
         side = "BUY" if action.kind == "open" else "SELL"
         ref = order_ref(today, action.symbol, side)
 
         if cfg.dry_run:
-            bk = _apply_fill(bk, action, action.quantity, signal.invalidation_level, opened_at)
+            bk = _apply_fill(bk, action, action.quantity, stops.get(action.symbol), opened_at)
             taken += 1
             detail = f"simulated {side} {action.quantity} @ {action.limit_price} (ref {ref})"
             deps.log(f"{action.symbol}: {detail}")
-            _record(deps, today, action.symbol, signal.assessment, f"{action.kind}:simulated", detail)
+            _record(deps, today, action.symbol, labels.get(action.symbol, ""), f"{action.kind}:simulated", detail)
             continue
 
         try:
@@ -601,13 +624,13 @@ def _place_actions(
         except Exception as exc:
             errors.append(f"{action.symbol}: order failed ({exc!r})")
             deps.log(f"{action.symbol}: order failed, book unchanged: {exc!r}")
-            _record(deps, today, action.symbol, signal.assessment, "order_failed", repr(exc))
+            _record(deps, today, action.symbol, labels.get(action.symbol, ""), "order_failed", repr(exc))
             continue
 
         if not result.submitted:
             errors.append(f"{action.symbol}: order not submitted ({result.message})")
             deps.log(f"{action.symbol}: order not submitted, book unchanged: {result.message}")
-            _record(deps, today, action.symbol, signal.assessment, "order_rejected", result.message)
+            _record(deps, today, action.symbol, labels.get(action.symbol, ""), "order_rejected", result.message)
             continue
 
         taken += 1
@@ -623,11 +646,11 @@ def _place_actions(
             f"submitted as {result.order_id} (ref {ref})"
         )
         deps.log(f"{action.symbol}: {detail}")
-        _record(deps, today, action.symbol, signal.assessment, f"{action.kind}:submitted", detail)
+        _record(deps, today, action.symbol, labels.get(action.symbol, ""), f"{action.kind}:submitted", detail)
 
     if submitted:
         bk = _confirm_fills(
-            deps, bk, entries, submitted, held_before, provisional, opened_at, today
+            deps, bk, stops, submitted, held_before, provisional, opened_at, today
         )
 
     # "Maximum 5 concurrent positions" is a design constraint, and the
@@ -682,7 +705,7 @@ def _place_actions(
 def _confirm_fills(
     deps: Deps,
     bk: Book,
-    entries: dict[str, signals.EntrySignal],
+    stops: dict[str, Decimal | None],
     submitted: list[tuple[decide.Action, str]],
     held_before: dict[str, int],
     provisional: dict[str, int],
@@ -729,7 +752,7 @@ def _confirm_fills(
                 bk,
                 action,
                 quantity,
-                entries[action.symbol].invalidation_level,
+                stops.get(action.symbol),
                 opened_at,
                 price,
                 commission,
