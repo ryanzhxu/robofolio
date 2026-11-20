@@ -66,7 +66,6 @@ from decimal import Decimal
 from typing import Any, Callable
 
 from runner import (
-    bars,
     book,
     broker,
     calendar,
@@ -79,6 +78,7 @@ from runner import (
     store,
     universe,
 )
+from runner.bars import Bar
 from runner.book import Book, Position
 from runner.config import Config, load_config
 
@@ -128,7 +128,16 @@ class Deps:
     # optional because the signal book never loads bars and the quant
     # book never screens; `runner/runquant.py` supplies this one and
     # replaces `screen` and `entry` with stubs that raise.
-    bars: Callable[[str], tuple[list[bars.Bar], str]] | None = None
+    #
+    # `Bar` is imported by name rather than reached through the module,
+    # and that is load-bearing rather than style. In `x: ann = value`
+    # CPython assigns `x` *before* evaluating `ann`, so a field named
+    # `bars` annotated with `bars.Bar` resolves `bars` to this field's
+    # own `None` default and raises at import. Python 3.12 -- which CI
+    # and both Oracle boxes run -- evaluates annotations eagerly and
+    # fails; 3.14+ defers them under PEP 649 and does not, so a laptop
+    # on a newer interpreter will not reproduce it.
+    bars: Callable[[str], tuple[list[Bar], str]] | None = None
     log: Callable[[str], None] = _stdout_log
     now: Callable[[], datetime.datetime] = calendar.now_et
     sleep: Callable[[float], Any] = time.sleep
