@@ -212,11 +212,28 @@ def trade_count_suffix(count: int | None) -> str:
 #   32 cols x 15px x 0.60 + 16 + 32 = 336px, inside 375px on the
 #   narrowest standard phone, with room to spare.
 #
-# Derived from the narrowest device rather than the one in hand, so it
-# holds on an SE and a mini as well as a Pro.
-WIDTH = 32
-RULE_HEAVY = "  " + "=" * (WIDTH - 2)
-RULE_LIGHT = "  " + "-" * (WIDTH - 2)
+# Measured, after 32 still wrapped: on an iPhone 13 Pro the only content
+# lines that wrapped were the five portfolio rows, which were the only
+# content at exactly 32. Sixteen lines of 31 rendered correctly, so the
+# real ceiling on that device is 31, not the 32 the arithmetic allowed.
+# The rules were 32 as well, but a wrapped row of dashes is nearly
+# invisible, which is why the portfolio rows were what got reported.
+#
+# So the budget is 31 and the arithmetic is kept as the sanity check
+# rather than the authority -- a glyph advance of 0.60 is a nominal
+# figure, and the device is the thing that decides.
+WIDTH = 31
+
+# The portfolio rows get more room than the budget, not just enough.
+# They were the lines that failed, and sitting a single column inside a
+# limit that has already been wrong twice is not a margin.
+PORTFOLIO_LABEL = 13
+PORTFOLIO_VALUE = 13
+# One column inside the budget: wide enough that content does not overhang
+# a rule noticeably, narrow enough that a rule can never be the line that
+# wraps. The portfolio rows are deliberately narrower still.
+RULE_HEAVY = "  " + "=" * (WIDTH - 3)
+RULE_LIGHT = "  " + "-" * (WIDTH - 3)
 
 UP, DOWN, WARN = "\u25b2", "\u25bc", "\u25b2"
 
@@ -253,14 +270,17 @@ def portfolio_section(
         return ["  EQUITY  (unavailable)", RULE_HEAVY]
     change = (equity / high_water - 1) * 100
     halt_at = -(drawdown_limit * 100)
+    def row(label: str, value: str) -> str:
+        return f"  {label:<{PORTFOLIO_LABEL}}{value:>{PORTFOLIO_VALUE}}"
+
     return [
-        f"  EQUITY  {_fmt(equity)}".ljust(WIDTH - 9) + arrow_pct(change) + "%",
+        f"  EQUITY  {_fmt(equity)}".ljust(WIDTH - 8) + arrow_pct(change) + "%",
         RULE_HEAVY,
-        f"  cash{_fmt(cash, 2, WIDTH - 6)}",
-        f"  stock{_fmt(stock, 2, WIDTH - 7)}",
-        f"  unrealised{_fmt(unrealised, 2, WIDTH - 12)}",
-        f"  total P/L{_fmt(total, 2, WIDTH - 11)}",
-        f"  halt headroom" + f"{change - halt_at:+.2f} points".rjust(WIDTH - 15),
+        row("cash", _fmt(cash)),
+        row("stock", _fmt(stock)),
+        row("unrealised", _fmt(unrealised)),
+        row("total P/L", _fmt(total)),
+        row("headroom", f"{change - halt_at:+.2f} pts"),
     ]
 
 

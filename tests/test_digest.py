@@ -167,7 +167,9 @@ class TestPortfolioSection(unittest.TestCase):
 
     def test_it_states_how_much_room_is_left_before_the_halt(self):
         # A drawdown percentage alone does not say how close the halt is.
-        self.assertIn("+7.20 points", '\n'.join(self.section()))
+        # "pts" not "points": the row budget shrank so the portfolio
+        # block has margin rather than sitting on the limit.
+        self.assertIn("+7.20 pts", "\n".join(self.section()))
 
     def test_missing_state_is_stated_rather_than_guessed(self):
         self.assertIn("unavailable", '\n'.join(self.section(equity=None)))
