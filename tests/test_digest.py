@@ -71,18 +71,26 @@ class TestEtClock(unittest.TestCase):
 
 class TestTradesSection(unittest.TestCase):
     def test_a_trade_is_rendered_with_its_numbers(self):
-        section, count = daily_digest.trades_section(lambda: [trade()], "2026-11-16")
+        rows, count = daily_digest.trades_section(lambda: [trade()], "2026-11-16")
+
+        section = "\n".join(rows)
         self.assertEqual(count, 1)
         self.assertIn("BUY", section)
         self.assertIn("AAPL", section)
         self.assertIn("355.40", section)
-        self.assertIn("10:30:12 ET", section)
-        self.assertIn("robofolio-2026-11-16-AAPL", section)
+        # The clock drops the "ET" suffix and the order ref leaves the
+        # line entirely: both are in the log, and a line that wraps on a
+        # phone is worse than one that omits a detail nobody checks daily.
+        self.assertIn("10:30:12", section)
 
     def test_no_trades_says_so_explicitly(self):
-        section, count = daily_digest.trades_section(lambda: [], "2026-11-16")
+        rows, count = daily_digest.trades_section(lambda: [], "2026-11-16")
+
+        section = "\n".join(rows)
         self.assertEqual(count, 0)
-        self.assertIn("no trades", section)
+        # "(none)" under a "TRADES (0)" heading, so the word is not said
+        # twice.
+        self.assertIn("none", section)
 
     def test_an_unreachable_broker_is_not_reported_as_no_trades(self):
         # The whole point: a dead gateway must not be indistinguishable
@@ -90,22 +98,28 @@ class TestTradesSection(unittest.TestCase):
         def boom():
             raise OSError("connection refused")
 
-        section, count = daily_digest.trades_section(boom, "2026-11-16")
+        rows, count = daily_digest.trades_section(boom, "2026-11-16")
+
+
+        section = "\n".join(rows)
         self.assertIsNone(count)
         self.assertNotIn("no trades", section)
         self.assertIn("could not read", section)
         self.assertIn("connection refused", section)
 
     def test_a_missing_number_renders_as_unknown_not_zero(self):
-        section, _ = daily_digest.trades_section(
+        rows, _ = daily_digest.trades_section(
             lambda: [trade(quantity=None, price=None, commission=None)], "2026-11-16"
         )
+        section = "\n".join(rows)
         self.assertIn("?", section)
         self.assertNotIn("0.00", section)
 
     def test_several_trades_each_get_a_line(self):
         rows = [trade(), trade(symbol="NVDA", side="SELL")]
-        section, count = daily_digest.trades_section(lambda: rows, "2026-11-16")
+        rows, count = daily_digest.trades_section(lambda: rows, "2026-11-16")
+
+        section = "\n".join(rows)
         self.assertEqual(count, 2)
         self.assertEqual(len(section.strip().splitlines()), 2)
 
@@ -142,20 +156,22 @@ class TestPortfolioSection(unittest.TestCase):
         return daily_digest.portfolio_section(**args)
 
     def test_it_states_equity_and_the_drawdown(self):
-        out = self.section()
+        out = '\n'.join(self.section())
         self.assertIn("9,720.16", out)
-        self.assertIn("-2.80%", out)
+        # The arrow carries the sign, so the number is a magnitude. That
+        # is the layout decision, not an omission.
+        self.assertIn("\u25bc 2.80%", out)
 
     def test_it_states_how_much_room_is_left_before_the_halt(self):
         # A drawdown percentage alone does not say how close the halt is.
-        self.assertIn("+7.20 points", self.section())
+        self.assertIn("+7.20 points", '\n'.join(self.section()))
 
     def test_missing_state_is_stated_rather_than_guessed(self):
-        self.assertIn("unavailable", self.section(equity=None))
-        self.assertIn("unavailable", self.section(high_water=None))
+        self.assertIn("unavailable", '\n'.join(self.section(equity=None)))
+        self.assertIn("unavailable", '\n'.join(self.section(high_water=None)))
 
     def test_a_zero_high_water_does_not_divide_by_it(self):
-        self.assertIn("unavailable", self.section(high_water=Decimal("0")))
+        self.assertIn("unavailable", '\n'.join(self.section(high_water=Decimal("0"))))
 
 
 class TestPositionsSection(unittest.TestCase):
@@ -169,20 +185,23 @@ class TestPositionsSection(unittest.TestCase):
         return base
 
     def test_a_position_shows_its_target_and_its_stop(self):
-        out = daily_digest.positions_section([self.row()])
-        for expected in ("ACN", "222.98", "218.58", "-35.20", "234.13", "111.61"):
+        out = '\n'.join(daily_digest.positions_section([self.row()]))
+        # Per-position P/L is a percentage here; the dollar total lives in
+        # the portfolio block. Target and stop moved to their own block so
+        # neither table wraps on a phone.
+        for expected in ("ACN", "222.98", "218.58", "\u25bc 1.97", "234.13", "111.61"):
             self.assertIn(expected, out)
 
     def test_an_unquotable_position_still_appears(self):
         # Dropping it would hide a holding; the row shows dashes instead.
-        out = daily_digest.positions_section([self.row(now=None, pnl=None, pct=None)])
+        out = '\n'.join(daily_digest.positions_section([self.row(now=None, pnl=None, pct=None)]))
         self.assertIn("ACN", out)
 
     def test_no_positions_says_none_rather_than_printing_a_bare_header(self):
-        self.assertIn("none", daily_digest.positions_section([]))
+        self.assertIn("none", "\n".join(daily_digest.positions_section([])))
 
     def test_unavailable_is_distinct_from_empty(self):
-        self.assertIn("unavailable", daily_digest.positions_section(None))
+        self.assertIn("unavailable", "\n".join(daily_digest.positions_section(None)))
 
 
 class TestRunSummary(unittest.TestCase):
@@ -209,15 +228,16 @@ class TestRunSummary(unittest.TestCase):
         self.assertIn("no runner entry", daily_digest.summarise_run([])["verdict"])
 
     def test_assessed_is_screened_minus_unreachable(self):
-        out = daily_digest.run_section(daily_digest.summarise_run(self.LINES), True)
-        self.assertIn("435 screened, 434 assessed, 1 unreachable", out)
+        out = "\n".join(daily_digest.run_section(daily_digest.summarise_run(self.LINES), True))
+        self.assertIn("435 screened, 434 assessed", out)
+        self.assertIn("unreachable   1", out)
 
     def test_a_failed_reconciliation_is_stated_with_its_consequence(self):
-        out = daily_digest.run_section(daily_digest.summarise_run(self.LINES), False)
+        out = "\n".join(daily_digest.run_section(daily_digest.summarise_run(self.LINES), False))
         self.assertIn("the next run will halt", out)
 
     def test_an_unknown_reconciliation_is_not_reported_as_fine(self):
-        out = daily_digest.run_section(daily_digest.summarise_run(self.LINES), None)
+        out = "\n".join(daily_digest.run_section(daily_digest.summarise_run(self.LINES), None))
         self.assertIn("unknown", out)
 
 
@@ -227,20 +247,21 @@ class TestProblemsSection(unittest.TestCase):
         # Listing them one per line is what made the old mail unreadable.
         lines = [f"2026-11-19 SYM{i}: skipped, entry signal unreachable: <HTTPError 503"
                  for i in range(72)]
-        out = daily_digest.problems_section(lines)
-        self.assertIn("x72", out)
+        out = "\n".join(daily_digest.problems_section(lines))
+        self.assertIn("72x", out)
         self.assertLess(len(out.splitlines()), 4)
 
     def test_a_clean_day_says_none(self):
-        self.assertIn("none", daily_digest.problems_section(["run finished: ok"]))
+        self.assertIn("none", "\n".join(daily_digest.problems_section(["run finished: ok"])))
 
     def test_a_halt_is_surfaced(self):
-        self.assertIn("halted", daily_digest.problems_section(["run halted: drawdown"]))
+        self.assertIn("HALTED", "\n".join(daily_digest.problems_section(["run halted: drawdown"])))
 
-    def test_a_very_long_line_is_truncated(self):
-        out = daily_digest.problems_section(["2026-11-19 x: not submitted " + "y" * 500])
-        self.assertIn("...", out)
-        self.assertLess(max(len(l) for l in out.splitlines()), 200)
+    def test_a_problem_line_fits_the_layout(self):
+        # Problems are now a label and a count, so an enormous log line
+        # cannot widen the mail.
+        out = "\n".join(daily_digest.problems_section(["2026-11-19 x: not submitted " + "y" * 500]))
+        self.assertLess(max(len(l) for l in out.splitlines()), 50)
 
 
 class TestWholeShareQuantities(unittest.TestCase):
@@ -258,5 +279,5 @@ class TestTradesAreChronological(unittest.TestCase):
     def test_the_day_reads_in_the_order_it_happened(self):
         later = trade(time="20261119-15:10:13", symbol="INTU")
         earlier = trade(time="20261119-15:09:52", symbol="IBM")
-        section, _ = daily_digest.trades_section(lambda: [later, earlier], "2026-11-19")
+        section = "\n".join(daily_digest.trades_section(lambda: [later, earlier], "2026-11-19")[0])
         self.assertLess(section.index("IBM"), section.index("INTU"))

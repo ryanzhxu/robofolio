@@ -149,18 +149,22 @@ def _number(value, places: str = "2") -> str:
 
 
 def format_trade(t: broker.Trade) -> str:
-    ref = f"  ref {t.order_ref}" if t.order_ref else ""
-    venue = f" on {t.exchange}" if t.exchange else ""
+    """One trade, narrow enough to read on a phone without wrapping.
+
+    The order ref is dropped from this line and the venue with it: both
+    are in the log, and a line that wraps on a narrow screen is harder to
+    read than one that omits a detail nobody checks daily.
+    """
+    clock = et_clock(t.time).replace(" ET", "")
     return (
-        f"  {et_clock(t.time):>12}  {t.side:<4} {_number(t.quantity, 'g'):>6} "
-        f"{t.symbol:<6} @ {_number(t.price):>10}{venue:<10}"
-        f"  fee {_number(t.commission)}{ref}"
+        f"  {clock:>8}  {t.side:<4}{_number(t.quantity, 'g'):>4} "
+        f"{t.symbol:<6}{_number(t.price):>9}"
     )
 
 
 def trades_section(
     fetch: Callable[[], list[broker.Trade]], date_stamp: str
-) -> tuple[str, int | None]:
+) -> tuple[list[str], int | None]:
     """(rendered section, count) for today's fills; count is None if unknown.
 
     `fetch` is injected so this is testable without a gateway, and its
@@ -171,11 +175,11 @@ def trades_section(
     try:
         rows = todays_trades(fetch(), date_stamp)
     except Exception as exc:
-        return f"  (could not read trades from the broker: {exc})", None
+        return [f"  (could not read trades from the broker: {exc})"], None
     if not rows:
-        return "  (no trades today)", 0
+        return ["  (none)"], 0
     rows = sorted(rows, key=lambda t: t.time)
-    return "\n".join(format_trade(t) for t in rows), len(rows)
+    return [format_trade(t) for t in rows], len(rows)
 
 
 def trade_count_suffix(count: int | None) -> str:
@@ -187,6 +191,30 @@ def trade_count_suffix(count: int | None) -> str:
     return f"{count} trade" if count == 1 else f"{count} trades"
 
 
+WIDTH = 41
+RULE_HEAVY = "  " + "=" * (WIDTH - 2)
+RULE_LIGHT = "  " + "-" * (WIDTH - 2)
+
+UP, DOWN, WARN = "\u25b2", "\u25bc", "\u25b2"
+
+
+def heading(text: str, count=None, heavy: bool = False) -> list[str]:
+    label = f"{text} ({count})" if count is not None else text
+    return [f"  {label}", RULE_HEAVY if heavy else RULE_LIGHT]
+
+
+def arrow_pct(pct) -> str:
+    """A signed percentage as a direction and a magnitude.
+
+    The arrow carries the sign so the number itself never needs a
+    leading minus in a column, which is what made the old table hard to
+    scan at a glance.
+    """
+    if pct is None:
+        return "-"
+    return f"{DOWN if pct < 0 else UP} {abs(pct):.2f}"
+
+
 def _fmt(value, places: int = 2, width: int = 0) -> str:
     """A number for a column, or a dash when it is not known."""
     if value is None:
@@ -196,38 +224,47 @@ def _fmt(value, places: int = 2, width: int = 0) -> str:
 
 def portfolio_section(
     equity, cash, stock, high_water, total, unrealised, allocation, drawdown_limit, open_count
-) -> str:
+) -> list[str]:
     """Where the money is. The question the mail exists to answer first."""
     if equity is None or high_water is None or not high_water:
-        return "  (portfolio state unavailable)"
+        return ["  EQUITY  (unavailable)", RULE_HEAVY]
     change = (equity / high_water - 1) * 100
     halt_at = -(drawdown_limit * 100)
-    return "\n".join([
-        f"  equity        {_fmt(equity, 2, 12)}   vs high-water {_fmt(high_water, 2, 11)}"
-        f"   {change:+.2f}%",
-        f"  cash          {_fmt(cash, 2, 12)}",
-        f"  stock         {_fmt(stock, 2, 12)}",
-        f"  unrealised    {_fmt(unrealised, 2, 12)}   on {open_count} open position(s)",
-        f"  total P/L     {_fmt(total, 2, 12)}   since the {_fmt(allocation, 2, 0)} allocation",
-        f"  halt at       {halt_at:>11.2f}%   headroom {change - halt_at:>+10.2f} points",
-    ])
+    return [
+        f"  EQUITY  {_fmt(equity)}".ljust(WIDTH - 9) + arrow_pct(change) + "%",
+        RULE_HEAVY,
+        f"  cash{_fmt(cash, 2, WIDTH - 6)}",
+        f"  stock{_fmt(stock, 2, WIDTH - 7)}",
+        f"  unrealised{_fmt(unrealised, 2, WIDTH - 12)}",
+        f"  total P/L{_fmt(total, 2, WIDTH - 11)}",
+        f"  halt headroom" + f"{change - halt_at:+.2f} points".rjust(WIDTH - 15),
+    ]
 
 
-def positions_section(rows) -> str:
-    """Open positions, with where each one has to get to."""
+def positions_section(rows) -> list[str]:
+    """Open positions, then what each one needs to do to leave.
+
+    Two narrow blocks rather than one eight-column table. The wide table
+    wrapped on a phone, and a wrapped numeric column is worse than no
+    column alignment at all.
+    """
     if rows is None:
-        return "  (positions unavailable)"
+        return ["  (positions unavailable)"]
     if not rows:
-        return "  (none)"
-    out = [f"  {'sym':<6}{'qty':>5}{'entry':>11}{'now':>11}{'P/L':>10}{'%':>9}{'target':>11}{'stop':>11}"]
+        return ["  (none)"]
+    out = [f"  {'sym':<6}{'qty':>4}{'entry':>10}{'now':>9}{'%':>9}"]
     for r in rows:
-        pct = f"{r['pct']:+.2f}%" if r["pct"] is not None else "-"
         out.append(
-            f"  {r['symbol']:<6}{r['quantity']:>5}{_fmt(r['entry'], 2, 11)}"
-            f"{_fmt(r['now'], 2, 11)}{_fmt(r['pnl'], 2, 10)}{pct:>9}"
-            f"{_fmt(r['target'], 2, 11)}{_fmt(r['stop'], 2, 11)}"
+            f"  {r['symbol']:<6}{r['quantity']:>4}{_fmt(r['entry'], 2, 10)}"
+            f"{_fmt(r['now'], 2, 9)}{arrow_pct(r['pct']):>9}"
         )
-    return "\n".join(out)
+    out += ["", "  to exit"]
+    for r in rows:
+        out.append(
+            f"  {r['symbol']:<6}target{_fmt(r['target'], 2, 10)}"
+            f"  stop{_fmt(r['stop'], 2, 9)}"
+        )
+    return out
 
 
 def summarise_run(lines: list[str]) -> dict:
@@ -252,36 +289,34 @@ def summarise_run(lines: list[str]) -> dict:
     }
 
 
-def run_section(summary: dict, reconciled) -> str:
-    rec = {True: "yes", False: "NO -- the next run will halt", None: "unknown"}[reconciled]
-    assessed = None
+def run_section(summary: dict, reconciled) -> list[str]:
+    rec = {True: "yes", False: "NO - the next run will halt", None: "unknown"}[reconciled]
+    assessed = "-"
     if summary["screened"] and summary["screened"].isdigit():
         assessed = int(summary["screened"]) - summary["unreachable"]
-    return "\n".join([
-        f"  verdict       {summary['verdict']}",
-        f"  universe      {summary['screened'] or '-'} screened, "
-        f"{assessed if assessed is not None else '-'} assessed, "
-        f"{summary['unreachable']} unreachable",
+    return [
+        f"  universe      {summary['screened'] or '-'} screened, {assessed} assessed",
+        f"  unreachable   {summary['unreachable']}",
         f"  candidates    {summary['candidates']} qualified",
         f"  orders        {summary['opened']} opened, {summary['closed']} closed",
         f"  reconciled    {rec}",
-    ])
+    ]
 
 
 # Patterns worth surfacing, in the order a reader should care about them.
 _PROBLEM_KINDS = (
-    ("halt", "halted"),
-    ("reconciliation failed", "book/broker reconciliation failed"),
+    ("halt", "HALTED"),
+    ("reconciliation failed", "book/broker mismatch"),
     ("not submitted", "order not submitted"),
-    ("no execution found", "fill recorded at the limit, not the broker's price"),
-    ("could not apply fill", "fill could not be applied to the book"),
+    ("no execution found", "fill priced at limit, not broker"),
+    ("could not apply fill", "fill not applied to book"),
     ("SIGNALS UNUSABLE", "signals unusable"),
-    ("entry signal unreachable", "symbol skipped, signals service unreachable"),
+    ("entry signal unreachable", "symbol skipped, signals 5xx"),
     ("degraded", "run degraded"),
 )
 
 
-def problems_section(lines: list[str]) -> str:
+def problems_section(lines: list[str]) -> list[str]:
     """Errors grouped by kind and counted.
 
     Listing them one per line is what made the old mail unreadable: 72
@@ -292,15 +327,38 @@ def problems_section(lines: list[str]) -> str:
         hits = [l for l in lines if needle in l]
         if not hits:
             continue
-        example = hits[0].split("] ")[-1].strip()
-        if len(example) > 150:
-            example = example[:150] + "..."
-        count = f" x{len(hits)}" if len(hits) > 1 else ""
-        found.append(f"  {label}{count}\n      {example}")
-    return "\n".join(found) if found else "  (none)"
+        found.append(f"  {WARN} {len(hits):>3}x  {label}")
+    return found or ["  (none)"]
 
 
-def latest_probe_block(path: Path, date_stamp: str) -> str:
+def probe_line(title: str, path: Path, date_stamp: str) -> list[str]:
+    """One line per probe, plus any headline worth reading daily.
+
+    The probes' own output is 65-95 characters wide and the buy-zone probe
+    lists hundreds of rows, so quoting any of it breaks the layout and
+    reintroduces the wall of text this redesign removed. What belongs in
+    the mail is that the probe ran; the detail belongs in its log.
+
+    The exception is the buy-zone hit rate, which is a number being
+    accumulated day over day to decide whether the quant strategy is worth
+    building. A number nobody sees is not being accumulated.
+    """
+    lines = todays_entries(path, date_stamp)
+    if not lines:
+        return []
+    runs = sum(1 for line in lines if line.startswith("===")) or 1
+    out = [f"  {title:<17}ran {runs}x"]
+    for line in lines:
+        text = " ".join(line.split())
+        if text.startswith("nearest support") and "/" in text and "+" not in text:
+            # The counts sit at the far right of a padded column, so
+            # truncating from the left would drop the only part worth
+            # reading. Collapse the padding instead.
+            out.append(f"    {text}"[: WIDTH + 8])
+    return out
+
+
+def latest_probe_block(path: Path, date_stamp: str) -> list[str]:
     """The last block from a probe log today, not every block.
 
     Four price probes a day is four near-identical tables; the last one is
@@ -308,7 +366,7 @@ def latest_probe_block(path: Path, date_stamp: str) -> str:
     """
     lines = todays_entries(path, date_stamp)
     if not lines:
-        return "  (nothing logged today)"
+        return ["  (nothing logged today)"]
     starts = [i for i, l in enumerate(lines) if l.startswith("===")]
     block = lines[starts[-1]:] if starts else lines
     if block and block[0].startswith("==="):
@@ -316,9 +374,84 @@ def latest_probe_block(path: Path, date_stamp: str) -> str:
         # keep only the timestamp it carries.
         stamp = block[0].strip("= ").replace("price probe ", "").replace("buy zone probe ", "")
         block = [f"  at {stamp}"] + block[1:]
-    if len(block) > 14:
-        block = block[:14] + [f"  ... {len(block) - 14} more line(s)"]
-    return "\n".join(block)
+    if len(block) > 10:
+        block = block[:10] + [f"  ... {len(block) - 10} more line(s)"]
+    return block
+
+
+# Colour, applied only to the HTML alternative. The plain part stays
+# plain -- it is the authoritative copy and must read identically for
+# anyone whose client refuses HTML.
+#
+# Chosen for legibility against the block's OWN background rather than the
+# client's. Gmail ignores prefers-color-scheme, so a media query is not a
+# reliable way to be dark-mode safe; carrying our own background is. The
+# block therefore renders the same whatever theme the reader has, which is
+# the practical meaning of "safe in dark mode" for mail.
+BACKGROUND = "#f6f8fa"
+FOREGROUND = "#1f2328"
+TONES = {
+    "gain": "#1a7f37",
+    "loss": "#cf222e",
+    "warn": "#9a6700",
+    "head": "#1f2328",
+    "rule": "#8c959f",
+    "muted": "#656d76",
+}
+
+
+def tone_of(line: str) -> str | None:
+    """Which tone a rendered line carries, if any.
+
+    Classifies the finished text rather than threading a tone through
+    every section, so the plain copy stays the single source of truth and
+    the worst a misclassification can do is mis-tint a line.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if set(stripped) <= {"=", "-"}:
+        return "rule"
+    if WARN in line and "x  " in line:
+        return "warn"
+    if "NO - the next run will halt" in line:
+        return "loss"
+    if DOWN in line:
+        return "loss"
+    if UP in line:
+        return "gain"
+    if stripped.startswith("...") or stripped.startswith("("):
+        return "muted"
+    if stripped == stripped.upper() and any(c.isalpha() for c in stripped):
+        return "head"
+    return None
+
+
+def to_html(lines: list[str], subject: str) -> str:
+    """The same lines, in a monospace block, tinted.
+
+    Everything stays inside one <pre>: the layout is columnar, and
+    reflowing it into table markup is how aligned numbers stop being
+    aligned across mail clients.
+    """
+    from html import escape
+
+    out = []
+    for line in lines:
+        tone = tone_of(line)
+        text = escape(line) or "&nbsp;"
+        if tone:
+            out.append(f'<span style="color:{TONES[tone]}">{text}</span>')
+        else:
+            out.append(text)
+    body = "\n".join(out)
+    return (
+        '<div style="background:%s;color:%s;padding:18px 14px;'
+        'font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+        'border-radius:6px">\n'
+        '<pre style="margin:0;white-space:pre;font:inherit;color:inherit">%s</pre>\n'
+        "</div>\n" % (BACKGROUND, FOREGROUND, body)
+    )
 
 
 def gather(cfg, date_stamp: str) -> dict:
@@ -407,47 +540,38 @@ def main() -> int:
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"
     if equity is not None and state["high_water"]:
         headline += f" ({equity / state['high_water'] * 100 - 100:+.2f}%)"
-    subject = f"robofolio {date_stamp}: {trade_count_suffix(trade_count)} · {headline}"
+    subject = f"robofolio {date_stamp}: {trade_count_suffix(trade_count)} \u00b7 {headline}"
 
-    blocks = [
-        f"robofolio {date_stamp} ({now_et:%A})",
+    lines = [
+        f"robofolio \u00b7 {now_et:%a %d %b %Y}",
         f"{summary['verdict']}",
         "",
-        "PORTFOLIO",
-        portfolio_section(
-            equity, state["cash"], state["stock"], state["high_water"],
-            state["total"], state["unrealised"], cfg.allocation_usd,
-            cfg.drawdown_limit, len(state["positions"] or []),
-        ),
-        "",
-        f"TRADES TODAY on {cfg.account_id or '(no account configured)'}",
-        trades,
-        "",
-        "OPEN POSITIONS",
-        positions_section(state["positions"]),
-        "",
-        "TODAY'S RUN",
-        run_section(summary, state["reconciled"]),
-        "",
-        "PROBLEMS",
-        problems_section(runner_lines),
     ]
+    lines += portfolio_section(
+        equity, state["cash"], state["stock"], state["high_water"],
+        state["total"], state["unrealised"], cfg.allocation_usd,
+        cfg.drawdown_limit, len(state["positions"] or []),
+    )
+    lines += [""] + heading("TRADES", trade_count if trade_count is not None else "?") + trades
+    lines += [""] + heading("OPEN POSITIONS", len(state["positions"] or [])) + positions_section(state["positions"])
+    lines += [""] + heading("TODAY'S RUN") + run_section(summary, state["reconciled"])
+    lines += [""] + heading("PROBLEMS") + problems_section(runner_lines)
 
+    probes: list[str] = []
     for title, path in SOURCES[1:]:
-        lines = todays_entries(path, date_stamp)
-        if not lines:
-            continue
-        blocks += ["", f"{title.upper()} (latest)", latest_probe_block(path, date_stamp)]
+        probes += probe_line(title, path, date_stamp)
+    if probes:
+        lines += [""] + heading("PROBES") + probes
 
-    blocks += [
+    lines += [
         "",
-        "healthchecks.io remains the alert for a run that never happened;",
-        "this message only reports runs that did.",
+        "  healthchecks.io is the alert for a run that",
+        "  never happened. This reports runs that did.",
     ]
-    message = "\n".join(blocks) + "\n"
 
-    sent = notify.send(subject, message)
-    print(f"digest for {date_stamp}: {len(message.splitlines())} line(s), sent={sent}")
+    body = "\n".join(lines) + "\n"
+    sent = notify.send(subject, body, html=to_html(lines, subject))
+    print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
     return 0
 
 
