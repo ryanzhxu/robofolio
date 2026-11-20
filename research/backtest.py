@@ -21,6 +21,76 @@ costs then a more elaborate version needs to explain why it would, and
 the plainest version is the one whose result cannot be a fitting
 artefact.
 
+## Three rankings, because "fell the most" is three different questions
+
+`--signal raw` ranks on the plain lookback return. The plain version
+loses to its own universe, and the reason to suspect *why* came from the
+live signal book: on a market-wide selloff day it produced 60 qualifying
+candidates at once, which is not 60 opportunities, it is one -- the
+market fell and everything fell with it. A ranking on raw return buys
+beta and calls it weakness.
+
+So two controls, each removing a different part of "everything fell":
+
+`--signal sector` subtracts the median lookback return of the name's own
+sector, from real SEC SIC codes (`research/sectors.py`). It buys the
+name that fell relative to its peers, so an entire sector selling off
+produces no signal at all.
+
+`--signal beta` subtracts `beta_i` times the universe's lookback return,
+with beta estimated from trailing daily returns. It buys the name that
+fell by more than its own sensitivity to the market explains.
+
+These are not the same control and neither subsumes the other: a stock
+can fall in line with its sector while the sector falls much more than
+its beta implies. `--signal all` runs the three side by side, which is
+the only way the comparison means anything -- same periods, same floor,
+same costs.
+
+## What the three rankings measured (2026-11-19), so nobody re-runs this
+
+Lookback 5, hold 10, 5 positions, alpha against the same universe:
+
+    raw      -4.97%      sector    -14.01%      beta    -11.85%
+
+**Both controls made it worse, and they agree.** That is not a null
+result, it inverts the hypothesis. If removing the sector move and
+removing the beta move each roughly triple the loss, then the
+idiosyncratic part of a 5-day decline *continues* rather than reverting,
+and the raw version only looked less bad because it was partly long a
+market factor that did revert. Two independent controls reaching the
+same conclusion is the reason to believe it.
+
+The obvious next question is the sign flip, so it was tested rather than
+argued about: `--reverse`, buying the top of the ranking, returns
+**-64%** alpha on all three rankings. So both tails of the 5-day
+cross-section underperform -- extreme movers of either sign are a
+high-volatility cohort that bleeds, and the exploitable asymmetry (the
+winners fall much harder than the losers) lives on the **short** side,
+which `runner/book.py` forbids by refusing a negative position.
+
+`--grid --signal sector` repeats the shape the raw grid showed: 10 of 12
+cells deeply negative, and the only positive region at lookback 3
+(+22.68% at hold 5, +13.17% at hold 10) carrying Sharpe 0.15 and 0.09 on
+a 42% and 39% win rate. The breadth test is what settles it:
+
+    positions      5       10       20       40       80
+    alpha     +22.68%  +15.00%   +2.03%   +4.85%   +2.38%
+    sharpe       0.15     0.19     0.06     0.20     0.04
+    cost/yr     0.55%    0.93%    1.70%    3.27%    6.57%
+
+A real per-name expectancy would hold alpha roughly flat while breadth
+raised Sharpe. Instead alpha falls ~10x and Sharpe never clears 0.20:
+the return lived in a few extreme observations, which five positions
+can catch and eighty cannot.
+
+And the cost column is the sting in it. Breadth is the only cure for a
+lottery distribution, and breadth is exactly what a $100k book cannot
+buy: at 80 positions each is $1,250, so the **$1.00 minimum commission
+is 0.08% a side**, and the schedule that was irrelevant at 5 positions
+(0.55%/yr) costs 6.57%/yr against 2.38% of alpha. Costs are not what
+kills this strategy -- but they are what forbids the fix.
+
 ## Costs are modelled, not assumed away
 
 Measured from this account, not from a textbook:
@@ -52,18 +122,20 @@ every figure below as an upper bound.
 
 Usage:
     python3 research/backtest.py
-    python3 research/backtest.py --lookback 5 --hold 10 --positions 5
-    python3 research/backtest.py --grid
+    python3 research/backtest.py --signal all
+    python3 research/backtest.py --signal sector --lookback 5 --hold 10
+    python3 research/backtest.py --grid --signal sector
 """
 
 import argparse
 import statistics
 import sys
-from decimal import Decimal
+from array import array
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from research import sectors  # noqa: E402
 from runner import bars  # noqa: E402
 
 CORPUS = Path.home() / "Developer" / "finance-monorepo" / "backtesting" / "cache" / "free_price"
@@ -75,6 +147,15 @@ START = "2018-01-01"   # keeps the working set small; ~8 years of sessions
 HALF_SPREAD = 0.005    # half a penny a share, each way
 FIXED_PER_SHARE, FIXED_MIN = 0.005, 1.00
 TIERED_PER_SHARE, TIERED_MIN = 0.0035, 0.35
+
+SIGNALS = ("raw", "sector", "beta")
+# A sector median over fewer than this many peers is mostly the stock
+# itself, so subtracting it would remove the signal rather than the
+# sector. Names in thinner groups are dropped from the ranking that day.
+MIN_SECTOR_PEERS = 8
+BETA_WINDOW = 120      # trailing sessions used to estimate beta
+BETA_MIN_OBS = 40      # below this the beta is noise, so the name is skipped
+NAN = float("nan")
 
 
 def load(start: str = START) -> dict[str, dict[str, float]]:
@@ -109,6 +190,105 @@ def sessions(data: dict[str, dict[str, float]], coverage: float = 0.9) -> list[s
     return sorted(day for day, n in counts.items() if n >= needed)
 
 
+def daily_returns(data, days) -> tuple[dict[str, array], array]:
+    """Per-symbol daily returns aligned to `days`, plus the universe's.
+
+    Aligned into `array("d")` with NaN for gaps rather than left as dicts
+    because the beta estimate reads a 120-session window per symbol per
+    rebalance -- 80 million reads over a full run. A dict lookup per read
+    makes that minutes; an indexable array of machine doubles makes it
+    seconds, and 3,200 symbols of history costs ~50 MB this way against
+    several hundred as Python floats.
+
+    Only built for `--signal beta`; the other two rankings never ask.
+    """
+    width = len(days)
+    returns: dict[str, array] = {}
+    total = [0.0] * width
+    count = [0] * width
+    for symbol, series in data.items():
+        closes = array("d", [series.get(day, NAN) for day in days])
+        row = array("d", [NAN]) * width
+        for i in range(1, width):
+            previous, current = closes[i - 1], closes[i]
+            # NaN is the only value not equal to itself, which is the
+            # cheapest available gap test.
+            if previous == previous and current == current and previous > 0:
+                value = current / previous - 1.0
+                row[i] = value
+                total[i] += value
+                count[i] += 1
+        returns[symbol] = row
+    universe = array("d", [total[i] / count[i] if count[i] else NAN for i in range(width)])
+    return returns, universe
+
+
+def trailing_beta(row: array, universe: array, index: int) -> float | None:
+    """Beta of one symbol against the equal-weighted universe, or None.
+
+    Single-pass sums rather than building the paired lists: this is the
+    hot loop of the whole script.
+    """
+    start = max(1, index - BETA_WINDOW)
+    n = 0
+    sum_r = sum_u = sum_uu = sum_ru = 0.0
+    for i in range(start, index):
+        r, u = row[i], universe[i]
+        if r != r or u != u:
+            continue
+        n += 1
+        sum_r += r
+        sum_u += u
+        sum_uu += u * u
+        sum_ru += r * u
+    if n < BETA_MIN_OBS:
+        return None
+    variance = sum_uu - sum_u * sum_u / n
+    if variance <= 0:
+        return None
+    return (sum_ru - sum_r * sum_u / n) / variance
+
+
+def rank(rows, signal, sector_of, returns, universe, index):
+    """Re-score `(raw_return, symbol, entry, exit)` rows for one ranking.
+
+    Returns rows with element 0 replaced by the score to sort ascending
+    on. Elements 2 and 3 are untouched, so the universe benchmark is
+    computed over whatever set survived -- which is the point: alpha is
+    only meaningful against the opportunity set the signal actually saw.
+    """
+    if signal == "raw" or not rows:
+        return rows
+
+    if signal == "sector":
+        grouped: dict[str, list[float]] = {}
+        for raw, symbol, _entry, _exit in rows:
+            grouped.setdefault(sector_of.get(symbol, "unknown"), []).append(raw)
+        medians = {
+            group: statistics.median(values)
+            for group, values in grouped.items()
+            if len(values) >= MIN_SECTOR_PEERS
+        }
+        scored = []
+        for raw, symbol, entry, exit_price in rows:
+            group = sector_of.get(symbol, "unknown")
+            if group in medians:
+                scored.append((raw - medians[group], symbol, entry, exit_price))
+        return scored
+
+    # beta: the universe's own lookback return, scaled by each name's
+    # sensitivity to it. Taken as the mean of the same rows so that the
+    # market being subtracted is the market the signal could see.
+    market = statistics.fmean(raw for raw, _s, _e, _x in rows)
+    scored = []
+    for raw, symbol, entry, exit_price in rows:
+        row = returns.get(symbol)
+        beta = trailing_beta(row, universe, index) if row is not None else None
+        if beta is not None:
+            scored.append((raw - beta * market, symbol, entry, exit_price))
+    return scored
+
+
 def one_way_cost(price: float, shares: int, per_share: float, minimum: float) -> float:
     """Dollar cost of one side: commission plus half the spread."""
     if shares <= 0:
@@ -117,7 +297,10 @@ def one_way_cost(price: float, shares: int, per_share: float, minimum: float) ->
 
 
 def run(data, days, lookback: int, hold: int, positions: int, allocation: float,
-        per_share: float, minimum: float):
+        per_share: float, minimum: float, signal: str = "raw",
+        sector_of: dict[str, str] | None = None,
+        returns: dict[str, array] | None = None, universe: array | None = None,
+        reverse: bool = False):
     """Walk forward over non-overlapping holding periods.
 
     Non-overlapping deliberately: it makes every period an independent
@@ -130,7 +313,7 @@ def run(data, days, lookback: int, hold: int, positions: int, allocation: float,
         formed, entry_day, exit_day = days[index], days[index], days[index + hold]
         past = days[index - lookback]
 
-        ranked = []
+        rows = []
         for symbol, series in data.items():
             a, b = series.get(past), series.get(entry_day)
             c = series.get(exit_day)
@@ -138,12 +321,13 @@ def run(data, days, lookback: int, hold: int, positions: int, allocation: float,
             # price on the day the decision is made -- never to the end of
             # the sample, which would be selecting on the outcome.
             if a and b and c and a > 0 and b >= MIN_PRICE:
-                ranked.append((b / a - 1.0, symbol, b, c))
+                rows.append((b / a - 1.0, symbol, b, c))
+        ranked = rank(rows, signal, sector_of or {}, returns or {}, universe, index)
         if len(ranked) < positions * 4:
             index += hold
             continue
 
-        ranked.sort()
+        ranked.sort(reverse=reverse)
         picked = ranked[:positions]
         per_position = allocation / positions
 
@@ -190,7 +374,7 @@ def report(label, strat, bench, trades, costs, hold, allocation):
     # count and reported 1050% where the truth is near 210%.
     turnover = (252 / hold) / 12 * 100
     print(
-        f"  {label:<8}{len(strat):>5} periods{net:>9.2f}%{mkt:>9.2f}%"
+        f"  {label:<16}{len(strat):>9}{net:>9.2f}%{mkt:>9.2f}%"
         f"{net - mkt:>+9.2f}%{wins:>8.0f}%{sharpe:>7.2f}"
         f"{costs / allocation * 100 / (len(strat) * hold / 252):>8.2f}%"
         f"{turnover:>9.0f}%"
@@ -206,7 +390,14 @@ def main() -> int:
     parser.add_argument("--grid", action="store_true")
     parser.add_argument("--breadth", action="store_true",
                         help="hold the signal fixed and vary the position count")
+    parser.add_argument("--signal", default="raw", choices=(*SIGNALS, "all"),
+                        help="how to rank: raw return, sector-relative, or beta-residual")
+    parser.add_argument("--reverse", action="store_true",
+                        help="buy the top of the ranking instead of the bottom "
+                             "(momentum rather than reversal)")
     args = parser.parse_args()
+
+    wanted = list(SIGNALS) if args.signal == "all" else [args.signal]
 
     print(f"loading corpus (>= {MIN_BARS} bars, from {START}; "
           f"${MIN_PRICE:.0f} floor applied per decision) ...")
@@ -214,12 +405,30 @@ def main() -> int:
     days = sessions(data)
     print(f"  {len(data)} symbols, {len(days)} sessions {days[0]} -> {days[-1]}")
     print(f"  allocation ${args.allocation:,.0f} across {args.positions} positions")
+
+    sector_of: dict[str, str] = {}
+    if "sector" in wanted:
+        labels = sectors.load()
+        if not labels:
+            print("  no sector cache; run `python3 research/sectors.py` first", file=sys.stderr)
+            return 1
+        sector_of = {s: g for s, g in labels.items() if s in data}
+        covered = len(sector_of) / len(data) * 100
+        print(f"  sectors: {len(sector_of)} of {len(data)} symbols labelled "
+              f"({covered:.0f}%), {len(set(sector_of.values()))} groups")
+
+    returns: dict[str, array] = {}
+    market: array | None = None
+    if "beta" in wanted:
+        print(f"  aligning daily returns for {BETA_WINDOW}d betas ...", flush=True)
+        returns, market = daily_returns(data, days)
+
     print()
     print("  SURVIVORSHIP: the corpus holds currently-listed names only, so a")
     print("  loser-buying strategy is tested where losers survived. Upper bound.")
     print()
     header = (
-        f"  {'sched':<8}{'periods':>12}{'net/yr':>9}{'universe':>9}"
+        f"  {'signal':<8}{'sched':<8}{'periods':>9}{'net/yr':>9}{'universe':>9}"
         f"{'alpha':>9}{'win':>8}{'sharpe':>7}{'cost/yr':>8}{'turn/mo':>9}"
     )
 
@@ -236,14 +445,18 @@ def main() -> int:
     for lookback, hold, positions in combos:
         print(f"lookback {lookback}d, hold {hold}d, {positions} positions")
         print(header)
-        for label, per_share, minimum in (
-            ("fixed", FIXED_PER_SHARE, FIXED_MIN),
-            ("tiered", TIERED_PER_SHARE, TIERED_MIN),
-        ):
-            strat, bench, trades, costs = run(
-                data, days, lookback, hold, positions, args.allocation, per_share, minimum
-            )
-            report(label, strat, bench, trades, costs, hold, args.allocation)
+        for signal in wanted:
+            for label, per_share, minimum in (
+                ("fixed", FIXED_PER_SHARE, FIXED_MIN),
+                ("tiered", TIERED_PER_SHARE, TIERED_MIN),
+            ):
+                strat, bench, trades, costs = run(
+                    data, days, lookback, hold, positions, args.allocation,
+                    per_share, minimum, signal, sector_of, returns, market,
+                    args.reverse,
+                )
+                report(f"{signal:<8}{label}", strat, bench, trades, costs,
+                       hold, args.allocation)
         print()
     return 0
 
