@@ -39,10 +39,16 @@ def send(
     subject: str,
     body: str,
     *,
+    html: str | None = None,
     env: Any = None,
     poster: Callable[..., Any] | None = None,
 ) -> bool:
-    """Send one plain-text mail. True if accepted, False on any failure.
+    """Send one mail, plain text plus an optional HTML alternative.
+
+    `body` is always sent and is the authoritative content. `html`, when
+    given, is an alternative rendering of the *same* text -- the client
+    picks. A reader who prefers plain text, or whose client refuses HTML,
+    loses nothing.
 
     Never raises. The caller's behaviour must not depend on the result.
     """
@@ -55,10 +61,15 @@ def send(
         "from": sender,
         "to": [recipient],
         "subject": subject,
-        # Plain text only: these are log excerpts, and HTML would mangle
-        # the column alignment the probe output depends on for legibility.
+        # The plain part is always present and always complete. The
+        # original note here said HTML would mangle the column alignment
+        # the probe output depends on -- true when this mail was log
+        # excerpts, and the reason the HTML part keeps everything inside a
+        # monospace block rather than reflowing it into markup.
         "text": body,
     }
+    if html:
+        payload["html"] = html
 
     try:
         if poster is not None:
