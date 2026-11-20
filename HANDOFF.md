@@ -1,7 +1,13 @@
 # robofolio — handoff
 
-Written 2026-11-13. Read this before changing anything; it records *why*
-things are the way they are, which the code cannot tell you.
+Written 2026-11-13, revised **2026-11-20**. Read this before changing
+anything; it records *why* things are the way they are, which the code
+cannot tell you.
+
+**If you are picking this up after a break, read "The week ahead" first**
+— the quant book is mid-experiment with a decision waiting at the end of
+it, and a dated window is the one thing in here that goes stale on its
+own.
 
 The canonical design is
 `docs/superpowers/specs/2026-11-11-daily-paper-trading-runner-design.md`
@@ -13,8 +19,8 @@ wrong, and what is still open.
 
 ## Where it stands
 
-The **signal strategy** is built, deployed, live, and running itself daily.
-The **quant strategy** does not exist beyond a box with a broker session on it.
+Both strategies are now built and deployed. The signal book trades live
+paper; the quant book is in a dry-run window that ends next week.
 
 | | signal | quant |
 |---|---|---|
@@ -23,15 +29,38 @@ The **quant strategy** does not exist beyond a box with a broker session on it.
 | Paper username | `ryanzhxu8paper` | `ryanzhxupaperquant` |
 | Parent live account | `U29789447` | `U26461109` |
 | IBeam session | authenticated | authenticated |
-| Runner deployed | yes | **no** |
-| Strategy designed | yes | **no** |
+| Runner deployed | yes | yes, 2026-11-20 |
+| Entry point | `python3 -m runner.run` | `python3 -m runner.runquant` |
+| Cron file | `deploy/robofolio.cron` | `deploy/robofolio-quant.cron` |
+| Runs at | 10:00 ET daily | 10:20 ET weekdays |
+| `ROBOFOLIO_DRY_RUN` | `false` — real paper orders | **`true`** — simulated |
+| Allocation | $10,000 / 5 positions | $100,000 / 20 positions |
+| Market data | Finnhub (IBKR unentitled) | Finnhub (IBKR `DPB`, 15-min) |
 
 Both parent live accounts are unfunded and unused. **Do not close them** —
 a paper account is a mirror of a live one and dies with it.
 
-**Nothing has ever traded.** 160+ decisions logged, zero orders from the
-strategy, equity still exactly 10,000. Not only because of dry-run (now
-off) — no signal has ever been `buy_now` or `avoid`.
+**The signal book has traded.** The idle problem is solved: the cause was
+`buy_now` being unreachable because the service compared price to its
+*deepest* support level, corrected client-side in `runner/nearsupport.py`.
+A full round trip is proven — four positions closed through the
+maximum-hold exit on 2026-11-18, real sell orders, all four filled better
+than their limits, with fill prices and commissions recorded from the
+broker.
+
+**The quant book has never placed a real order.** It is deliberately in
+dry-run. It is a *labelled experiment with no measured edge* — read the
+module docstring in `runner/quant.py` before drawing any conclusion from
+its results, and see "The research, and what it concluded" below.
+
+### The two systems
+
+`robofolio` is the client; `finance-monorepo` is the server. The signal
+book consumes the monorepo's deployed Worker (`/screen/opportunities`,
+`/entry`) at `https://api.stock.ryanxu.dev`. The quant book consumes
+**nothing** from it — daily bars from the Yahoo chart feed via
+`runner/bars.py`, sector labels from a cached SEC SIC mapping. That
+independence is the point: two decision processes, one execution path.
 
 ---
 
@@ -154,60 +183,308 @@ price as a JSON *string*; the gateway requires a *number* and returns 400.
 are injected and manual checks happened to use `curl` with bare numbers.
 Only placing a real order found it.
 
+### Added 2026-11-20
+
+**Four rounds of backtest results were measured on untradeable names.** A
+$100 price floor applied to *adjusted* closes admits former microcaps,
+because a reverse split lifts their whole history over the threshold. The
+tell sat in the output for days: an equal-weighted US equity universe
+returning 2.61%/yr. With a dollar-volume filter the same benchmark reads
+10.97%/yr, which is credible. **The benchmark is the first thing to check,
+not the last** — and this is the *second* time that number exposed a bug.
+
+**An annualised mean read as a positive result three times** while the
+compounded path lost money. Shorting extreme winners showed +23% alpha and
+−5% compounded. A mean is a claim about the average period; the account
+earns the path.
+
+**"Both controls made it worse, therefore idiosyncratic weakness
+continues."** Wrong, and confidently argued from two independent controls
+agreeing — which felt like strong evidence and was actually two readings
+of the same polluted data. On a clean universe the controls differ by
+inside-the-noise amounts.
+
+**A `Deps` field named `bars` annotated with `bars.Bar` shadowed itself**
+and raised at import, taking `runner.run` down with it. CPython assigns
+`x` before evaluating the annotation in `x: ann = value`. It passed
+locally because the dev machine's `python3` is 3.15, which defers
+annotations under PEP 649. **I merged that PR with CI already red**,
+having read the merge output instead of the check — the fix is to read
+`gh pr checks` before `gh pr merge`, every time.
+
+**"A parallel box proven over days, never a cutover."** Not possible for
+the live path: IBKR allows one session per *username*, so a second
+gateway authenticating as the same user signs the first one out. A
+parallel box is a cutover in disguise.
+
+**"The 954 MB envelope is tight."** Asserted, then measured: 469 MB and
+494 MB available, zero OOM events, zero IBeam restarts in 3 weeks. The
+stdlib-only invariant is not a cost being paid.
+
+**One cron file with a `ROBOFOLIO_STRATEGY` switch.** Wrong shape — the
+boxes differ in run *time* and in which probes apply, not just in which
+module they invoke.
+
 The pattern: **measure on the real system, during the conditions that
-matter.** Every one of these came from asserting instead of checking.
+matter.** Every one of these came from asserting instead of checking —
+and the 2026-11-20 batch adds a second pattern: **when a number is
+implausible, chase it before building on it.**
+
+---
+
+## The week ahead — the quant dry-run window
+
+**This section is dated and will go stale. Written 2026-11-20.**
+
+The quant book runs at 10:20 ET on weekdays in dry-run. Four sessions
+were planned before deciding whether to go live:
+
+| # | session | note |
+|---|---|---|
+| 1 | Fri 20 Nov | first cron run |
+| 2 | Mon 23 Nov | |
+| 3 | Tue 24 Nov | |
+| 4 | Wed 25 Nov | decision point |
+| — | Thu 26 Nov | Thanksgiving, `calendar.is_trading_day` skips it |
+| | Fri 27 Nov | half day, 13:00 close; the 10:20 run is clear of it |
+
+So the earliest flip is **Fri 27 Nov**, realistically **Mon 30 Nov**.
+
+### What to check in each session's log
+
+```bash
+ssh ubuntu@192.18.155.102 'grep -E "^20|ranked|equity|run " ~/robofolio/runner.log | tail -40'
+```
+
+- **`ranked` should stay near 339.** Below `MIN_RANKED` (50) the run does
+  exits only and reports `degraded`. A sharp drop means the bars feed
+  failed, not that the market changed.
+- **`quoted` should be 60**, which is `max_positions * SHORTLIST_FACTOR`.
+  Fewer means Finnhub returned `None` for some names — most likely rate
+  limiting, which is the one risk only a live session can show, because
+  both verification runs so far were outside market hours when Finnhub
+  is quiet. If it drops, lower `QUOTE_PER_MINUTE` or widen the stagger
+  past 20 minutes.
+- **The top 20 should move day to day.** If it barely changes, a 5-session
+  lookback is not doing what it is supposed to and the configuration is
+  wrong rather than merely unprofitable.
+- **`equity` and the high-water mark should track sensibly**, so the kill
+  switch is armed against a real number rather than a stale one.
+
+### What this window will NOT prove
+
+The holding period is 10 sessions, so a position opened 20 Nov matures
+around **4 Dec**. Four dry-run sessions show entries and no scheduled
+exit. The exit path is shared with the signal book's proven exits and is
+unit-tested, but it will not have *run* under this strategy.
+
+That is the real decision at the end of the window:
+
+- **Flip live after 4 sessions** — entry path and quote pacing proven,
+  exit path trusted on shared code and tests.
+- **Wait ~10 sessions, to around 4 Dec** — the full cycle including a
+  dry-run exit proven before any real order.
+
+### Before flipping to live — two steps, in one change
+
+1. **Reset the book.** A dry run *writes* a book; simulated fills land in
+   `quant.db` exactly as real ones would. By Wed 25 Nov it will hold
+   positions opened across four different days, while the broker holds
+   none — and `_preflight`'s reconciliation will halt the run. The halt
+   is correct and does not self-heal.
+
+   ```bash
+   ssh ubuntu@192.18.155.102 'mv ~/robofolio/quant.db ~/robofolio/quant.db.dryrun'
+   # then set ROBOFOLIO_DRY_RUN=false in ~/.env on that box
+   ```
+
+   The account was verified flat (zero positions) on 2026-11-20. Check it
+   is still flat before flipping.
+
+2. **Give it its own healthchecks.io check.** `ROBOFOLIO_HEALTHCHECK_URL`
+   is deliberately **unset** on the quant box. Reusing the signal box's
+   URL would let a missed *signal* run look answered by a quant ping,
+   which turns the dead-man's switch into a liability. Until it is set,
+   a quant run that never happens is invisible.
+
+---
+
+## The research, and what it concluded
+
+Four quant strategies were tested and none beat owning the universe.
+Full detail lives in the `research/backtest.py` module docstring; the
+transferable method is in `docs/research-findings-for-signal.md`, written
+for the signal book.
+
+| approach | verdict |
+|---|---|
+| short-horizon reversal, long-only | 11 of 12 grid cells negative; the positive cell moved when a data defect was fixed |
+| same, sign-flipped | both tails lose |
+| shorting extreme winners | +23% alpha but **−5% compounded**; worst position −200% of notional (AMC, 2021-05-25). Borrow is not the binding constraint, the squeeze tail is |
+| 12-1 momentum, 1–3 month holds | right sign, controls help, costs negligible — and the entire edge sits in the final partial year |
+| split-sample selection | **no cell positive in both halves** |
+
+Three things worth carrying into any future work here:
+
+1. **A price floor on an adjusted series does the opposite of its job.**
+   It admits former microcaps, because a reverse split lifts their whole
+   history over the threshold. One corpus name passed a $100 floor while
+   really trading at $6 on five shares a day. Filter on dollar volume.
+2. **An annualised mean is not what the account earns.** Three false
+   positives in this project came from reading one. `research/backtest.py`
+   now reports an `edge` column — compounded strategy path minus
+   compounded passive path — because the two disagree in *sign* on these
+   distributions.
+3. **Sanity-check the benchmark before the strategy.** A 2.61%/yr
+   equal-weighted US equity universe was the tell for the defect above,
+   and it sat in the output for days before being chased.
+
+The quant book's configuration (lookback 5, hold 10, 20 positions,
+sector-neutral) is chosen for **consistency, not performance** — it was
+the only cell approximately flat in both halves of the split sample
+rather than swinging ten points. A consistent zero is a better control
+arm than an inconsistent positive, because a divergence from the
+backtest is then information about execution rather than noise about
+alpha.
 
 ---
 
 ## Open questions
 
-**The strategy is idle, and that is the real question.** Of every signal
-received, ~43% are `short_term_trade_only`, which v1 deliberately ignores,
-and `buy_now`/`avoid` have never once appeared. Whether to promote
-`short_term_trade_only` is a strategy decision that should be made from
-dry-run evidence — but there is no evidence while nothing acts. This is
-the most important open item and it is not an infrastructure problem.
+Closed since the first draft: the strategy is no longer idle (the
+`buy_now` cause was found and corrected), `live_positions` field names
+are verified (it reads `ticker` *or* `contractDesc` — the original only
+read `ticker` and returned `{}`, which masked a second bug), and the
+quant strategy now has both a design and a deployment.
 
-**`live_positions` field names are unverified.** `broker.live_positions`
-reads `ticker` and `position`; no position has ever existed to confirm
-them, and the endpoint returns `[]` when flat. Live reconciliation depends
-on them. The one-shot scheduled for 2026-11-16 10:30 ET answers this.
+### Carried, in rough order of how much they matter
 
-**The quant strategy has no design.** The user's first instinct was
-millisecond HFT; that was abandoned on the measurements above. The open
-direction is a systematic strategy whose edge is a statistical pattern
-rather than speed. Nothing has been designed.
+**The signals service returns 503s, and it has already cost a real
+exit.** 72 of 435 names were lost on 2026-11-19, and one outage cost
+ADBE's stop during a recovery. There is no retry or backoff in
+`runner/signals.py`. A held symbol whose signal is unreachable still
+aborts the run, which is correct and also means one flaky symbol can
+cost a whole session.
 
-**The signal box has no market-data entitlement** while the quant box has
-delayed. If the sharing setting attached to one username, pointing it at
-`ryanzhxu8paper` may fix it.
+**The buy-zone hit rate drifted 1.0% → 36.8% over five days** and is
+unexplained. `docs/research-findings-for-signal.md` proposes the test:
+if the candidate count correlates with the index return, the entry rule
+is measuring beta rather than opportunity — which is the same failure
+mode that produced 60 qualifying candidates in a single market-wide
+selloff.
 
-**Per-run NAV logging** from the design was never implemented. In dry-run
-it adds nothing; once real orders flow it is the only independent
-cross-check on the book.
+**The quant book's exit path has never run live**, and the dry-run
+window will not exercise it either. See "The week ahead".
+
+**The USD margin debit is still there.** The account is CAD-base with
+`autoFx` false, so FX was never actually removed from the experiment —
+it was only made invisible. Converting CAD→USD once would remove it.
+
+**IBKR Pro is still on Fixed, not Tiered.** Worth ~0.3 pp/yr at the
+quant book's turnover and ~0.1 pp at signal pace. User-owned task.
+
+**The monorepo's `main` is ~264 files and 42k insertions behind the code
+actually in production**, which lives on
+`feature/technical-engine-hard-cutover`. Also unresolved: whether the
+support fix belongs in `index.js` or Vincent's decision engine
+(`CONSOLIDATED_DECISION = on`, `TECHNICAL_ENGINE_TIMEOUT = 8` in prod).
+
+**A corpus refresh must write `full-us-common-v2`, not over `v1`.**
+Adjusted prices are retroactively restated on every dividend (measured:
+PFE 3.2%, KO 0.6%, AAPL 0.2%), so overwriting destroys the
+reproducibility of every result measured against it. Whether the upload
+path bumps the version is **unestablished and the failure is silent**.
+
+**10 universe symbols no longer return bars** — `ANSS`, `DFS`, `CMA`,
+`MMC`, `BK`, `K`, `SKX`, `CTRA`, `X`, `IPG`. Several look acquired or
+renamed. `runner/universe.py` needs a prune.
+
+**8 names are unlabelled by sector**, including `XOM` and `FDX`, because
+`research/sectors.py` reads a single SEC quarter and a large annual
+filer can miss it. Merging several quarters would fix it.
+
+**The kill switch and `_flatten` have never executed live.** Both are
+unit-tested; neither has fired in anger.
+
+**Per-run NAV logging** from the design was never implemented. Now that
+real orders flow, it is the only independent cross-check on the book.
 
 **No auto-deploy.** `git push` and "the box is running that code" are
 unrelated events, and this already caused a scheduled run to use stale
-code. Redeploy is a manual step after every commit.
+code. Redeploy is a manual step after every commit — and as of
+2026-11-20 both boxes match `main`.
+
+### Infrastructure assessed and deliberately not used
+
+**The Mac mini** (`mac-mini.local`, ssh alias `mini`) is up as a home
+server: macOS 12.7.6, 4 cores, 8 GB, 439 GB free. It does **not** need
+Linux — PyPI still ships `macosx_10_9_x86_64` wheels for pandas and
+numpy, so Homebrew is not in the path at all. The one blocker is that
+its Python 3.9 cannot import this repository (PEP 604 unions are
+evaluated at def time), which needs 3.12.8 from python.org. Steps are in
+`docs/research-machine-setup.md`.
+
+**Oracle Ampere A1 capacity exists in the Toronto tenancy** and is
+provisionable, which is usually the blocked part. It is deliberately
+unused: the live boxes were measured at 469 MB and 494 MB available with
+zero OOM events and zero IBeam restarts over 3 weeks, so the 954 MB
+envelope is not binding and the stdlib-only invariant is not a cost
+being paid. The trigger that would reopen it is written down in
+`docs/research-machine-setup.md`. Note also that a "parallel box proven
+over days" is not possible for the live path — one IBKR session per
+username means a second gateway signs the first out.
 
 ---
 
 ## Operating it
 
 ```bash
-# deploy (syncs runner/ and deploy/, installs the cron block)
+# deploy the SIGNAL box (syncs runner/, research/data/, deploy/)
 ./deploy/install.sh ubuntu@40.233.110.191
 
-# run by hand
-ssh ubuntu@40.233.110.191 'cd ~/robofolio && set -a && . ~/.env && set +a && python3 -m runner.run --once'
+# deploy the QUANT box -- the second argument is not optional here
+./deploy/install.sh ubuntu@192.18.155.102 robofolio-quant.cron
 
-# the logs
-~/robofolio/{runner,price_probe,latency_probe,order_path_test,digest}.log
+# run either by hand
+ssh ubuntu@40.233.110.191  'cd ~/robofolio && set -a && . ~/.env && set +a && python3 -m runner.run --once'
+ssh ubuntu@192.18.155.102 'cd ~/robofolio && set -a && . ~/.env && set +a && python3 -m runner.runquant --once'
+
+# the logs (same names on both boxes)
+~/robofolio/{runner,price_probe,latency_probe,digest}.log
 ```
 
-**Schedule** (UTC in cron, ET here; EST offsets): runner 10:00 daily ·
-price probe 09:35/10:05/12:00/15:55 · latency probe 09:45/11:00/15:30 ·
-digest 16:15 · one-shot order-path test 2026-11-16 10:30 only.
+**The cron file argument matters.** The two boxes have different marker
+lines, and `install.sh` reads the markers back out of the file it was
+given, so deploying one cannot delete the other's crontab block — and a
+standalone probe block already on the quant box survives. Passing the
+wrong file would point a box at the wrong strategy, which is why the
+default is the signal one and the quant box must be named explicitly.
+
+**Schedule** (UTC in cron, ET here; EST offsets):
+
+| | signal box | quant box |
+|---|---|---|
+| runner | 10:00 daily | 10:20 weekdays |
+| digest | 16:15 | 16:25 |
+| price probe | 09:35/10:05/12:00/15:55 | its own standalone block |
+| latency probe | 09:45/11:00/15:30 | not installed |
+| buy-zone probe | 10:45 | not installed — it queries the signals service |
+
+**Why the 20-minute stagger is load-bearing.** Both books price every
+order from Finnhub, because IBKR data is unentitled on the signal
+account and `DPB` (delayed ~15 min) on the quant one. One Finnhub key
+serves both, the free tier allows 60 calls/minute, and the signal box's
+log already carries 42 rate-limit responses on its own. A rate-limited
+quote returns `None`, and a `None` quote silently drops a candidate — so
+a collision does not show up as an error, it shows up as a book that
+quietly opened fewer positions than it chose to. Paced in code too, via
+`QUOTE_PER_MINUTE` in `runner/runquant.py`.
+
+**Verify on Python 3.12 before trusting a green local suite.** Both boxes
+and CI run 3.12.3; a dev machine may well be newer, where PEP 649 defers
+annotation evaluation and hides a whole class of import-time error. One
+such bug reached `main` this way and would have broken the *signal* path
+on the next deploy. `python3.12 -m unittest discover -s tests`.
 
 **Clearing a tripped halt** is deliberately manual — see the README. The
 kill switch has no programmatic un-halt, on purpose.
@@ -216,9 +493,19 @@ kill switch has no programmatic un-halt, on purpose.
 `IBEAM_ACCOUNT/PASSWORD`, `ROBOFOLIO_ACCOUNT_ID/DB_PATH/DRY_RUN/`
 `HEALTHCHECK_URL/FINNHUB_KEY/RESEND_API_KEY/RESEND_FROM/RESEND_TO`.
 
-`ROBOFOLIO_DRY_RUN` is currently **`false`** — it can place real paper
-orders. Only the exact string `"false"` enables that; anything else is
+`ROBOFOLIO_DRY_RUN` is **`false` on the signal box** — it places real
+paper orders — and **`true` on the quant box**. Only the exact string
+`"false"` enables real orders; anything else, including a typo, is
 dry-run.
+
+The quant box additionally sets `ROBOFOLIO_ALLOCATION_USD=100000`,
+`PER_POSITION_USD=5000`, `MAX_POSITIONS=20` and its own
+`ROBOFOLIO_DB_PATH`. It must never share a DB path with the signal book —
+one book per strategy, or position reconciliation halts both. The
+allocation matches what the backtest measured rather than the signal
+book's $10,000: twenty $500 positions would pay the $1.00 commission
+minimum as 0.2% a side, which is the cost structure the research found
+fatal.
 
 **Finnhub licence:** self-serve tiers are personal, non-commercial use.
 Fine for a personal experiment; it does not follow this code if monetised.
@@ -228,6 +515,11 @@ Fine for a personal experiment; it does not follow this code if monetised.
 ## The throwaway bits
 
 `deploy/price_probe.py`, `deploy/latency_probe.py` and
-`deploy/order_path_test.py` are diagnostics, not strategy. The latency
-probe has served its purpose and can go. Delete their cron entries when
-the questions they answer are closed.
+`deploy/order_path_test.py` are diagnostics, not strategy.
+
+The **latency probe** has served its purpose — no speed edge is
+reachable at 1,150 ms — and can go. The **price probe** answered the
+quant box's entitlement question (`DPB`, delayed ~15 min, 2026-11-19);
+that box's standalone copy can go too, now that the answer is recorded
+here. `order_path_test.py` is already unscheduled. Delete their cron
+entries when you next touch either crontab.
