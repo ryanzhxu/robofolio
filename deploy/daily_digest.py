@@ -311,7 +311,20 @@ def positions_section(rows) -> list[str]:
 
 
 def summarise_run(lines: list[str]) -> dict:
-    """Run-level facts from the log, which is the only place they exist."""
+    """Run-level facts from the log, which is the only place they exist.
+
+    Reads **both** books. They share an execution path and therefore the
+    order lines, but not the lines above them: the signal book screens a
+    universe and assesses each name, while the quant book ranks a
+    cross-section and quotes a shortlist. `flavour` records which one
+    wrote this log so `run_section` can show the rows that mean
+    something and omit the ones that do not.
+
+    The quant book was briefly invisible here. Its runner logged no
+    "run finished" line, so a flawless run reported "no runner entry
+    today" -- indistinguishable from a run that never fired, which is
+    the one thing a daily digest exists to tell apart.
+    """
     verdict = next(
         (l.split("run finished: ")[-1] for l in reversed(lines) if "run finished" in l),
         "no runner entry today",
@@ -328,13 +341,32 @@ def summarise_run(lines: list[str]) -> dict:
          for l in lines if "screened" in l and "candidates" in l),
         None,
     )
+    ranked = next(
+        (l.split("ranked ")[-1].split(" candidates")[0]
+         for l in lines if "ranked " in l and "candidates" in l),
+        None,
+    )
+    quoted = next(
+        (l.split("quoted ")[-1].split(";")[0].strip()
+         for l in lines if "quoted " in l),
+        None,
+    )
+    # Orders, counted off the lines `_place_actions` writes -- which both
+    # books share, because both go through it. `(ref ` is what makes
+    # these order lines rather than decision lines: the signal book also
+    # logs ": open N @ price -- screen rank ...", one per *considered*
+    # name, and counting those reported 85 on a day it placed 9 orders.
+    orders = [l for l in lines if "(ref " in l]
     return {
         "verdict": verdict,
-        "screened": screened,
+        "flavour": "quant" if ranked and not screened else "signal",
+        "screened": screened or ranked,
+        "ranked": ranked,
+        "quoted": quoted,
         "unreachable": sum(1 for l in lines if "entry signal unreachable" in l),
         "candidates": sum(1 for l in lines if "corrected" in l and "buy_now" in l),
-        "opened": sum(1 for l in lines if ": open " in l),
-        "closed": sum(1 for l in lines if ": close " in l),
+        "opened": sum(1 for l in orders if " BUY " in l),
+        "closed": sum(1 for l in orders if " SELL " in l),
         "fallbacks": sum(1 for l in lines if "no execution found" in l),
     }
 
@@ -344,6 +376,19 @@ def run_section(summary: dict, reconciled) -> list[str]:
     assessed = "-"
     if summary["screened"] and summary["screened"].isdigit():
         assessed = int(summary["screened"]) - summary["unreachable"]
+    if summary.get("flavour") == "quant":
+        # No screen, no per-name assessment, no near-support correction.
+        # What matters instead is how much of the cross-section survived
+        # the filters, and whether every shortlisted name got a quote --
+        # a short count there means Finnhub rate-limited the run, which
+        # silently drops candidates rather than raising.
+        return [
+            f"  ranked        {summary['ranked'] or '-'}",
+            f"  quoted        {summary['quoted'] or '-'}",
+            f"  opened        {summary['opened']}",
+            f"  closed        {summary['closed']}",
+            f"  reconciled    {rec}",
+        ]
     return [
         f"  screened      {summary['screened'] or '-'}",
         f"  assessed      {assessed}",
@@ -622,7 +667,13 @@ def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
     the mail wrap on a phone.
     """
     lines = [
-        f"robofolio \u00b7 {now_et:%a %d %b %Y}",
+        # The book name *replaces* "robofolio" rather than extending it.
+        # Appending it reads "robofolio quant \u00b7 Fri 20 Nov 2026" at 33
+        # characters against a 31-column budget, which wraps on a phone --
+        # the exact failure this file was reworked twice to fix. The
+        # subject line already carries "robofolio", so inside the message
+        # the book name alone is unambiguous and fits in 23.
+        f"{cfg.book or 'robofolio'} \u00b7 {now_et:%a %d %b %Y}",
         f"{summary['verdict']}",
         "",
     ]
@@ -667,7 +718,14 @@ def main() -> int:
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"
     if equity is not None and state["high_water"]:
         headline += f" ({equity / state['high_water'] * 100 - 100:+.2f}%)"
-    subject = f"robofolio {date_stamp}: {trade_count_suffix(trade_count)} \u00b7 {headline}"
+    # The label is in the subject because two boxes mail the same
+    # address on the same schedule, and without it the only thing
+    # separating a signal digest from a quant one is the equity figure.
+    label = f" {cfg.book}" if cfg.book else ""
+    subject = (
+        f"robofolio{label} {date_stamp}: "
+        f"{trade_count_suffix(trade_count)} \u00b7 {headline}"
+    )
 
     lines = build_lines(now_et, cfg, summary, state, trades, trade_count, probes)
     body = "\n".join(lines) + "\n"
