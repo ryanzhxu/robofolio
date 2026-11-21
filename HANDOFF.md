@@ -236,19 +236,42 @@ implausible, chase it before building on it.**
 
 **This section is dated and will go stale. Written 2026-11-20.**
 
-The quant book runs at 10:20 ET on weekdays in dry-run. Four sessions
-were planned before deciding whether to go live:
+The quant book runs at 10:20 ET on weekdays in dry-run. Four informative
+sessions were wanted before deciding whether to go live.
+
+**Fri 20 Nov fired correctly but told us nothing about entries**, and the
+reason is worth recording. A manual verification run at 01:22 that same
+morning had already filled the book to its 20-position cap, so when cron
+ran at 10:20 there were no free slots and nothing matures for ten
+sessions: `ranked 339 candidates; quoted 60; 0 actions`. Correct
+behaviour, zero information. `quant.db` was moved aside to
+`quant.db.manualtest-20261120` so the window starts from an empty book.
+
+**A dry run writes a book, and a hand-run dry run pollutes the
+experiment it was verifying.** Verify with a throwaway
+`ROBOFOLIO_DB_PATH` next time.
 
 | # | session | note |
 |---|---|---|
-| 1 | Fri 20 Nov | first cron run |
-| 2 | Mon 23 Nov | |
-| 3 | Tue 24 Nov | |
-| 4 | Wed 25 Nov | decision point |
+| 0 | Fri 20 Nov | cron proven; book was full, no entries observed |
+| 1 | Mon 23 Nov | first session from an empty book |
+| 2 | Tue 24 Nov | |
+| 3 | Wed 25 Nov | |
 | — | Thu 26 Nov | Thanksgiving, `calendar.is_trading_day` skips it |
-| | Fri 27 Nov | half day, 13:00 close; the 10:20 run is clear of it |
+| 4 | Fri 27 Nov | half day, 13:00 close; the 10:20 run is clear of it |
 
-So the earliest flip is **Fri 27 Nov**, realistically **Mon 30 Nov**.
+So the earliest flip is **Mon 30 Nov**. Positions opened Mon 23 mature
+around **Mon 7 Dec**, which is still after the window — see "What this
+window will NOT prove".
+
+### What Fri 20 Nov did settle
+
+The one risk that could not be tested beforehand, because both
+verification runs were outside market hours when Finnhub is quiet:
+**the quote budget holds under contention.** `quoted 60` of 60
+shortlisted names, during the session, twenty minutes after the signal
+book's own run on the same shared key. No rate limiting, no silently
+dropped candidates.
 
 ### What to check in each session's log
 
