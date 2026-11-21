@@ -216,6 +216,9 @@ class TestRunSummary(unittest.TestCase):
         "2026-11-19T10:00:17-05:00 ADBE: corrected wait_for_pullback -> buy_now; 0.2% over",
         "2026-11-19T10:00:33-05:00 ANSS: skipped, entry signal unreachable: <HTTPError 503",
         "2026-11-19T10:09:38-05:00 IBM: open 8 @ 230.33976 -- screen rank 42/435",
+        "2026-11-19T10:09:38-05:00 ZZZ: open dropped, at position cap",
+        "2026-11-19T10:09:40-05:00 IBM: BUY 8 @ 230.33976 submitted as 17058 (ref 2026-11-19-IBM-BUY)",
+        "2026-11-19T10:09:41-05:00 PANW: SELL 6 @ 319.59 submitted as 17059 (ref 2026-11-19-PANW-SELL)",
         "2026-11-19T10:09:50-05:00 ADBE: no execution found for this order; recording at",
         "2026-11-19T10:09:50-05:00 run finished: ok, 4 action(s), 4 action(s) executed",
     ]
@@ -226,8 +229,49 @@ class TestRunSummary(unittest.TestCase):
         self.assertEqual(out["unreachable"], 1)
         self.assertEqual(out["candidates"], 1)
         self.assertEqual(out["opened"], 1)
+        self.assertEqual(out["closed"], 1)
         self.assertEqual(out["fallbacks"], 1)
         self.assertIn("ok", out["verdict"])
+        self.assertEqual(out["flavour"], "signal")
+
+    def test_a_dropped_open_is_not_counted_as_opened(self):
+        """`: open ` also matches `: open dropped`, so counting decisions
+        reported names the cap rejected as positions taken. Orders are
+        counted off the `(ref ` lines instead."""
+        out = daily_digest.summarise_run([
+            "2026-11-19 AAA: open 8 @ 100 -- screen rank 1/435",
+            "2026-11-19 BBB: open dropped, at position cap",
+            "2026-11-19 CCC: open dropped, insufficient settled cash",
+        ])
+        self.assertEqual(out["opened"], 0)
+
+    def test_the_quant_log_is_read_too(self):
+        """It was briefly invisible: no "run finished" line meant a
+        flawless run reported "no runner entry today"."""
+        out = daily_digest.summarise_run([
+            "2026-11-20T10:20:10-05:00 quant run 2026-11-20 starting in live mode",
+            "2026-11-20T10:21:21-05:00 ranked 339 candidates; quoted 60; 20 actions",
+            "2026-11-20T10:21:22-05:00 MRNA: BUY 25 @ 199.72 submitted as 1 (ref 2026-11-20-MRNA-BUY)",
+            "2026-11-20T10:21:23-05:00 UNH: SELL 15 @ 331.14 submitted as 2 (ref 2026-11-20-UNH-SELL)",
+            "2026-11-20T10:21:30-05:00 run finished: ok, 20 action(s), 20 action(s) executed",
+        ])
+        self.assertEqual(out["flavour"], "quant")
+        self.assertEqual(out["ranked"], "339")
+        self.assertEqual(out["quoted"], "60")
+        self.assertEqual(out["opened"], 1)
+        self.assertEqual(out["closed"], 1)
+        self.assertIn("ok", out["verdict"])
+
+    def test_the_quant_section_shows_ranked_and_quoted_not_screened(self):
+        out = daily_digest.summarise_run([
+            "2026-11-20 ranked 339 candidates; quoted 60; 20 actions",
+            "2026-11-20 run finished: ok, 20 action(s), 20 action(s) executed",
+        ])
+        rendered = "\n".join(daily_digest.run_section(out, True))
+        self.assertIn("ranked", rendered)
+        self.assertIn("quoted", rendered)
+        self.assertNotIn("screened", rendered)
+        self.assertNotIn("unreachable", rendered)
 
     def test_no_runner_entry_is_said_plainly(self):
         self.assertIn("no runner entry", daily_digest.summarise_run([])["verdict"])
@@ -411,12 +455,15 @@ class TestAssembledMessageWidth(unittest.TestCase):
     phone, which is why the assembly is now a function.
     """
 
-    def lines(self, **overrides):
+    def lines(self, book="", **overrides):
+        label = book  # a class body cannot assign `book = book`
+
         class Cfg:
             allocation_usd = Decimal("10000")
             drawdown_limit = Decimal("0.10")
             take_profit = Decimal("0.05")
             account_id = "DUR304183"
+            book = label
 
         summary = daily_digest.summarise_run([
             "2026-11-19 screened 435 candidates: AAPL",
@@ -447,6 +494,15 @@ class TestAssembledMessageWidth(unittest.TestCase):
             datetime(2026, 11, 19, 16, 15, tzinfo=timezone.utc), Cfg(),
             summary, state, trades, 1, probes or ["  Probe          ran 1x"],
         )
+
+    def test_the_book_label_does_not_overflow_the_budget(self):
+        """A labelled header must still fit. Appending the book name to
+        "robofolio" reaches 33 characters against a 31-column budget and
+        wraps on a phone, so the label replaces it instead."""
+        for book in ("quant", "signal"):
+            over = [(len(l), l) for l in self.lines(book=book)
+                    if len(l) > daily_digest.WIDTH]
+            self.assertEqual(over, [], f"{book}: {over}")
 
     def test_no_line_exceeds_the_budget(self):
         over = [(len(l), l) for l in self.lines() if len(l) > daily_digest.WIDTH]

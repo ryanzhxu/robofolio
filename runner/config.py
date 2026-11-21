@@ -55,6 +55,10 @@ class Config:
     # for the signal book -- in a test, or anywhere else -- does not have
     # to name parameters belonging to a different strategy. The rationale
     # for each number is in `load_config` below.
+    # Which book this box runs, for the digest's subject and header.
+    # Empty by default so a box whose ~/.env predates this keeps its
+    # current subject line exactly.
+    book: str = ""
     quant_lookback: int = 5
     quant_hold_days: int = 10
     quant_stop: Decimal = Decimal("0.15")
@@ -132,6 +136,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         # ten points between them. No cell was positive in both halves, so
         # consistency was the only honest selection criterion left. See
         # the module docstring in runner/quant.py before changing either.
+        book=env.get("ROBOFOLIO_BOOK") or "",
         quant_lookback=int(env.get("ROBOFOLIO_QUANT_LOOKBACK") or "5"),
         quant_hold_days=int(env.get("ROBOFOLIO_QUANT_HOLD_DAYS") or "10"),
         # A disaster brake, not a strategy parameter. The backtest

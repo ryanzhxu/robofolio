@@ -276,6 +276,15 @@ def main(argv: list[str]) -> int:
             run._ping(cfg, "/fail")
         return 1
 
+    # The same line runner.run emits, and deliberately the same wording:
+    # deploy/daily_digest.py parses "run finished: " to report the day's
+    # verdict, so a book that does not log it reports "no runner entry
+    # today" after a flawless session -- indistinguishable from a run
+    # that never fired.
+    run._stdout_log(
+        f"run finished: {outcome.status}, {outcome.actions_taken} action(s), "
+        f"{outcome.detail}"
+    )
     run._ping(cfg, "" if outcome.status in ("ok", "skipped") else "/fail")
     return 0 if outcome.status in ("ok", "skipped") else 1
 
