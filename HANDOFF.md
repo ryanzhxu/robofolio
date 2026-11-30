@@ -472,12 +472,40 @@ quant strategy now has both a design and a deployment.
 
 ### Carried, in rough order of how much they matter
 
-**The signals service returns 503s, and it has already cost a real
-exit.** 72 of 435 names were lost on 2026-11-19, and one outage cost
-ADBE's stop during a recovery. There is no retry or backoff in
-`runner/signals.py`. A held symbol whose signal is unreachable still
-aborts the run, which is correct and also means one flaky symbol can
-cost a whole session.
+**The signals service is still flaky, but one bad symbol no longer
+costs the session.** 72 of 435 names were lost on 2026-11-19, and one
+outage cost ADBE's stop during a recovery. There is still no retry or
+backoff in `runner/signals.py`, so the frequency is unchanged — what
+changed on 2026-11-30 is the blast radius.
+
+A held symbol whose signal was unreachable used to abort the run, on
+the reasoning that a position whose assessment is unknown cannot be
+exited correctly. **That reasoning was wrong.** All three
+price-and-date exits in `decide.position_exits` — stop, take-profit,
+maximum hold — read only what is stored on the position plus a live
+price, and the price comes from Finnhub, not from the signals service.
+Aborting blocked exits it did not need to, for *every* position rather
+than the one that failed. It cost 3 of 12 live sessions: CDNS 18 Nov
+(503), IBM 25 Nov and MSFT 30 Nov (both `HTTP 429 from
+finance-query.com`). On 30 Nov that meant ADBE and INTU were never
+examined.
+
+The session now degrades to **exits-only**: every exit is evaluated,
+nothing is opened, and the run reports `degraded` so the monitor still
+sees it. What an unreachable signal genuinely costs is the entry table
+(`buy_now`, `add`) and the `avoid` exit, which is an assessment rather
+than a property of the position.
+
+One consequence worth knowing: a blind held name loses
+`/entry.current_price` as a price fallback, so **Finnhub is its only
+price source** — IBKR returns no price fields during trading on this
+account. If both are down the run still stops, because `book.equity`
+cannot mark the book and the kill switch would have no input. That is
+correct and is tested.
+
+Still open: retry with backoff in `runner/signals.py`. It would reduce
+how often this triggers, but a 429 means we are already rate-limited,
+so it needs care rather than a naive loop.
 
 **The buy-zone hit rate drifted 1.0% → 36.8% over five days** and is
 unexplained. `docs/research-findings-for-signal.md` proposes the test:

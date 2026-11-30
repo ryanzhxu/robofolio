@@ -271,25 +271,41 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     prices: dict[str, Decimal] = {}
     held_symbols = set(book.held_symbols(bk))
     unreachable: list[str] = []
+    blind_held: list[str] = []
     for symbol in symbols:
         try:
             signal = deps.entry(symbol)
         except Exception as exc:
-            # A *held* symbol whose assessment is unknown cannot be exited
-            # correctly, so the run still stops for one of those -- the
-            # original reasoning, unchanged.
+            # A screened symbol is skipped. With a 20-name universe
+            # aborting was nearly free; over ~100 names it is not. One
+            # flaky symbol would cost the whole day, and the service does
+            # return the occasional 500 -- measured on WBA, 2026-11-16.
+            # Skipping a candidate costs at most one opportunity;
+            # aborting costs every opportunity plus the mark-to-market
+            # the kill switch runs on.
             #
-            # A screened symbol is different, and this used to stop the run
-            # too. With a 20-name universe that was nearly free; over ~100
-            # names it is not. One flaky symbol would abort the whole day,
-            # and the service does return the occasional 500 -- measured on
-            # WBA, 2026-11-16. Skipping a candidate costs at most one
-            # opportunity; aborting costs every opportunity plus the
-            # mark-to-market the kill switch runs on.
+            # A *held* symbol used to abort the run on the reasoning that
+            # a position whose assessment is unknown cannot be exited
+            # correctly. That reasoning does not survive contact with
+            # `decide.position_exits`: the stop, the take-profit and the
+            # maximum hold read only what is stored on the position plus
+            # a live price, and the price comes from Finnhub, not from
+            # this service. Aborting therefore blocked exits it did not
+            # need to -- for *every* position, not just this one -- and
+            # it cost a real exit. It aborted 3 of 12 live sessions
+            # (CDNS 18 Nov, IBM 25 Nov, MSFT 30 Nov 2026).
+            #
+            # So the day degrades to exits-only instead: the exact
+            # argument already made for candidates, which applies with
+            # more force here. What is genuinely lost is the entry table
+            # -- `buy_now` and `add` -- and the `avoid` exit, which is an
+            # assessment rather than a property of the position.
             if symbol in held_symbols:
-                return _stop(
-                    deps, today, "degraded", f"entry signal unreachable for held {symbol}: {exc!r}"
+                blind_held.append(symbol)
+                deps.log(
+                    f"{symbol}: held, entry signal unreachable, exits only: {exc!r}"
                 )
+                continue
             unreachable.append(symbol)
             deps.log(f"{symbol}: skipped, entry signal unreachable: {exc!r}")
             continue
@@ -308,10 +324,20 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
             signal = replace(signal, assessment=corrected)
 
         entries[symbol] = signal
-        price, source = _resolve_price(deps, signal)
+        price, source = _resolve_price(deps, signal.symbol, signal.current_price)
         if price is not None:
             prices[symbol] = price
         deps.log(f"{symbol}: {signal.assessment}, price {price} from {source}")
+
+    # A blind held name still needs a price, for its own exits and for the
+    # equity reading the kill switch runs on. `book.equity` raises on a
+    # held position with no price, so without this the run would stop at
+    # step 7 anyway and the change above would buy nothing.
+    for symbol in blind_held:
+        price, source = _resolve_price(deps, symbol)
+        if price is not None:
+            prices[symbol] = price
+        deps.log(f"{symbol}: no assessment, price {price} from {source}")
 
     if unreachable:
         deps.log(f"{len(unreachable)} candidate(s) skipped as unreachable: {', '.join(unreachable)}")
@@ -330,6 +356,22 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     signal_health = _signal_health(screened, [entries[s].assessment for s in symbols])
     if signal_health is not None:
         deps.log(f"SIGNALS UNUSABLE: {signal_health}")
+    if blind_held:
+        # Downgrades the day to `degraded` without stopping it. A session
+        # that could exit but not enter is not a success, and the monitor
+        # has to see the difference.
+        #
+        # Appended rather than assigned: an empty screen and a blind held
+        # position are independently true, and the digest reads this
+        # string. Overwriting would have hidden whichever came second.
+        exits_only = (
+            f"entry signal unreachable for held {', '.join(blind_held)}; "
+            "exits only, nothing opened"
+        )
+        deps.log(f"EXITS ONLY: {exits_only}")
+        signal_health = (
+            exits_only if signal_health is None else f"{signal_health}; also {exits_only}"
+        )
 
     # 7. Equity, high-water mark, drawdown. Any failure here means the kill
     #    switch has no input, so the run stops without trading.
@@ -365,9 +407,24 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     # 8. Decide, then place. Decisions are made against a projection of the
     #    book so the position cap and "already held" hold within one run;
     #    the real book only moves on a fill.
-    actions = _decide_all(deps, cfg, bk, entries, prices, symbols, ranks, today)
+    actions = _decide_all(deps, cfg, bk, entries, prices, symbols, ranks, today, blind_held)
+    if blind_held:
+        # Exits ran above; entries are dropped. A candidate's own signal
+        # is fine, so this is not a data problem with the candidate -- it
+        # is a refusal to take on new risk on a day the book cannot see
+        # one of the positions it already holds. The blind name may also
+        # be due an `avoid` exit that would have freed a slot and cash,
+        # and opening against a cap computed without it would spend an
+        # allocation the book might not have. Same posture `runquant`
+        # takes on a thin cross-section.
+        dropped = [a.symbol for a in actions if a.kind == "open"]
+        if dropped:
+            deps.log(f"exits only; {len(dropped)} open(s) dropped: {', '.join(dropped)}")
+        actions = [a for a in actions if a.kind == "close"]
     stops = {symbol: signal.invalidation_level for symbol, signal in entries.items()}
     labels = {symbol: signal.assessment for symbol, signal in entries.items()}
+    for symbol in blind_held:
+        labels.setdefault(symbol, "signal unreachable")
     return _place_actions(deps, cfg, bk, stops, labels, actions, today, signal_health)
 
 
@@ -423,10 +480,18 @@ def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOu
     return None
 
 
-def _resolve_price(deps: Deps, signal: signals.EntrySignal) -> tuple[Decimal | None, str]:
+def _resolve_price(
+    deps: Deps, symbol: str, fallback: Decimal | None = None
+) -> tuple[Decimal | None, str]:
     """Price for a decision, and which source it came from.
 
     Order: Finnhub, then an IBKR quote, then `/entry.current_price`.
+
+    Takes a bare symbol rather than an `EntrySignal` because a held name
+    whose signal is unreachable still needs a price -- for its own exits
+    and for the mark-to-market the kill switch runs on -- and by
+    definition has no signal to read `current_price` off. `fallback`
+    carries that field when there is one.
 
     Finnhub leads because it is the only source measured to be live during
     trading. Mid-session on 2026-11-13: the signal box's IBKR snapshot
@@ -450,15 +515,15 @@ def _resolve_price(deps: Deps, signal: signals.EntrySignal) -> tuple[Decimal | N
     filled is explainable.
     """
     live = _safely(
-        deps, f"finnhub quote for {signal.symbol}", lambda: deps.live_quote(signal.symbol), None
+        deps, f"finnhub quote for {symbol}", lambda: deps.live_quote(symbol), None
     )
     if live is not None:
         return live, "finnhub"
-    quoted = _safely(deps, f"ibkr quote for {signal.symbol}", lambda: deps.quote(signal.symbol), None)
+    quoted = _safely(deps, f"ibkr quote for {symbol}", lambda: deps.quote(symbol), None)
     if quoted is not None:
         return quoted, "ibkr_quote"
-    if signal.current_price is not None:
-        return signal.current_price, "entry_current_price"
+    if fallback is not None:
+        return fallback, "entry_current_price"
     return None, "no price available"
 
 
@@ -485,6 +550,7 @@ def _decide_all(
     symbols: list[str],
     ranks: dict[str, int],
     today: datetime.date,
+    blind_held: list[str] = (),
 ) -> list[decide.Action]:
     """Every decision for the day, logged, in `assess_set` order.
 
@@ -518,6 +584,26 @@ def _decide_all(
     available = bk.uninvested
     actions: list[decide.Action] = []
     opened_at = deps.now().isoformat(timespec="seconds")
+
+    # Held names with no assessment, first and exits-only. First because
+    # an exit must never queue behind an entry; exits-only because
+    # `position_exits` is precisely the part of the decision that does
+    # not need the signals service. No cash guard applies -- a close
+    # spends nothing, and its proceeds are deliberately not credited to
+    # this run.
+    for symbol in blind_held:
+        position = next((p for p in bk.positions if p.symbol == symbol), None)
+        price = prices.get(symbol)
+        if position is None or price is None:
+            continue
+        action = decide.position_exits(position, cfg, price, today)
+        if action is None:
+            deps.log(f"{symbol}: no exit due, held with no assessment")
+            _record(deps, today, symbol, "", "none", "held, no assessment, no exit due")
+            continue
+        _record(deps, today, symbol, "", action.kind, f"exits only: {action.reason}")
+        actions.append(action)
+
     for symbol in symbols:
         signal = entries[symbol]
         action = decide.decide(signal, projected, cfg, prices.get(symbol), today)
