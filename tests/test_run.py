@@ -431,6 +431,24 @@ class TestUnreachableHeldSignal(RunTest):
         self.assertEqual([o for o in self.world.sides_placed if o[1] == "BUY"], [])
         self.assertNotIn("AAPL", self.held_symbols_in_db())
 
+    def test_a_blind_held_name_is_priced_before_the_later_candidates(self):
+        # Quote order is a budget: this book issues ~435 calls a session
+        # against a 60/minute free tier. A held position's price is what
+        # the kill switch marks the book with, so it must not queue
+        # behind every candidate. Resolving it in a pass after the loop
+        # did exactly that -- measured on MMC 2026-11-30, which was
+        # rate-limited by the time its turn came and left the session
+        # unable to mark the book at all.
+        self.hold("MSFT", 10, Decimal("100"), uninvested=Decimal("5000"))
+        self.world.screen = ["AAA", "MSFT", "ZZZ"]
+        for symbol in ("AAA", "MSFT", "ZZZ"):
+            self.world.live_quotes[symbol] = Decimal("100")
+
+        run.execute(self.deps(entry=self._entry_failing("MSFT")), self.cfg(), TODAY)
+
+        order = [c for c in self.world.calls if c.startswith("live_quote:")]
+        self.assertLess(order.index("live_quote:MSFT"), order.index("live_quote:ZZZ"))
+
     def test_a_held_name_with_neither_signal_nor_price_still_stops_the_run(self):
         # Without a price the book cannot be marked to market, so the kill
         # switch has no input. That is the one case that must still abort.
