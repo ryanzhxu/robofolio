@@ -302,8 +302,22 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
             # assessment rather than a property of the position.
             if symbol in held_symbols:
                 blind_held.append(symbol)
+                # Priced here rather than in a pass after the loop. This
+                # book issues ~435 quote calls a session against a
+                # 60/minute free tier and its log already carries 42
+                # rate-limit responses, so quote order is a budget. A
+                # held position's price is worth more than any
+                # candidate's -- it is what the kill switch marks the
+                # book with, and what its own exits are priced from --
+                # and resolving it last put it behind every candidate.
+                # Measured: MMC 2026-11-30, 429 by the time its turn
+                # came, so the session could not mark the book at all.
+                price, source = _resolve_price(deps, symbol)
+                if price is not None:
+                    prices[symbol] = price
                 deps.log(
-                    f"{symbol}: held, entry signal unreachable, exits only: {exc!r}"
+                    f"{symbol}: held, entry signal unreachable, exits only "
+                    f"({exc!r}); price {price} from {source}"
                 )
                 continue
             unreachable.append(symbol)
@@ -328,16 +342,6 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
         if price is not None:
             prices[symbol] = price
         deps.log(f"{symbol}: {signal.assessment}, price {price} from {source}")
-
-    # A blind held name still needs a price, for its own exits and for the
-    # equity reading the kill switch runs on. `book.equity` raises on a
-    # held position with no price, so without this the run would stop at
-    # step 7 anyway and the change above would buy nothing.
-    for symbol in blind_held:
-        price, source = _resolve_price(deps, symbol)
-        if price is not None:
-            prices[symbol] = price
-        deps.log(f"{symbol}: no assessment, price {price} from {source}")
 
     if unreachable:
         deps.log(f"{len(unreachable)} candidate(s) skipped as unreachable: {', '.join(unreachable)}")
