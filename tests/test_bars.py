@@ -87,13 +87,37 @@ class TestParsing(unittest.TestCase):
         out = bars.parse_chart(chart())
         self.assertEqual([b.date for b in out], ["2024-11-18", "2024-11-19"])
 
-    def test_the_in_progress_bar_is_dropped_not_zeroed(self):
-        # The current session's bar returns nulls until it closes.
+    def test_a_null_in_progress_bar_is_dropped_not_zeroed(self):
+        # Before the open the current session's bar is present but null.
+        # Note the narrow claim: *null* bars are dropped. This test was
+        # once named as though every in-progress bar were, which read as
+        # an assurance that the ranking only ever sees settled closes.
+        # It does not -- see the next test.
         body = chart(closes=(100.0, None), adj=(50.0, None), opens=(100.0, None),
                      highs=(101.0, None), lows=(99.0, None), volumes=(1000, None))
         out = bars.parse_chart(body)
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].date, "2024-11-18")
+
+    def test_a_populated_in_progress_bar_is_kept(self):
+        # Mid-session the current bar is *not* null: the feed fills it
+        # with the live open/high/low/last and a partial volume, and it
+        # keeps moving while the session runs. Measured on 2026-11-30,
+        # two calls 90s apart: AMD close 433.89 -> 435.39, volume
+        # 13.61M -> 13.72M.
+        #
+        # It is kept, so the quant ranking's last bar is the price *now*,
+        # not the last settled close. That is deliberate and it matches
+        # what the backtest measured: with `skip=0`, `research/backtest.py`
+        # ranks on `close(entry_day)` and fills at that same close, so the
+        # signal endpoint and the entry price are one number. Live, both
+        # are the 10:20 quote. Dropping this bar would rank on the
+        # previous close and buy a session later -- a convention nobody
+        # has measured.
+        body = chart(volumes=(1000, 37))  # a partial session's volume
+        out = bars.parse_chart(body)
+        self.assertEqual([b.date for b in out], ["2024-11-18", "2024-11-19"])
+        self.assertEqual(out[-1].close, Decimal("51.0"))
 
     def test_a_zero_close_is_skipped_rather_than_dividing_by_it(self):
         body = chart(closes=(0.0, 102.0), adj=(0.0, 51.0))

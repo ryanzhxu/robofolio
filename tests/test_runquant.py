@@ -5,6 +5,7 @@ orchestration -- the gates that must refuse to trade, and the one
 end-to-end dry run that proves the pieces are wired to each other.
 """
 
+import dataclasses
 import datetime
 import sqlite3
 import unittest
@@ -206,6 +207,32 @@ class TestDryRun(HarnessCase):
         self.assertEqual(outcome.status, "halted")
         self.assertEqual([o for o in harness.orders if o[1] == "BUY"], [])
         self.assertTrue(killswitch.is_halted(harness.conn))
+
+    def test_the_session_line_reports_quotes_as_n_of_m(self):
+        # Nothing asserted this format before, which is how the log and
+        # HANDOFF's "quoted should be 60" check drifted apart unnoticed
+        # for the whole dry-run window. The denominator is what makes the
+        # line readable: with an empty book M is the shortlist, and the
+        # documented 60 only ever held on the very first session.
+        harness = self._harness()
+        self._run(harness, cfg(max_positions=20))
+        [line] = [one for one in harness.logs if "ranked" in one]
+        self.assertIn("quoted 60 of 60", line)
+
+    def test_an_empty_quote_shows_up_as_a_shortfall_in_the_log(self):
+        # A rate-limited quote returns None and silently drops a
+        # candidate. This is the only place that becomes visible.
+        harness = self._harness()
+        asked: list[str] = []
+
+        def flaky(symbol):
+            asked.append(symbol)
+            return None if len(asked) % 4 == 0 else Decimal("100")
+
+        harness.deps = dataclasses.replace(harness.deps, live_quote=flaky)
+        self._run(harness, cfg(max_positions=20))
+        [line] = [one for one in harness.logs if "ranked" in one]
+        self.assertIn("quoted 45 of 60", line)
 
     def test_bars_failures_are_skipped_not_fatal(self):
         harness = self._harness()

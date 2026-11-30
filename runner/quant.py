@@ -219,13 +219,13 @@ def entries(
     """Open actions for the best-ranked names, up to the position cap.
 
     **`prices` must be live quotes, not the closes the ranking came
-    from.** The two are different by design: a 5-session return is a
-    property of settled daily bars, while the price a limit order is
-    derived from has to be the market now. Sizing and limit-pricing off
-    a close would place orders against yesterday's market -- the exact
-    failure that kept the signal book from ever filling, where limits
-    derived from a stale number "sit away from the market and simply not
-    fill".
+    from.** The two come from different feeds with different staleness:
+    the ranking reads the chart feed, an order reads Finnhub, and only
+    the quote is priced for execution. Sizing and limit-pricing off a
+    bar would place orders against the chart feed's idea of the market
+    -- the exact failure that kept the signal book from ever filling,
+    where limits derived from a stale number "sit away from the market
+    and simply not fill".
 
     A candidate with no live price is skipped rather than priced from
     its close. One missed name costs an opportunity; a book priced off
@@ -275,6 +275,27 @@ def entries(
     return actions
 
 
+def quote_targets(
+    bk: Book, candidates: Sequence[Candidate], cfg: Config
+) -> list[str]:
+    """Every symbol the session must quote: held names, then the shortlist.
+
+    Deduplicated and ordered, because the two sets overlap -- a held name
+    that is still falling is in both -- and the caller counts this to log
+    how many quotes were *attempted*.
+
+    That count is the point of having this as its own function.
+    `len(prices)` counts only the quotes that came back, so `quoted 73`
+    reads identically whether 73 or 80 were asked for, and a
+    rate-limited session shows up as a book that quietly opened fewer
+    positions than it chose rather than as an error. The denominator has
+    to come from here rather than being recomputed at the call site, or
+    the shortlist rule is written down in two places and they drift.
+    """
+    shortlist = [c.symbol for c in candidates[:cfg.max_positions * SHORTLIST_FACTOR]]
+    return list(dict.fromkeys([p.symbol for p in bk.positions] + shortlist))
+
+
 def decide_all(
     bk: Book,
     bars_by_symbol: Mapping[str, Sequence[Bar]],
@@ -285,9 +306,30 @@ def decide_all(
 ) -> tuple[list[Action], list[Candidate], dict[str, Decimal]]:
     """The session's actions, the ranking behind them, and the prices used.
 
-    `bars_by_symbol` carries the signal -- settled daily history -- and
-    `quote` carries the market. Only the ranking comes from the bars;
-    every order is priced from a live quote.
+    `bars_by_symbol` carries the signal and `quote` carries the market.
+    Only the ranking comes from the bars; every order is priced from a
+    live quote.
+
+    **The bars are not purely settled history.** During a session the
+    chart feed serves a populated, still-moving bar for the current day,
+    and `bars.parse_chart` keeps it, so the last point of the lookback
+    window is the price *now*. Measured 2026-11-25: AMD ranked at
+    -0.2933, which is its 10:22 quote over the 18 Nov close, not the
+    -0.2341 the settled close gives.
+
+    That is deliberate and it is what the backtest measured. With
+    `skip=0`, `research/backtest.py` ranks on `close(entry_day)` and
+    fills at that same close, so signal endpoint and entry price are one
+    number; live, both are the 10:20 quote. Truncating to settled bars
+    would rank on the previous close and buy a session later, which is a
+    convention nobody has measured.
+
+    The live-only hazard this leaves is worth naming, because the
+    backtest could not have found it: `close(t)` is a settled
+    consolidated close, while the quote is one venue's last trade. It
+    both selects a name and prices its order, so a bad tick is
+    self-confirming. The 15% stop is the only thing between that and a
+    fill.
 
     ## Why `quote` is a callable and not a mapping
 
@@ -308,10 +350,9 @@ def decide_all(
     prices for one session is a reconciliation problem nobody can win.
     """
     candidates = rank(bars_by_symbol, sector_of, cfg)
-    shortlist = [c.symbol for c in candidates[:cfg.max_positions * SHORTLIST_FACTOR]]
 
     prices: dict[str, Decimal] = {}
-    for symbol in dict.fromkeys([p.symbol for p in bk.positions] + shortlist):
+    for symbol in quote_targets(bk, candidates, cfg):
         price = quote(symbol)
         if price is not None and price > 0:
             prices[symbol] = price
