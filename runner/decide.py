@@ -30,7 +30,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 
-from runner.book import Book
+from runner.book import Book, Position
 from runner.config import Config
 from runner.signals import KNOWN_ASSESSMENTS, EntrySignal
 
@@ -136,6 +136,78 @@ def held_days(opened_at: str, today: datetime.date) -> int | None:
     return (today - opened).days
 
 
+def position_exits(
+    position: Position,
+    cfg: Config,
+    price: Decimal,
+    today: datetime.date | None = None,
+) -> Action | None:
+    """The three exits that need no entry signal, or None to carry on.
+
+    Until these existed the only ways out were a breached invalidation
+    level sitting 13-27% below entry and an `avoid` assessment that has
+    never once been returned in any observed run -- so a position was, in
+    practice, permanent. A strategy that buys a dip expecting reversion
+    and then does nothing when reversion arrives is not the strategy it
+    claims to be.
+
+    The stop is checked first: when a name gaps through both bands in one
+    session, getting out matters more than the reason recorded for it.
+
+    ## Why this is separate from `decide`
+
+    Every input here is either stored on the position at entry --
+    `invalidation_level`, `entry_price`, `opened_at` -- or a live price
+    from Finnhub. **None of them reads the signals service.** That is
+    what lets a session still exit when a held name's entry signal is
+    unreachable, instead of stopping the whole run and leaving every
+    other position unexamined.
+
+    It cost a real exit to learn that: the signals service aborted 3 of
+    12 sessions on one unresponsive held symbol (CDNS 18 Nov, IBM 25
+    Nov, MSFT 30 Nov 2026), and `run.py`'s own argument for skipping a
+    flaky *candidate* -- aborting costs every opportunity plus the
+    mark-to-market the kill switch runs on -- applies with more force to
+    a held one.
+
+    What genuinely needs the service is the `avoid` exit, which is in
+    `decide` rather than here because it is an assessment, not a
+    property of the position.
+    """
+    if position.invalidation_level is not None and price <= position.invalidation_level:
+        return Action(
+            position.symbol,
+            "close",
+            position.quantity,
+            sell_limit(price, cfg.limit_slippage),
+            "invalidation level breached",
+        )
+
+    if cfg.take_profit > 0:
+        target = take_profit_price(position.entry_price, cfg.take_profit)
+        if price >= target:
+            return Action(
+                position.symbol,
+                "close",
+                position.quantity,
+                sell_limit(price, cfg.limit_slippage),
+                f"take profit: {price} reached target {target}",
+            )
+
+    if cfg.max_hold_days > 0 and today is not None:
+        age = held_days(position.opened_at, today)
+        if age is not None and age >= cfg.max_hold_days:
+            return Action(
+                position.symbol,
+                "close",
+                position.quantity,
+                sell_limit(price, cfg.limit_slippage),
+                f"held {age} days, at the {cfg.max_hold_days}-day maximum",
+            )
+
+    return None
+
+
 def decide(
     signal: EntrySignal,
     bk: Book,
@@ -154,46 +226,12 @@ def decide(
     held_position = next((p for p in bk.positions if p.symbol == symbol), None)
     held = held_position is not None
 
-    # The three exits, all ahead of the assessment table. Until these
-    # existed the only ways out were a breached invalidation level sitting
-    # 13-27% below entry and an `avoid` assessment that has never once been
-    # returned in any observed run -- so a position was, in practice,
-    # permanent. A strategy that buys a dip expecting reversion and then
-    # does nothing when reversion arrives is not the strategy it claims to
-    # be.
-    #
-    # The stop is checked first: when a name gaps through both bands in one
-    # session, getting out matters more than the reason recorded for it.
-    if held and held_position.invalidation_level is not None and price <= held_position.invalidation_level:
-        return Action(
-            symbol,
-            "close",
-            held_position.quantity,
-            sell_limit(price, cfg.limit_slippage),
-            "invalidation level breached",
-        )
-
-    if held and cfg.take_profit > 0:
-        target = take_profit_price(held_position.entry_price, cfg.take_profit)
-        if price >= target:
-            return Action(
-                symbol,
-                "close",
-                held_position.quantity,
-                sell_limit(price, cfg.limit_slippage),
-                f"take profit: {price} reached target {target}",
-            )
-
-    if held and cfg.max_hold_days > 0 and today is not None:
-        age = held_days(held_position.opened_at, today)
-        if age is not None and age >= cfg.max_hold_days:
-            return Action(
-                symbol,
-                "close",
-                held_position.quantity,
-                sell_limit(price, cfg.limit_slippage),
-                f"held {age} days, at the {cfg.max_hold_days}-day maximum",
-            )
+    # The three exits, all ahead of the assessment table. See
+    # `position_exits` for why they are their own function.
+    if held:
+        exit_action = position_exits(held_position, cfg, price, today)
+        if exit_action is not None:
+            return exit_action
 
     if signal.assessment == "buy_now":
         if held:

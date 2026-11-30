@@ -359,6 +359,94 @@ class TestShortCircuits(RunTest):
         self.assertEqual(self.world.orders_placed, [])
 
 
+class TestUnreachableHeldSignal(RunTest):
+    """One unresponsive held name must not cost the whole session.
+
+    This used to `_stop` the run outright, which aborted 3 of 12 live
+    sessions (CDNS 18 Nov, IBM 25 Nov, MSFT 30 Nov 2026) and left every
+    *other* position unexamined -- including one whose stop was due. The
+    three price-and-date exits need nothing from the signals service, so
+    the session now degrades to exits-only instead.
+    """
+
+    def _entry_failing(self, broken: str):
+        def entry(symbol: str):
+            if symbol == broken:
+                raise OSError("HTTP 429 from finance-query.com")
+            return self.world.fetch_entry(symbol)
+
+        return entry
+
+    def test_a_held_name_with_no_signal_no_longer_aborts_the_session(self):
+        self.hold("MSFT", 10, Decimal("100"), uninvested=Decimal("5000"))
+        out = run.execute(
+            self.deps(entry=self._entry_failing("MSFT")), self.cfg(), TODAY
+        )
+
+        # Degraded, because a day the strategy could not fully act on must
+        # not report success -- but it ran.
+        self.assertEqual(out.status, "degraded")
+        self.assertLogged("exits only")
+
+    def test_another_position_still_exits_on_its_stop(self):
+        # ADBE breached its invalidation level. Before this change MSFT's
+        # 429 meant nobody looked at ADBE at all.
+        self.hold_many(
+            [("MSFT", 10, Decimal("100"), None),
+             ("ADBE", 8, Decimal("100"), Decimal("95"))],
+            uninvested=Decimal("1000"),
+        )
+        self.world.live_quotes["ADBE"] = Decimal("90")  # through the stop
+        self.world.live_quotes["MSFT"] = Decimal("100")
+
+        out = run.execute(self.deps(entry=self._entry_failing("MSFT")), self.cfg(), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertNotIn("ADBE", self.held_symbols_in_db())
+        self.assertIn("invalidation level breached", self.logged_detail("ADBE"))
+
+    def test_the_unreachable_name_itself_still_exits_on_its_stop(self):
+        # Its *own* exits need only the stored position and a live price,
+        # so being unreachable must not trap it either.
+        self.hold("MSFT", 10, Decimal("100"), uninvested=Decimal("1000"),
+                  invalidation=Decimal("95"))
+        self.world.live_quotes["MSFT"] = Decimal("90")
+
+        out = run.execute(self.deps(entry=self._entry_failing("MSFT")), self.cfg(), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertNotIn("MSFT", self.held_symbols_in_db())
+
+    def test_nothing_is_opened_on_an_exits_only_session(self):
+        # The entry table is exactly what an unreachable signal costs, so
+        # a candidate that would otherwise be bought must be left alone.
+        self.hold("MSFT", 10, Decimal("100"), uninvested=Decimal("8000"))
+        self.candidate("AAPL", "buy_now", Decimal("50"))
+        self.world.live_quotes["AAPL"] = Decimal("50")
+        self.world.live_quotes["MSFT"] = Decimal("100")
+
+        out = run.execute(self.deps(entry=self._entry_failing("MSFT")), self.cfg(), TODAY)
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual([o for o in self.world.sides_placed if o[1] == "BUY"], [])
+        self.assertNotIn("AAPL", self.held_symbols_in_db())
+
+    def test_a_held_name_with_neither_signal_nor_price_still_stops_the_run(self):
+        # Without a price the book cannot be marked to market, so the kill
+        # switch has no input. That is the one case that must still abort.
+        self.hold("MSFT", 10, Decimal("100"), uninvested=Decimal("1000"))
+        self.world.default_price = None
+
+        out = run.execute(
+            self.deps(entry=self._entry_failing("MSFT"), place_order=exploding),
+            self.cfg(),
+            TODAY,
+        )
+
+        self.assertEqual(out.status, "degraded")
+        self.assertEqual(self.world.orders_placed, [])
+
+
 class TestLivePreflight(RunTest):
     def test_wrong_account_halts_in_live_mode(self):
         self.world.accounts = ["DUR349510"]
@@ -1108,13 +1196,19 @@ class TestPriceSourcePrecedence(RunTest):
 
 
 class TestUnreachableEntrySignals(RunTest):
-    """A flaky candidate must not cost the whole day.
+    """A flaky symbol must not cost the whole day.
 
     This used to stop the run for any symbol. With ~20 names that was
     nearly free; over ~100 it is not, and the service does return the
     occasional 500 (measured on WBA, 2026-11-16). Aborting costs every
     opportunity plus the mark-to-market the kill switch runs on, so a
-    screened symbol is now skipped and only a *held* one is fatal.
+    screened symbol is skipped.
+
+    A *held* symbol used to be fatal on the reasoning that a position
+    whose assessment is unknown cannot be exited correctly. It can:
+    `decide.position_exits` reads only the stored position and a live
+    price. The day now degrades to exits-only -- see
+    `TestUnreachableHeldSignal`.
     """
 
     def test_a_screened_symbol_that_fails_is_skipped_not_fatal(self):
@@ -1128,10 +1222,14 @@ class TestUnreachableEntrySignals(RunTest):
         self.assertEqual(outcome.status, "ok")
         self.assertTrue(any("MSFT: skipped" in line for line in self.logs))
 
-    def test_a_held_symbol_that_fails_still_stops_the_run(self):
-        # Unchanged reasoning: a held symbol whose assessment is unknown
-        # cannot be exited correctly.
+    def test_a_held_symbol_that_fails_degrades_rather_than_stopping(self):
         self.hold("AAPL", 5, Decimal("300"), uninvested=Decimal("8500"))
+        # Finnhub is the only price source left for a blind held name:
+        # `/entry.current_price` came from the service that just failed,
+        # and IBKR returns no price fields during trading on this
+        # account. Realistic, because the three real aborts were
+        # finance-query.com failures with Finnhub healthy.
+        self.world.live_quotes["AAPL"] = Decimal("300")
 
         def entry(symbol):
             if symbol == "AAPL":
@@ -1141,6 +1239,11 @@ class TestUnreachableEntrySignals(RunTest):
         outcome = run.execute(self.deps(entry=entry), self.cfg(dry_run=True), TODAY)
         self.assertEqual(outcome.status, "degraded")
         self.assertIn("held AAPL", outcome.detail)
+        # The distinction that matters: it reached the end of the session
+        # rather than returning at the fetch loop, so the book was marked
+        # to market and every other position was examined.
+        self.assertLogged("equity")
+        self.assertIn("AAPL", self.held_symbols_in_db())  # no exit was due
 
 
 class TestBookRecordsActualFills(RunTest):
