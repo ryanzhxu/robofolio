@@ -148,6 +148,39 @@ IBKR serves the last close when the market is *shut* and withholds live
 quotes during it. That is the signature of having **no real-time
 subscription** — not a bug, and not fixed by code.
 
+**The quant ranking's last bar is the price now, not a settled close
+(2026-11-30).** The chart feed serves a populated, still-moving bar for
+the current session and `bars.parse_chart` keeps it. Measured: AMD's
+Mon-30 bar changed between two calls 90 seconds apart (close 433.89 →
+435.39, volume 13.61M → 13.72M). On Wed 25 AMD ranked at −0.2933, which
+is its 10:22 quote over the 18 Nov close; the settled close gives
+−0.2341.
+
+`tests/test_bars.py` asserted the opposite — a test named "the
+in-progress bar is dropped" whose comment read "the current session's
+bar returns nulls until it closes". True before the open, false during
+a session, and it read as an assurance that the ranking only ever sees
+settled data. Renamed to the narrow claim it actually proves, with a
+second test for the populated case.
+
+**This is correct and must not be "fixed".** It matches what the
+backtest measured: with `skip=0`, `research/backtest.py` sets
+`signal_end == entry_day`, ranks on `close(entry_day)` and fills at that
+same close, so signal endpoint and entry price are one number. Live,
+both are the 10:20 quote. Truncating to settled bars would rank on the
+previous close and buy a session later — an unmeasured convention, and
+an algorithm change dressed as a bugfix. The review on 2026-11-30 very
+nearly made exactly that change.
+
+What it *does* leave is a hazard the backtest could not have found:
+`close(t)` is a settled consolidated close, while the quote is one
+venue's last trade, and it both selects a name and prices its order. A
+bad tick is self-confirming, with only the 15% stop behind it. Nothing
+in this window was a bad tick — AMD's and TER's entry and exit prices
+all sit inside their days' real ranges — but the exposure is real and
+is the strongest remaining argument for watching the first live
+sessions closely.
+
 **Operational:**
 - IBKR runs nightly maintenance ~23:45–00:45 ET. The session goes
   unauthenticated and IBeam's soft re-auth fails throughout it, then
@@ -264,6 +297,38 @@ So the earliest flip is **Mon 30 Nov**. Positions opened Mon 23 mature
 around **Mon 7 Dec**, which is still after the window — see "What this
 window will NOT prove".
 
+### The window closed — what it showed (reviewed 2026-11-30)
+
+| session | ranked | quoted | actions | equity |
+|---|---|---|---|---|
+| Mon 23 | 338 | 60 | 20 buys | 100,000.00 |
+| Tue 24 | 339 | 65 | 0 | 100,910.36 |
+| Wed 25 | 338 | 72 | 1 stop + 1 buy | 100,104.96 |
+| Fri 27 | 341 | 72 | 0 | 102,982.43 |
+| Mon 30 | 341 | 73 | 0 | 103,458.58 |
+
+Every session `run ok`, Thu 26 correctly skipped, digests sent all five
+weekdays, halt flag clear, 426/435 bars each day. The account was
+re-verified **flat** on 2026-11-30 (`live_positions` → `{}`). Marking
+the book independently gave 103,490 against the logged 103,458 — 0.03%
+apart, so the kill switch is armed against a real number.
+
+**The +3.49% is not a result.** −829 realised (the AMD stop) and +4,319
+unrealised, and almost all of the unrealised is one bounce: the book
+bought into a violent flush on Mon 23–Wed 25 (AMD 530→370, TER 235→191,
+INTU 313→269) at prices near the intraday lows — TER at 192.33 against
+that day's 190.91 low, now +23.9% — and the tape recovered into Fri 27.
+n=1 on the most flattering possible week for a reversal book. The
+split-sample test still says expect zero.
+
+**The top 20 does rotate** — Tue 24 led with UNH/TER/CNC/ELV/INTU,
+Wed 25 with TER/AMD/KLAC/CELH/URBN, and the sector mix moved from
+insurance to semis/software. The 5-session lookback is not stuck. Read
+that alongside the bar-convention note in "Measured facts", though: part
+of the day-to-day movement comes from the window's endpoint being an
+intraday price, so the rotation is real but livelier than a
+settled-close ranking would be.
+
 ### What Fri 20 Nov did settle
 
 The one risk that could not be tested beforehand, because both
@@ -282,12 +347,23 @@ ssh ubuntu@192.18.155.102 'grep -E "^20|ranked|equity|run " ~/robofolio/runner.l
 - **`ranked` should stay near 339.** Below `MIN_RANKED` (50) the run does
   exits only and reports `degraded`. A sharp drop means the bars feed
   failed, not that the market changed.
-- **`quoted` should be 60**, which is `max_positions * SHORTLIST_FACTOR`.
-  Fewer means Finnhub returned `None` for some names — most likely rate
-  limiting, which is the one risk only a live session can show, because
-  both verification runs so far were outside market hours when Finnhub
-  is quiet. If it drops, lower `QUOTE_PER_MINUTE` or widen the stagger
-  past 20 minutes.
+- **`quoted N of M` should have `N == M`.** Corrected 2026-11-30: the
+  rule here used to read "`quoted` should be 60", which is only true on
+  a session that starts from an empty book. The quoted set is *held
+  names ∪ the 60-name shortlist*, so it drifts between 60 and 80 as
+  positions bounce out of the loser ranking — observed 60, 65, 72, 72,
+  73 across the window, every one of them healthy. The old rule could
+  not fire, and a genuine shortfall of 7 would have looked like a
+  perfectly good day.
+
+  The line logged successes only, with no denominator, so `quoted 73`
+  read identically whether 73 or 80 were asked for. It now logs both.
+  `N < M` means Finnhub returned `None` for some names — most likely
+  rate limiting, which is the one risk only a live session can show. If
+  it happens, lower `QUOTE_PER_MINUTE` (currently 50) or widen the
+  stagger past 20 minutes. Note the budget is tighter than the old rule
+  implied: a full book with no shortlist overlap needs 80 quotes, not
+  60.
 - **The top 20 should move day to day.** If it barely changes, a 5-session
   lookback is not doing what it is supposed to and the configuration is
   wrong rather than merely unprofitable.
@@ -295,6 +371,20 @@ ssh ubuntu@192.18.155.102 'grep -E "^20|ranked|equity|run " ~/robofolio/runner.l
   switch is armed against a real number rather than a stale one.
 
 ### What this window will NOT prove
+
+**Superseded 2026-11-30 — an exit did run.** The reasoning below was
+right about the *scheduled* exit and wrong about the exit path as a
+whole.
+
+AMD stopped out on Wed 25 Nov at 373.94 against a 388.29 floor (15% of
+a 456.81 entry), on a real price — AMD gapped to a 382.89 open and
+traded a 370.40 low that day. So `sell_limit` → place → book close →
+cash release have all executed under this strategy, in dry-run. What
+remains unexercised is only the `held_days >= quant_hold_days` trigger,
+which is arithmetic over `opened_at`. The "wait to see an exit first"
+argument is therefore much weaker than it reads below.
+
+The original reasoning, kept because the distinction still matters:
 
 The holding period is 10 sessions, so a position opened 20 Nov matures
 around **4 Dec**. Four dry-run sessions show entries and no scheduled

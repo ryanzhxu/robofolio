@@ -330,6 +330,64 @@ class TestDecideAll(unittest.TestCase):
         quant.decide_all(bk, bars, labels, cfg(max_positions=5), TODAY, quote)
         self.assertIn("S00", asked)
 
+    def test_the_quote_target_count_is_the_denominator_for_the_log(self):
+        # `quoted N` on its own counts successes, so 73-of-73 and
+        # 73-of-80 read identically and a rate-limited session looks
+        # like a smaller book rather than an error. The caller logs
+        # `quoted N of M`, and M comes from here so the shortlist rule
+        # is not written down twice.
+        bars, labels = {}, {}
+        for index in range(100):
+            symbol = f"S{index:03d}"
+            bars[symbol] = series(["100"] * 5 + [str(100 - index % 50)])
+            labels[symbol] = "software-it"
+        # Two held names, deliberately the ones that fell least so they
+        # sit outside the shortlist and have to be added to it.
+        bk = Book(Decimal("50000"),
+                  (Position("S000", 10, Decimal("100"), None, "2026-11-01"),
+                   Position("S050", 10, Decimal("100"), None, "2026-11-01")))
+        asked: list[str] = []
+
+        def quote(symbol: str):
+            asked.append(symbol)
+            # Every third name comes back empty, as a rate-limited
+            # quote does.
+            return None if len(asked) % 3 == 0 else Decimal("100")
+
+        _actions, candidates, prices = quant.decide_all(
+            bk, bars, labels, cfg(max_positions=20), TODAY, quote
+        )
+        targets = quant.quote_targets(bk, candidates, cfg(max_positions=20))
+        self.assertEqual(len(targets), len(asked))
+        self.assertLess(len(prices), len(targets))
+        self.assertIn("S000", targets)
+        self.assertIn("S050", targets)
+
+    def test_quote_targets_counts_a_held_shortlisted_name_once(self):
+        # The sets overlap: a held name that is still falling appears in
+        # both. Counting it twice would make M exceed the calls actually
+        # made and invent a dropped quote every session.
+        bars, labels = {}, {}
+        for index in range(30):
+            symbol = f"S{index:02d}"
+            bars[symbol] = series(["100"] * 5 + [str(100 - index)])
+            labels[symbol] = "retail"
+        # S29 fell the most, so it heads the ranking and is also held.
+        bk = Book(Decimal("50000"),
+                  (Position("S29", 10, Decimal("100"), None, "2026-11-01"),))
+        asked: list[str] = []
+
+        def quote(symbol: str):
+            asked.append(symbol)
+            return Decimal("100")
+
+        _actions, candidates, _prices = quant.decide_all(
+            bk, bars, labels, cfg(max_positions=5), TODAY, quote
+        )
+        targets = quant.quote_targets(bk, candidates, cfg(max_positions=5))
+        self.assertEqual(len(targets), len(set(targets)))
+        self.assertEqual(len(targets), len(asked))
+
     def test_no_candidates_still_returns_exits(self):
         bk = Book(Decimal("50000"),
                   (Position("GONE", 10, Decimal("100"), None, "2026-11-01"),))

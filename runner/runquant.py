@@ -198,8 +198,14 @@ def _execute(deps: run.Deps, cfg: Config, today: datetime.date) -> run.RunOutcom
     actions, candidates, prices = quant.decide_all(
         bk, bars_by_symbol, labels, cfg, today, deps.live_quote
     )
+    # `of M` matters more than it looks: M is held names plus the
+    # shortlist, so it moves between 60 and 80 as positions bounce out of
+    # the loser ranking. A bare `quoted N` therefore has no fixed healthy
+    # value to compare against, and a rate-limited session -- the one
+    # failure here that is silent -- is invisible without the denominator.
+    attempted = len(quant.quote_targets(bk, candidates, cfg))
     deps.log(f"ranked {len(candidates)} candidates; "
-             f"quoted {len(prices)}; {len(actions)} actions")
+             f"quoted {len(prices)} of {attempted}; {len(actions)} actions")
     for candidate in candidates[:cfg.max_positions]:
         deps.log(f"  {candidate.symbol}: {candidate.raw_return:+.4f} raw, "
                  f"{candidate.score:+.4f} vs {candidate.sector}")
