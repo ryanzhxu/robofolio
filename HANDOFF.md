@@ -547,8 +547,50 @@ filer can miss it. Merging several quarters would fix it.
 **The kill switch and `_flatten` have never executed live.** Both are
 unit-tested; neither has fired in anger.
 
-**Per-run NAV logging** from the design was never implemented. Now that
-real orders flow, it is the only independent cross-check on the book.
+**Per-run NAV logging** from the design was never implemented, and
+README.md's claim that it is remains wrong. The `runs` table added
+2026-11-30 covers the strategy's own equity series but not the
+*account* NAV, which is still the one independent cross-check on the
+book.
+
+### Execution metrics (added 2026-11-30)
+
+Two additive tables, created by `init_schema` on every run, so a live
+database picks them up with no migration. **Nothing in a decision
+reads either one** — they are recording only, and any tuning they
+inform is a human reading a number and setting an env var.
+
+`fills`, one row per order: `quoted_price`, `limit_price`, `fill_price`,
+`fill_source`, `quantity`, `commission`, and on closes `entry_price` and
+`realized_pnl`.
+
+`runs`, one row per session keyed by `run_date`: `status`,
+`actions_taken`, `detail`, `equity`, `high_water_mark`, `uninvested`,
+`positions`. Written in two halves that upsert, because the mark and the
+outcome are known at different moments and a skipped day never computes
+equity but must still leave a row — otherwise a deliberate no-op is
+indistinguishable from a run that never happened.
+
+Three things to know before reading these tables:
+
+- **`fill_source` first, always.** `limit_fallback` means the broker
+  reported no execution and the limit was recorded instead. A limit is
+  a worst case, not a price paid; counting those rows as fills is the
+  mistake that cost $31.75 on the first live day. `simulated` means
+  dry-run.
+- **`equity` is the pre-trade mark**, taken at step 7 at the same
+  instant the kill switch reads it. So the series is comparable day to
+  day at a fixed point in the session. `uninvested` and `positions` are
+  from that same instant, not the end of the run.
+- **`realized_pnl` is `(exit - entry) * qty - exit commission`.** The
+  entry-side commission was already expensed against cash when the
+  position opened; charging it again here would double-count it.
+
+Why they exist: every performance number in this project had to be
+reconstructed by hand from cash plus marks, because the quote, limit and
+fill were only ever text in `runner.log`, the commission was applied to
+cash and forgotten, and a closed position's row is *deleted* — which is
+where realised P&L went. The run already held all of it.
 
 **No auto-deploy.** `git push` and "the box is running that code" are
 unrelated events, and this already caused a scheduled run to use stale

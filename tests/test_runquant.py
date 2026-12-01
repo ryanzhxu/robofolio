@@ -208,6 +208,32 @@ class TestDryRun(HarnessCase):
         self.assertEqual([o for o in harness.orders if o[1] == "BUY"], [])
         self.assertTrue(killswitch.is_halted(harness.conn))
 
+    def test_the_quant_book_records_its_fills_and_its_run_row(self):
+        # The quant book shares `_place_actions`, so this lands for free --
+        # but it is the book that flips live first and opens 20 positions
+        # in a single session, so "for free" is worth asserting.
+        harness = self._harness()
+        self._run(harness, cfg(max_positions=20))
+
+        rows = harness.conn.execute(
+            "SELECT side, quoted_price, limit_price, fill_price, fill_source,"
+            " quantity FROM fills"
+        ).fetchall()
+        self.assertEqual(len(rows), 20)
+        for side, quoted, limit, fill, source, quantity in rows:
+            self.assertEqual((side, source), ("BUY", "simulated"))
+            self.assertEqual(Decimal(quoted), Decimal("100"))
+            self.assertEqual(Decimal(limit), Decimal(fill))
+            self.assertGreater(quantity, 0)
+
+        [(status, actions, equity, positions)] = harness.conn.execute(
+            "SELECT status, actions_taken, equity, positions FROM runs"
+        ).fetchall()
+        self.assertEqual((status, actions), ("ok", 20))
+        # The harness allocates 40,000, not the box's 100,000.
+        self.assertEqual(Decimal(equity), Decimal("40000"))
+        self.assertEqual(positions, 0)  # pre-trade mark, as on the signal book
+
     def test_the_session_line_reports_quotes_as_n_of_m(self):
         # Nothing asserted this format before, which is how the log and
         # HANDOFF's "quoted should be 60" check drifted apart unnoticed
