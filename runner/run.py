@@ -61,6 +61,7 @@ import os
 import sqlite3
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Callable
@@ -218,12 +219,14 @@ def execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     run, which by construction has placed no order -- every order lives
     inside `_place_actions`, which handles its own failures."""
     try:
-        return _execute(deps, cfg, today)
+        outcome = _execute(deps, cfg, today)
     except Exception as exc:
         detail = f"unhandled error: {exc!r}"
         deps.log(f"run ended without completing: {detail}")
         _record(deps, today, _RUN_SCOPE, "", "error", detail)
-        return RunOutcome("degraded", 0, detail)
+        outcome = RunOutcome("degraded", 0, detail)
+    _record_run_outcome(deps, today, outcome)
+    return outcome
 
 
 def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
@@ -391,6 +394,15 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
             f"strategy equity could not be determined, refusing to trade: {exc!r}",
         )
     deps.log(f"equity {equity}, high-water mark {high_water_mark}")
+    _safely(
+        deps,
+        "recording the run's mark",
+        lambda: store.log_run_mark(
+            deps.conn, today.isoformat(), equity, high_water_mark,
+            bk.uninvested, len(bk.positions),
+        ),
+        None,
+    )
 
     if breached:
         reason = (
@@ -429,7 +441,9 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     labels = {symbol: signal.assessment for symbol, signal in entries.items()}
     for symbol in blind_held:
         labels.setdefault(symbol, "signal unreachable")
-    return _place_actions(deps, cfg, bk, stops, labels, actions, today, signal_health)
+    return _place_actions(
+        deps, cfg, bk, stops, labels, actions, today, signal_health, prices
+    )
 
 
 def _signal_health(screened: list[str], assessments: list[str]) -> str | None:
@@ -667,6 +681,7 @@ def _place_actions(
     actions: list[decide.Action],
     today: datetime.date,
     signal_health: str | None,
+    quotes: Mapping[str, Decimal] = {},
 ) -> RunOutcome:
     """Place or simulate every action, then persist the resulting book.
 
@@ -709,6 +724,10 @@ def _place_actions(
         ref = order_ref(today, action.symbol, side)
 
         if cfg.dry_run:
+            _record_fill(
+                deps, today, action, side, ref, quotes.get(action.symbol),
+                action.limit_price, "simulated", action.quantity, Decimal(0), bk,
+            )
             bk = _apply_fill(bk, action, action.quantity, stops.get(action.symbol), opened_at)
             taken += 1
             detail = f"simulated {side} {action.quantity} @ {action.limit_price} (ref {ref})"
@@ -749,7 +768,8 @@ def _place_actions(
 
     if submitted:
         bk = _confirm_fills(
-            deps, bk, stops, submitted, held_before, provisional, opened_at, today
+            deps, bk, stops, submitted, held_before, provisional, opened_at, today,
+            quotes,
         )
 
     # "Maximum 5 concurrent positions" is a design constraint, and the
@@ -810,6 +830,7 @@ def _confirm_fills(
     provisional: dict[str, int],
     opened_at: str,
     today: datetime.date,
+    quotes: Mapping[str, Decimal] = {},
 ) -> Book:
     """Apply live fills to the book, with the broker as the authority.
 
@@ -846,6 +867,15 @@ def _confirm_fills(
                 f"{action.symbol}: filled {fill.quantity} @ {fill.price} "
                 f"(limit was {action.limit_price}, commission {fill.commission})"
             )
+        _record_fill(
+            deps, today, action, side, order_ref(today, action.symbol, side),
+            quotes.get(action.symbol), action.limit_price,
+            "limit_fallback" if fill is None else "broker",
+            quantity,
+            commission,
+            bk,
+            fill_price=action.limit_price if price is None else price,
+        )
         try:
             bk = _apply_fill(
                 bk,
@@ -1085,6 +1115,51 @@ def _record(
         deps.log(f"could not write a decision row for {symbol}: {exc!r}")
 
 
+def _record_fill(
+    deps: Deps,
+    today: datetime.date,
+    action: decide.Action,
+    side: str,
+    ref: str,
+    quote: Decimal | None,
+    limit_price: Decimal | None,
+    fill_source: str,
+    quantity: int,
+    commission: Decimal,
+    bk: Book,
+    fill_price: Decimal | None = None,
+) -> None:
+    """Persist one order's quote, limit and fill. Never changes the run.
+
+    Wrapped in `_safely` for the same reason `_ping` is: this is
+    observation, and a failed write must not cost an order or a book.
+
+    `bk` must be the book *before* the fill is applied, because a close
+    reads its entry price from the position this fill is about to remove.
+    Realised P&L is `(exit - entry) * quantity - exit commission`; the
+    entry-side commission was already expensed against cash when the
+    position opened, so charging it again here would double-count it.
+    """
+    price = action.limit_price if fill_price is None else fill_price
+    entry_price = None
+    realized = None
+    if action.kind == "close":
+        position = next((p for p in bk.positions if p.symbol == action.symbol), None)
+        if position is not None and price is not None:
+            entry_price = position.entry_price
+            realized = (price - position.entry_price) * quantity - commission
+    _safely(
+        deps,
+        f"recording the fill for {action.symbol}",
+        lambda: store.log_fill(
+            deps.conn, today.isoformat(), action.symbol, side, ref,
+            quote, limit_price, price, fill_source, quantity, commission,
+            entry_price, realized,
+        ),
+        None,
+    )
+
+
 def _stop(
     deps: Deps,
     today: datetime.date,
@@ -1190,3 +1265,24 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+
+
+def _record_run_outcome(deps: Deps, today: datetime.date, outcome: RunOutcome) -> None:
+    """Persist the session's outcome. Observation only; never raises.
+
+    Called from the single top-level exit so every path leaves a row --
+    including a day that skipped as a non-trading day, which never
+    computes equity. Without that row a deliberate no-op day is
+    indistinguishable from a run that never happened, which is precisely
+    the distinction the healthcheck exists to make and the one the
+    equity series needs in order to have no gaps.
+    """
+    _safely(
+        deps,
+        "recording the run's outcome",
+        lambda: store.log_run_outcome(
+            deps.conn, today.isoformat(), outcome.status,
+            outcome.actions_taken, outcome.detail,
+        ),
+        None,
+    )

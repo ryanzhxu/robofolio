@@ -148,6 +148,15 @@ def _mark_and_check(deps: run.Deps, cfg: Config, bk: book.Book,
                          f"cannot mark the book to market, no price for {exc}")
     mark = killswitch.update_high_water_mark(deps.conn, equity)
     deps.log(f"equity {equity}, high-water mark {mark}")
+    run._safely(
+        deps,
+        "recording the run's mark",
+        lambda: store.log_run_mark(
+            deps.conn, today.isoformat(), equity, mark,
+            bk.uninvested, len(bk.positions),
+        ),
+        None,
+    )
     if killswitch.should_halt(equity, mark, cfg.drawdown_limit):
         reason = (f"drawdown {killswitch.drawdown(equity, mark):.4f} reached the "
                   f"{cfg.drawdown_limit} limit (equity {equity}, mark {mark})")
@@ -159,9 +168,11 @@ def _mark_and_check(deps: run.Deps, cfg: Config, bk: book.Book,
 def execute(deps: run.Deps, cfg: Config, today: datetime.date) -> run.RunOutcome:
     """One session. Never raises; every failure is a RunOutcome."""
     try:
-        return _execute(deps, cfg, today)
+        outcome = _execute(deps, cfg, today)
     except Exception as exc:
-        return run._stop(deps, today, "degraded", f"unhandled error: {exc!r}")
+        outcome = run._stop(deps, today, "degraded", f"unhandled error: {exc!r}")
+    run._record_run_outcome(deps, today, outcome)
+    return outcome
 
 
 def _execute(deps: run.Deps, cfg: Config, today: datetime.date) -> run.RunOutcome:
@@ -229,7 +240,9 @@ def _execute(deps: run.Deps, cfg: Config, today: datetime.date) -> run.RunOutcom
     }
     labels_for_log = {action.symbol: action.reason[:60] for action in actions}
     health = f"only {len(candidates)} ranked candidates" if thin else None
-    return run._place_actions(deps, cfg, bk, stops, labels_for_log, actions, today, health)
+    return run._place_actions(
+        deps, cfg, bk, stops, labels_for_log, actions, today, health, prices
+    )
 
 
 def _wire(conn: sqlite3.Connection, cfg: Config) -> run.Deps:

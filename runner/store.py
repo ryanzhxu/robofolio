@@ -23,6 +23,7 @@ by calling a lower-level helper.
 
 import sqlite3
 from collections.abc import Iterable, Sequence
+from typing import Any
 
 # The state key holding the strategy's uninvested cash. It lives here
 # rather than in run.py because `save_book` is the only writer of it and
@@ -63,6 +64,54 @@ def init_schema(conn: sqlite3.Connection) -> None:
             assessment TEXT,
             action TEXT,
             detail TEXT,
+            created_at TEXT
+        )
+        """
+    )
+    # Execution metrics. Added 2026-11-30, additively: `CREATE TABLE IF NOT
+    # EXISTS` runs on every invocation, so a live database picks these up on
+    # its next run without a migration step.
+    #
+    # Nothing in a decision reads either table. They exist because the run
+    # already holds these numbers and then threw them away: the quote, the
+    # limit and the fill were only ever text in `runner.log`, the commission
+    # was applied to cash and forgotten, and a closed position's row is
+    # *deleted*, which is where realised P&L went to die. Every performance
+    # figure had to be reconstructed by hand from cash plus marks.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fills (
+            id INTEGER PRIMARY KEY,
+            run_date TEXT,
+            symbol TEXT,
+            side TEXT,              -- BUY | SELL
+            ref TEXT,
+            quoted_price TEXT,      -- the decision quote the limit came from
+            limit_price TEXT,       -- what was sent
+            fill_price TEXT,        -- what came back
+            fill_source TEXT,       -- broker | limit_fallback | simulated
+            quantity INTEGER,
+            commission TEXT,
+            entry_price TEXT,       -- closes only, so the trade survives the
+            realized_pnl TEXT,      -- position row being deleted
+            created_at TEXT
+        )
+        """
+    )
+    # One row per session, keyed by run_date so the two halves can be
+    # written independently: the mark when equity is computed, the outcome
+    # when the run returns. A skipped day gets the outcome half only.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS runs (
+            run_date TEXT PRIMARY KEY,
+            status TEXT,
+            actions_taken INTEGER,
+            detail TEXT,
+            equity TEXT,
+            high_water_mark TEXT,
+            uninvested TEXT,
+            positions INTEGER,
             created_at TEXT
         )
         """
@@ -116,6 +165,113 @@ def log_decision(
         (run_date, symbol, assessment, action, detail),
     )
     conn.commit()
+
+
+def log_fill(
+    conn: sqlite3.Connection,
+    run_date: str,
+    symbol: str,
+    side: str,
+    ref: str,
+    quoted_price: Any,
+    limit_price: Any,
+    fill_price: Any,
+    fill_source: str,
+    quantity: int,
+    commission: Any,
+    entry_price: Any = None,
+    realized_pnl: Any = None,
+) -> None:
+    """Record one order's quote, limit and fill.
+
+    Decimals are stored as TEXT, the same choice the rest of this schema
+    makes: a float would reintroduce the rounding the book is careful to
+    avoid, and these rows exist to be compared against each other at
+    basis-point scale.
+
+    `fill_source` is the column that makes the table trustworthy.
+    `limit_fallback` means the broker reported no execution and the book
+    recorded the limit instead -- a worst case, not a price paid -- which
+    is exactly the drift that cost $31.75 on the first live day. Without
+    the flag those rows would be indistinguishable from real fills and
+    would bias any measurement of what the offset actually costs.
+    """
+    conn.execute(
+        """
+        INSERT INTO fills (
+            run_date, symbol, side, ref, quoted_price, limit_price,
+            fill_price, fill_source, quantity, commission, entry_price,
+            realized_pnl, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        """,
+        (
+            run_date, symbol, side, ref,
+            _text(quoted_price), _text(limit_price), _text(fill_price),
+            fill_source, quantity, _text(commission),
+            _text(entry_price), _text(realized_pnl),
+        ),
+    )
+    conn.commit()
+
+
+def log_run_mark(
+    conn: sqlite3.Connection,
+    run_date: str,
+    equity: Any,
+    high_water_mark: Any,
+    uninvested: Any,
+    positions: int,
+) -> None:
+    """The measurement half of a session's row, written when equity is known."""
+    conn.execute(
+        """
+        INSERT INTO runs (run_date, equity, high_water_mark, uninvested,
+                          positions, created_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(run_date) DO UPDATE SET
+            equity=excluded.equity,
+            high_water_mark=excluded.high_water_mark,
+            uninvested=excluded.uninvested,
+            positions=excluded.positions
+        """,
+        (run_date, _text(equity), _text(high_water_mark), _text(uninvested), positions),
+    )
+    conn.commit()
+
+
+def log_run_outcome(
+    conn: sqlite3.Connection,
+    run_date: str,
+    status: str,
+    actions_taken: int,
+    detail: str,
+) -> None:
+    """The outcome half, written when the run returns.
+
+    Separate from `log_run_mark` and upserting on `run_date` because the
+    two are known at different moments and not every session reaches both.
+    A day that skips as a non-trading day never computes equity; it still
+    has to leave a row, or the series silently omits the days nothing
+    happened and a gap becomes indistinguishable from a missed run.
+    """
+    conn.execute(
+        """
+        INSERT INTO runs (run_date, status, actions_taken, detail, created_at)
+        VALUES (?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(run_date) DO UPDATE SET
+            status=excluded.status,
+            actions_taken=excluded.actions_taken,
+            detail=excluded.detail
+        """,
+        (run_date, status, actions_taken, detail),
+    )
+    conn.commit()
+
+
+def _text(value: Any) -> str | None:
+    """A Decimal as TEXT, preserving None rather than writing "None"."""
+    return None if value is None else str(value)
 
 
 def load_positions(conn: sqlite3.Connection) -> tuple[tuple, ...]:

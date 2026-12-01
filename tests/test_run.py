@@ -1264,6 +1264,128 @@ class TestUnreachableEntrySignals(RunTest):
         self.assertIn("AAPL", self.held_symbols_in_db())  # no exit was due
 
 
+class TestExecutionMetrics(RunTest):
+    """Every order's quote, limit and fill is kept, and every session leaves a row.
+
+    These numbers were all in hand already and then discarded: the quote,
+    the limit and the fill existed only as text in `runner.log`, the
+    commission was applied to cash and forgotten, and a closed position's
+    row is deleted outright, which is where realised P&L went. The
+    consequence was that no performance figure could be read from the
+    database -- every one had to be reconstructed from cash plus marks.
+    """
+
+    def _execution(self, ref, symbol, qty, price, side="BUY", commission="1.00"):
+        return broker.Trade(
+            symbol=symbol, side=side, quantity=Decimal(qty), price=Decimal(price),
+            time="20261116-15:05:37", exchange="BATS",
+            commission=Decimal(commission), order_ref=ref,
+        )
+
+    def _fills(self):
+        return self.conn.execute(
+            "SELECT symbol, side, quoted_price, limit_price, fill_price,"
+            " fill_source, quantity, commission, entry_price, realized_pnl"
+            " FROM fills ORDER BY id"
+        ).fetchall()
+
+    def _runs(self):
+        return self.conn.execute(
+            "SELECT run_date, status, actions_taken, equity, positions FROM runs"
+        ).fetchall()
+
+    def test_a_simulated_buy_records_the_quote_the_limit_and_its_source(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.live_quotes["AAPL"] = Decimal("100")
+        run.execute(self.deps(), self.cfg(limit_slippage=Decimal("0.002")), TODAY)
+
+        [row] = self._fills()
+        symbol, side, quoted, limit, fill, source, qty, _comm, _entry, _pnl = row
+        self.assertEqual((symbol, side, source), ("AAPL", "BUY", "simulated"))
+        self.assertEqual(Decimal(quoted), Decimal("100"))
+        self.assertEqual(Decimal(limit), Decimal("100.200"))  # quote * 1.002
+        # A dry run has no broker, so the limit is the only price there is.
+        self.assertEqual(Decimal(fill), Decimal("100.200"))
+        # 2000 per position // a 100.20 limit, not // the 100 quote.
+        self.assertEqual(qty, 19)
+
+    def test_a_broker_fill_is_recorded_as_such_with_the_real_price(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.live_quotes["AAPL"] = Decimal("100")
+        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        self.world.executions = [self._execution(ref, "AAPL", "20", "99.00")]
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        [row] = self._fills()
+        _sym, _side, quoted, limit, fill, source, _qty, comm, _entry, _pnl = row
+        self.assertEqual(source, "broker")
+        self.assertEqual(Decimal(quoted), Decimal("100"))
+        self.assertEqual(Decimal(fill), Decimal("99.00"))
+        self.assertEqual(Decimal(comm), Decimal("1.00"))
+        # The whole point: the fill beat the limit, which is the thing the
+        # offset question turns on.
+        self.assertLess(Decimal(fill), Decimal(limit))
+
+    def test_a_missing_execution_is_flagged_not_passed_off_as_a_fill(self):
+        # No execution reported, so the book falls back to the limit. That
+        # row must not look like a real fill -- it is a worst case, and
+        # counting it as a price paid is what cost $31.75 on day one.
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.live_quotes["AAPL"] = Decimal("100")
+        self.world.executions = []
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        [row] = self._fills()
+        self.assertEqual(row[5], "limit_fallback")
+
+    def test_a_close_records_its_entry_price_and_realised_pnl(self):
+        # The position row is deleted on close, so these two columns are
+        # the only surviving record of what the trade made.
+        self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"),
+                  invalidation=Decimal("95"))
+        self.world.live_quotes["AAPL"] = Decimal("90")  # through the stop
+        self.world.positions = {"AAPL": 10}
+        ref = run.order_ref(TODAY, "AAPL", "SELL")
+        self.world.executions = [
+            self._execution(ref, "AAPL", "10", "90.00", side="SELL")
+        ]
+
+        run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        [row] = self._fills()
+        self.assertEqual(row[1], "SELL")
+        self.assertEqual(Decimal(row[8]), Decimal("100"))          # entry_price
+        # (90 - 100) * 10 - 1.00 commission
+        self.assertEqual(Decimal(row[9]), Decimal("-101.00"))
+        self.assertEqual(store.load_positions(self.conn), ())
+
+    def test_every_session_leaves_exactly_one_run_row(self):
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.live_quotes["AAPL"] = Decimal("100")
+        run.execute(self.deps(), self.cfg(), TODAY)
+
+        [(run_date, status, actions, equity, positions)] = self._runs()
+        self.assertEqual(run_date, TODAY.isoformat())
+        self.assertEqual(status, "ok")
+        self.assertEqual(actions, 1)
+        self.assertEqual(Decimal(equity), Decimal("10000"))
+        # Pre-trade: the mark is taken at step 7, the same instant the kill
+        # switch reads it, so the series is comparable day to day at a
+        # fixed point in the session rather than mid-way through trading.
+        self.assertEqual(positions, 0)
+
+    def test_a_skipped_day_still_leaves_a_row(self):
+        # Otherwise a day the strategy deliberately did nothing is
+        # indistinguishable from a run that never happened.
+        run.execute(self.deps(), self.cfg(), SATURDAY)
+
+        [(run_date, status, actions, equity, _positions)] = self._runs()
+        self.assertEqual((run_date, status, actions), (SATURDAY.isoformat(), "skipped", 0))
+        self.assertIsNone(equity)  # never computed, so not invented
+
+
 class TestBookRecordsActualFills(RunTest):
     """The broker is the authority on price and commission, not just quantity.
 
