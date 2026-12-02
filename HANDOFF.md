@@ -181,6 +181,48 @@ all sit inside their days' real ranges — but the exposure is real and
 is the strongest remaining argument for watching the first live
 sessions closely.
 
+**`secdef/search` returns the wrong contract first, and its order is not
+stable (2026-12-01).** `_search_conid` took `body[0]`, so the live order
+path resolved a ticker to whatever IBKR listed first. Audited across all
+435 universe symbols: **37 resolved to the wrong contract.** Every one a
+mega-cap whose ticker collides with a futures root —
+
+    MCD -> EMicro CAD USD      PEP -> 1k Pepe Perp futures
+    T   -> Wheat               C   -> Cocoa
+    CL  -> Light Sweet Crude   MET -> Micro Ether
+    ES  -> E-mini S&P 500      MMC -> Micro E-mini MidCap 400
+    BA  -> Barley (ASX)        GE  -> Euro-Dollar
+
+It had already fired: **`ZS` resolved to Soybean Futures on 2026-11-16**
+and the order was rejected, logged as "unexpected response from order
+endpoint" — which read like a transport glitch for two weeks. Nothing
+worse happened because it failed closed.
+
+Order is also not stable. `MCD` returned the CME contract first in one
+audit and its NYSE listing an hour later, same request. **Position
+carries no information**; the contract must be identified by what it is.
+
+**Currency is the discriminator, and the exchange code is not.** The
+first fix used an allowlist of exchange codes including `VALUE`, because
+that is where the US listings of AES, DFS, K, X and WBD appear. It would
+have resolved `MMC` to a **GBP-denominated UK company** — MANAGEMENT
+CONSULTING GROUP — on a venue the allowlist called American. Measured:
+
+    AES  VALUE -> USD     DFS  VALUE -> USD     MMC  VALUE -> GBP
+    AAPL NASDAQ USD / MEXI MXN / TSE CAD / EBS CHF
+
+`secdef/search` carries no currency, so resolution is now two calls:
+search for `STK` sections, then one batched `trsrv/secdef` to take the
+first `assetClass STK` with `currency USD`. After the fix: **432 of 435
+resolve, 0 errors.** `MMC`, `BK` and `EQR` resolve to None and are
+skipped — IBKR's symbol search does not surface their US listings at
+all, and skipping a name is the correct failure. Validated with
+`/orders/whatif`: MCD, T, PEP and AAPL all accepted as USD equity
+orders.
+
+**Re-run that audit after any universe change.** It is the acceptance
+criterion README.md's gate item was asking for.
+
 **Operational:**
 - IBKR runs nightly maintenance ~23:45–00:45 ET. The session goes
   unauthenticated and IBeam's soft re-auth fails throughout it, then

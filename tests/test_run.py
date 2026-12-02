@@ -7,10 +7,12 @@ the broker -- and asserts on what the run actually did to it and to SQLite,
 not on how many times a mock was called.
 """
 
+import ast
 import contextlib
 import datetime
 import io
 import os
+import pathlib
 import tempfile
 import types
 import unittest
@@ -1606,3 +1608,45 @@ class TestNeverConcludeZeroFillOnAnOpen(RunTest):
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
         self.assertIn("AAPL", self.held_symbols_in_db())
         self.assertLess(self.uninvested_in_db(), Decimal("10000"))
+
+
+class TestNothingIsDefinedAfterTheMainGuard(unittest.TestCase):
+    """`if __name__ == "__main__"` must be the last statement in an entry point.
+
+    Run as a script, Python executes top to bottom and the guard *calls
+    main()* the moment it is reached -- so anything defined below it does
+    not exist yet when main runs. Imported, the whole module executes
+    first and the name resolves fine.
+
+    So the unit suite cannot see this: it imports. Measured in production
+    on 2026-12-01, when a helper appended below the guard took the live
+    signal run down with
+    `NameError("name '_record_run_outcome' is not defined")` while 499
+    tests passed. That is the third import-versus-execute defect in this
+    project, after the `Deps.bars` annotation and `place_limit_order`
+    sending its price as a string -- in every case the suite was blind
+    because of *how* it loads the code rather than what it asserts.
+
+    This checks the shape of the file instead of its behaviour, which is
+    the only thing a hermetic test can do here.
+    """
+
+    def test_the_guard_is_the_last_statement_in_every_entry_point(self):
+        for module in ("runner/run.py", "runner/runquant.py"):
+            with self.subTest(module=module):
+                source = pathlib.Path(module).read_text()
+                tree = ast.parse(source)
+                guards = [
+                    index
+                    for index, node in enumerate(tree.body)
+                    if isinstance(node, ast.If)
+                    and ast.dump(node.test).find("__main__") != -1
+                ]
+                self.assertEqual(len(guards), 1, f"{module}: expected one __main__ guard")
+                trailing = tree.body[guards[0] + 1:]
+                self.assertEqual(
+                    [type(node).__name__ for node in trailing],
+                    [],
+                    f"{module}: {len(trailing)} statement(s) follow the __main__ guard; "
+                    "anything defined there is invisible to main() when run as a script",
+                )

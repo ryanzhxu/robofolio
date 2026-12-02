@@ -246,14 +246,111 @@ def trades(
     return out
 
 
-def _search_conid(base: str, symbol: str, poster: Callable[..., Any]) -> int | None:
+# IBKR appends a sentinel hit with conid 2147483647 (INT_MAX), no symbol
+# and secType BOND to every search response. It is not a contract.
+_SENTINEL_CONID = 2147483647
+
+
+def _stock_candidates(body: Any) -> list[int]:
+    """Conids from a search response that could be a common stock.
+
+    A `STK` section is what rules out the futures, index and crypto-perp
+    contracts that single- and double-letter tickers collide with.
+    Measured on the live gateway 2026-12-01, these were the *first* hits:
+    MMC -> Micro E-mini S&P MidCap 400 futures, PEP -> 1k Pepe Perp
+    futures, T -> Wheat, CL -> Light Sweet Crude Oil, C -> Cocoa,
+    MCD -> EMicro CAD USD, ES -> E-mini S&P 500, MET -> Micro Ether.
+    """
+    if not isinstance(body, list):
+        return []
+    conids = []
+    for hit in body:
+        if not isinstance(hit, dict) or hit.get("conid") is None:
+            continue
+        conid = int(hit["conid"])
+        if conid == _SENTINEL_CONID:
+            continue
+        sections = hit.get("sections")
+        if not isinstance(sections, list):
+            continue
+        if any(isinstance(s, dict) and s.get("secType") == "STK" for s in sections):
+            conids.append(conid)
+    return conids
+
+
+def _usd_stock(base: str, conids: list[int], getter: Callable[..., Any]) -> int | None:
+    """The first of `conids` that is a USD-denominated stock, or None.
+
+    **Currency is the discriminator, and the exchange code is not.**
+    `secdef/search` carries no currency, so this is a second call -- but
+    it is the only field that separates a US listing from the same
+    ticker abroad. Measured 2026-12-01:
+
+        AES  listingExchange VALUE  -> USD   (the US listing)
+        DFS  listingExchange VALUE  -> USD   (the US listing)
+        MMC  listingExchange VALUE  -> GBP   MANAGEMENT CONSULTING GROUP
+        AAPL NASDAQ USD / MEXI MXN / TSE CAD / EBS CHF
+
+    An earlier version of this filtered on an allowlist of exchange
+    codes with VALUE in it, because VALUE is where the US listings of
+    DFS, WBD, K, X and AES appear. That would have resolved `MMC` to a
+    GBP-denominated UK company -- a different business, on a venue the
+    allowlist called American. The lesson: VALUE is not a US venue, it
+    is a code that carries both, and only `currency` says which.
+
+    Batched into one call, so resolution stays two requests per symbol
+    however many listings a ticker has.
+    """
+    if not conids:
+        return None
+    joined = ",".join(str(c) for c in conids)
+    body = getter(f"{base}/trsrv/secdef?conids={joined}")
+    rows = body.get("secdef") if isinstance(body, dict) else body
+    if not isinstance(rows, list):
+        return None
+    by_conid = {
+        int(r["conid"]): r
+        for r in rows
+        if isinstance(r, dict) and r.get("conid") is not None
+    }
+    # `conids` order, not the response's: the search's own ordering is the
+    # only preference signal available, and it at least puts a primary
+    # listing ahead of a cross-listing more often than not.
+    for conid in conids:
+        row = by_conid.get(conid)
+        if row is None:
+            continue
+        if row.get("assetClass") != "STK":
+            continue
+        if str(row.get("currency") or "").upper() == "USD":
+            return conid
+    return None
+
+
+def _search_conid(
+    base: str, symbol: str, poster: Callable[..., Any], getter: Callable[..., Any]
+) -> int | None:
+    """The conid of `symbol`'s USD-denominated stock, or None.
+
+    **Never the first hit.** It used to be, and that is how the live
+    order path came to resolve `ZS` to Soybean Futures -- logged on
+    2026-11-16 as "order not submitted, unexpected response from order
+    endpoint", which read like a transport glitch for two weeks. An
+    audit of all 435 universe symbols on 2026-12-01 found 33 whose first
+    hit was not a stock, every one of them a mega-cap whose ticker
+    collides with a futures root.
+
+    Hit order is not stable either: `MCD` returned the CME EMicro
+    CAD/USD contract first in one audit and its NYSE listing first an
+    hour later, for the same request. So position carries no information
+    and the contract has to be identified by what it *is*.
+
+    Returning None is the correct failure. It skips the name, which costs
+    one candidate; the alternative was an order against the wrong
+    instrument.
+    """
     body = poster(f"{base}/iserver/secdef/search", {"symbol": symbol})
-    if not isinstance(body, list) or not body:
-        return None
-    first = body[0]
-    if not isinstance(first, dict) or first.get("conid") is None:
-        return None
-    return int(first["conid"])
+    return _usd_stock(base, _stock_candidates(body), getter)
 
 
 def ibkr_symbol(symbol: str) -> str:
@@ -273,7 +370,11 @@ def ibkr_symbol(symbol: str) -> str:
 
 
 def resolve_conid(
-    base: str, symbol: str, *, poster: Callable[..., Any] = http.post_json
+    base: str,
+    symbol: str,
+    *,
+    poster: Callable[..., Any] = http.post_json,
+    getter: Callable[..., Any] = http.get_json,
 ) -> int | None:
     """The contract ID for `symbol`, or None.
 
@@ -281,13 +382,13 @@ def resolve_conid(
     goes first deliberately: it is what the signals feed uses, and rewriting
     unconditionally would guess at a translation the gateway may not want.
     """
-    conid = _search_conid(base, symbol, poster)
+    conid = _search_conid(base, symbol, poster, getter)
     if conid is not None:
         return conid
     alternate = ibkr_symbol(symbol)
     if alternate == symbol:
         return None
-    return _search_conid(base, alternate, poster)
+    return _search_conid(base, alternate, poster, getter)
 
 
 # IBKR decorates field 31 with a single-letter status prefix instead of
