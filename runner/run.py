@@ -1262,11 +1262,6 @@ def main(argv: list[str]) -> int:
     _ping(cfg, "/fail")
     return 1
 
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
-
-
 def _record_run_outcome(deps: Deps, today: datetime.date, outcome: RunOutcome) -> None:
     """Persist the session's outcome. Observation only; never raises.
 
@@ -1286,3 +1281,7 @@ def _record_run_outcome(deps: Deps, today: datetime.date, outcome: RunOutcome) -
         ),
         None,
     )
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

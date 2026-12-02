@@ -52,12 +52,161 @@ class TestLivePositions(unittest.TestCase):
         self.assertEqual(out, {"AAPL": 10})
 
 
+def hit(conid, exchange, company, types=("STK",)):
+    """A `secdef/search` hit, shaped as the live gateway returns them.
+
+    Note what is absent: there is no currency field. That is why
+    resolution needs the second `trsrv/secdef` call.
+    """
+    return {
+        "conid": conid,
+        "description": exchange,
+        "companyName": company,
+        "symbol": "X",
+        "sections": [{"secType": t} for t in types],
+    }
+
+
+# IBKR appends this to every response.
+SENTINEL = {"conid": 2147483647, "description": None, "companyName": None,
+            "symbol": None, "sections": [{"secType": "BOND"}]}
+
+
+def secdef(*rows):
+    """A `trsrv/secdef` reply: (conid, currency, listingExchange) triples."""
+    return {
+        "secdef": [
+            {"conid": conid, "currency": currency, "listingExchange": venue,
+             "assetClass": "STK", "ticker": "X"}
+            for conid, currency, venue in rows
+        ]
+    }
+
+
+def gateway(search_body, secdef_body):
+    """A (poster, getter) pair standing in for the two gateway calls."""
+    return (lambda *a, **k: search_body), (lambda *a, **k: secdef_body)
+
+
 class TestResolveConid(unittest.TestCase):
-    def test_resolve_conid_takes_the_first_results_conid(self):
-        out = broker.resolve_conid(
-            "u", "AAPL", poster=lambda *a, **k: [{"conid": 265598}, {"conid": 999}]
+    """The contract must be identified by what it *is*, not by position.
+
+    Taking the first hit put the live order path one step from buying the
+    wrong instrument. Measured on the gateway 2026-12-01: 33 of the 435
+    universe symbols had a non-stock first hit, every one a mega-cap
+    whose ticker collides with a futures root -- MCD -> EMicro CAD USD,
+    PEP -> 1k Pepe Perp futures, T -> Wheat, CL -> Crude Oil, C -> Cocoa.
+    It had already fired once: `ZS` resolved to Soybean Futures on
+    2026-11-16 and the order was rejected, logged as "unexpected response
+    from order endpoint".
+
+    Hit order is not stable either -- `MCD` returned the CME contract
+    first in one audit and NYSE McDonald's an hour later for the same
+    request -- so position carries no information at all.
+    """
+
+    def test_a_futures_contract_is_skipped_for_the_stock(self):
+        poster, getter = gateway(
+            [hit(689665949, "CME", "Micro E-mini S&P MidCap 400 Futures",
+                 ("IND", "FUT", "BAG")),
+             hit(9408, "NYSE", "MARSH & MCLENNAN COS"),
+             SENTINEL],
+            secdef((9408, "USD", "NYSE")),
         )
-        self.assertEqual(out, 265598)
+        self.assertEqual(broker.resolve_conid("u", "MMC", poster=poster, getter=getter), 9408)
+
+    def test_a_foreign_listing_is_skipped_for_the_usd_one(self):
+        # WBD as measured: the Mexican listing came back first.
+        poster, getter = gateway(
+            [hit(555915906, "MEXI", "WARNER BROS DISCOVERY INC"),
+             hit(554208351, "VALUE", "WARNER BROS DISCOVERY INC"),
+             SENTINEL],
+            secdef((555915906, "MXN", "MEXI"), (554208351, "USD", "VALUE")),
+        )
+        self.assertEqual(
+            broker.resolve_conid("u", "WBD", poster=poster, getter=getter), 554208351
+        )
+
+    def test_currency_decides_not_the_exchange_code(self):
+        # The case that killed the exchange-allowlist approach. MMC's
+        # only VALUE-listed stock is a GBP-denominated UK company called
+        # MANAGEMENT CONSULTING GROUP -- a different business entirely.
+        # VALUE is also where the *US* listings of AES, DFS, K, X and WBD
+        # appear, so the code cannot be read as foreign either. Only the
+        # currency separates them.
+        poster, getter = gateway(
+            [hit(37102603, "VALUE", "MANAGEMENT CONSULTING GROUP"), SENTINEL],
+            secdef((37102603, "GBP", "VALUE")),
+        )
+        self.assertIsNone(broker.resolve_conid("u", "MMC", poster=poster, getter=getter))
+
+    def test_a_usd_listing_on_the_value_venue_still_resolves(self):
+        # The other half of the same lesson: AES's US listing really is
+        # on VALUE, so rejecting the venue outright would drop it.
+        poster, getter = gateway(
+            [hit(348125827, "MEXI", "AES CORP"),
+             hit(2560358, "VALUE", "AES CORP"),
+             hit(13013267, "SWB", "AES CORP"),
+             SENTINEL],
+            secdef((348125827, "MXN", "MEXI"), (2560358, "USD", "VALUE"),
+                   (13013267, "EUR", "SWB")),
+        )
+        self.assertEqual(
+            broker.resolve_conid("u", "AES", poster=poster, getter=getter), 2560358
+        )
+
+    def test_no_usd_stock_resolves_to_none_rather_than_a_guess(self):
+        poster, getter = gateway(
+            [hit(458402008, "MEXI", "MARSH & MCLENNAN COS"),
+             hit(430245882, "WSE", "MM CONFERENCES SA"),
+             SENTINEL],
+            secdef((458402008, "MXN", "MEXI"), (430245882, "PLN", "WSE")),
+        )
+        self.assertIsNone(broker.resolve_conid("u", "MMC", poster=poster, getter=getter))
+
+    def test_a_non_stock_asset_class_is_rejected_even_if_usd(self):
+        poster, getter = gateway(
+            [hit(81829068, "CME", "EMicro CAD USD"), SENTINEL],
+            {"secdef": [{"conid": 81829068, "currency": "USD",
+                         "listingExchange": "CME", "assetClass": "FUT"}]},
+        )
+        self.assertIsNone(broker.resolve_conid("u", "MCD", poster=poster, getter=getter))
+
+    def test_the_sentinel_bond_hit_is_never_selected(self):
+        poster, getter = gateway([SENTINEL], secdef())
+        self.assertIsNone(broker.resolve_conid("u", "ZZZZ", poster=poster, getter=getter))
+
+    def test_a_clean_us_listing_still_resolves(self):
+        poster, getter = gateway(
+            [hit(265598, "NASDAQ", "APPLE INC", ("STK", "OPT", "WAR")),
+             hit(532640894, "TSE", "APPLE INC-CDR"), SENTINEL],
+            secdef((265598, "USD", "NASDAQ"), (532640894, "CAD", "TSE")),
+        )
+        self.assertEqual(
+            broker.resolve_conid("u", "AAPL", poster=poster, getter=getter), 265598
+        )
+
+    def test_a_hit_with_no_sections_is_not_trusted(self):
+        # An order path must not accept a contract it cannot identify.
+        poster, getter = gateway([{"conid": 265598}], secdef((265598, "USD", "NASDAQ")))
+        self.assertIsNone(broker.resolve_conid("u", "AAPL", poster=poster, getter=getter))
+
+    def test_the_candidate_conids_are_batched_into_one_secdef_call(self):
+        # Two requests per symbol however many listings the ticker has.
+        calls = []
+
+        def getter(url, **k):
+            calls.append(url)
+            return secdef((265598, "USD", "NASDAQ"), (532640894, "CAD", "TSE"))
+
+        broker.resolve_conid(
+            "u", "AAPL",
+            poster=lambda *a, **k: [hit(265598, "NASDAQ", "APPLE INC"),
+                                    hit(532640894, "TSE", "APPLE INC-CDR")],
+            getter=getter,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertIn("265598,532640894", calls[0])
 
     def test_resolve_conid_posts_the_symbol_to_the_search_endpoint(self):
         captured = {}
@@ -65,14 +214,32 @@ class TestResolveConid(unittest.TestCase):
         def poster(url, payload, **k):
             captured["url"] = url
             captured["payload"] = payload
-            return [{"conid": 265598}]
+            return [hit(265598, "NASDAQ", "APPLE INC")]
 
-        broker.resolve_conid("u", "AAPL", poster=poster)
+        broker.resolve_conid(
+            "u", "AAPL", poster=poster,
+            getter=lambda *a, **k: secdef((265598, "USD", "NASDAQ")),
+        )
         self.assertEqual(captured["url"], "u/iserver/secdef/search")
         self.assertEqual(captured["payload"], {"symbol": "AAPL"})
 
     def test_resolve_conid_is_none_when_no_results(self):
-        self.assertIsNone(broker.resolve_conid("u", "ZZZZ", poster=lambda *a, **k: []))
+        poster, getter = gateway([], secdef())
+        self.assertIsNone(broker.resolve_conid("u", "ZZZZ", poster=poster, getter=getter))
+
+    def test_the_share_class_fallback_still_runs(self):
+        def poster(url, payload, **k):
+            if payload["symbol"] == "BRK B":
+                return [hit(72063691, "NYSE", "BERKSHIRE HATHAWAY INC-CL B")]
+            return []
+
+        self.assertEqual(
+            broker.resolve_conid(
+                "u", "BRK-B", poster=poster,
+                getter=lambda *a, **k: secdef((72063691, "USD", "NYSE")),
+            ),
+            72063691,
+        )
 
 
 class TestQuote(unittest.TestCase):
@@ -307,9 +474,15 @@ class TestShareClassSymbols(unittest.TestCase):
 
         def poster(url, payload, **k):
             tried.append(payload["symbol"])
-            return [{"conid": 265598}]
+            return [hit(265598, "NASDAQ", "APPLE INC")]
 
-        self.assertEqual(broker.resolve_conid("u", "AAPL", poster=poster), 265598)
+        self.assertEqual(
+            broker.resolve_conid(
+                "u", "AAPL", poster=poster,
+                getter=lambda *a, **k: secdef((265598, "USD", "NASDAQ")),
+            ),
+            265598,
+        )
         self.assertEqual(tried, ["AAPL"])
 
     def test_it_falls_back_to_the_ibkr_spelling(self):
@@ -318,10 +491,16 @@ class TestShareClassSymbols(unittest.TestCase):
         def poster(url, payload, **k):
             tried.append(payload["symbol"])
             if payload["symbol"] == "BRK B":
-                return [{"conid": 72063691}]
+                return [hit(72063691, "NYSE", "BERKSHIRE HATHAWAY INC-CL B")]
             return {"error": "No symbol found"}
 
-        self.assertEqual(broker.resolve_conid("u", "BRK-B", poster=poster), 72063691)
+        self.assertEqual(
+            broker.resolve_conid(
+                "u", "BRK-B", poster=poster,
+                getter=lambda *a, **k: secdef((72063691, "USD", "NYSE")),
+            ),
+            72063691,
+        )
         self.assertEqual(tried, ["BRK-B", "BRK B"])
 
     def test_a_plain_symbol_is_not_searched_twice(self):
