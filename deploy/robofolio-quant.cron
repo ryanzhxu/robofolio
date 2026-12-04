@@ -76,4 +76,21 @@
 # price_probe.py     this box already runs its own standalone copy from
 #                    an earlier cron block, on its own schedule. Two
 #                    copies writing one log would interleave.
+
+# --- the supervisor: hourly at :40 UTC, every day -----------------------
+#
+# Checks invariants that a strategy run cannot see, because from inside a
+# run they look like ordinary quiet days: a contract that resolves to the
+# wrong instrument, a book that disagrees with the broker, a fill rate
+# degrading into limit fallbacks, drawdown approaching the kill switch.
+#
+# :40 stays clear of both runners (:00 and :20) and of the digests. It is
+# hourly rather than daily because IBKR secdef/search hit ordering is not
+# stable -- MCD resolved to a CME futures contract in one audit and to
+# NYSE McDonald's an hour later -- so a single daily pass would miss it.
+#
+# It reads only. It cannot place an order, write a book, set state or
+# clear a halt; tests/test_supervise.py asserts that by reading the
+# module source. Exit code 1 on any FAIL, which the digest surfaces.
+40 * * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.supervise --once >> $HOME/robofolio/supervise.log 2>&1
 # <<< robofolio quant managed block <<<
