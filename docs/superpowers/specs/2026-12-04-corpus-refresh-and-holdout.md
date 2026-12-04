@@ -97,9 +97,21 @@ if args.end:   days = [d for d in days if d <  args.end]
 So the rule is about *when you look*, not what you download:
 
 1. **Anything that selects a parameter runs with `--end 2026-07-10`.**
-   That reproduces v1's exact coverage, so new results stay comparable
-   with the research that chose the live configuration — the only reason
-   anything here is believed.
+
+   **Correction, same day:** this was written on the premise that
+   `--end 2026-07-10` reproduces v1's coverage. **It does not.** The
+   universe is re-drawn from *currently listed* names, so v2 contains
+   4,572 symbols against v1's 4,632 — the 60 that delisted since July
+   are now absent from the **entire history**, not just the tail. That
+   shifts which dates "most of the universe trades", and v2's common
+   window therefore starts **2019-02-21** where v1's starts
+   **2018-03-14**: 11 months and 24 non-overlapping periods gone, with
+   the same `--end`.
+
+   So the date flag controls the date range and not the sample.
+   Cross-vintage comparisons must pass `--start` explicitly as well, and
+   even then the universe composition still differs. See "What the
+   refresh revealed" below.
 2. **The Jul-Dec window is a sanity holdout, not a validation set.** It
    is ~102 trading sessions, which at a 10-period non-overlapping hold is
    about **10 independent observations**. Nothing at n=10 distinguishes
@@ -125,3 +137,77 @@ subtle, so n=10 might actually show it.
 The window is already slightly seen. It is known that the dry-run book
 ran +3.5% over 23-30 Nov and the live book is roughly flat 2-4 Dec. That
 contaminates judgement a little, not the data.
+
+---
+
+## What the refresh revealed
+
+**The configuration running live does not reproduce on fresh data.**
+
+`--signal sector --lookback 5 --hold 10 --positions 20`, all with
+`--end 2026-07-10`, so the holdout is untouched:
+
+    run                              periods  net/yr  passive    alpha
+    v1, full window (from 2018-03)       207  11.57%   11.51%   +0.06%
+    v1, windowed to 2019-02              183   4.63%   10.62%   -5.98%
+    v2, same window                      183  -2.51%    9.64%  -12.14%
+
+Two effects, each about -6 pp and separable:
+
+- **-6.04 pp from the window.** Dropping 2018-03 to 2019-02 alone takes
+  it from flat to -5.98%.
+- **-6.16 pp from the vintage.** Same dates, v1 to v2: -5.98% to
+  -12.14%. Too large to be restatement, which measured ~1.8% on a single
+  price. This is the universe re-draw.
+
+The `+0.06%` is what HANDOFF records as "approximately flat in both
+halves" and is the stated reason this configuration was chosen over
+cells that swung ten points. **It depends on 11 months of 2018 data that
+a fresh corpus draw does not include, and on v1's particular universe.**
+Perturb either and it reads -6% or -12%.
+
+Note the direction is the opposite of naive survivorship reasoning. A
+current-list draw has *more* survivors, which should flatter a
+loser-buying strategy. It got worse — so this is composition, not simple
+survivorship.
+
+And `backtest.py` prints its own caveat on every run: the corpus holds
+currently-listed names only, so these are **upper bounds**. The truth is
+worse than -12%.
+
+## The hold-period question, answered
+
+The pre-specified question: the live book holds ~7 trading sessions
+where the backtest held 10. Measured on v2, selection window, varying
+only `--hold`:
+
+    hold   periods  net/yr  passive    alpha
+      7        263   2.84%   10.89%   -8.05%   <- the live book's actual hold
+     10        183  -2.51%    9.64%  -12.14%   <- the configured value
+     14        131   6.10%   10.23%   -4.13%
+
+**The mismatch is not costing anything measurable.** The accidental
+7-session hold is mildly *better* than the configured 10. More to the
+point, every value in the range is solidly negative and the spread
+between them is the size of variation this project has repeatedly shown
+to be noise.
+
+So the hold-period defect is real but immaterial, and fixing it to match
+the backtest would make the measured result slightly worse. Worth
+correcting for honesty — a config should mean what it says — but not
+urgent, and not a performance lever.
+
+## What this does and does not mean
+
+It does **not** mean the live book is losing money. It is paper,
+roughly flat, and three days old.
+
+It does mean the evidence that selected this configuration was weaker
+than recorded: not "approximately flat", but "flat on one particular
+window of one particular universe draw". That is the kind of result the
+split-sample test exists to catch and did not, because both halves were
+drawn from the same vintage.
+
+The honest summary of the research position is now: **four strategies
+tested, none beat the universe, and the one cell chosen for consistency
+does not survive a fresh draw of the data.**
