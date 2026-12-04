@@ -328,6 +328,7 @@ Usage:
 """
 
 import argparse
+import os
 import statistics
 import sys
 from array import array
@@ -339,7 +340,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from research import sectors  # noqa: E402
 from runner import bars  # noqa: E402
 
-CORPUS = Path.home() / "Developer" / "finance-monorepo" / "backtesting" / "cache" / "free_price"
+# Which corpus vintage to measure against. Overridable because there is
+# now more than one, and a result that does not name its vintage is not
+# reproducible: adjusted prices are retroactively restated on every
+# dividend, so the same symbol and date differ between copies. Measured
+# 2026-12-04 -- KMI's close for 2026-07-13 reads 32.2400 in the v1 corpus
+# and 31.6604 on a fresh fetch, a 1.80% gap.
+#
+# Honours the same variable `contract/test_bars_contract.py` already
+# reads, with the same default, rather than inventing a second
+# convention.
+CORPUS = Path(
+    os.environ.get("ROBOFOLIO_CORPUS_DIR")
+    or Path.home() / "Developer" / "finance-monorepo" / "backtesting" / "cache" / "free_price"
+)
 
 MIN_PRICE = 100.0      # the design's cost floor for quant
 MIN_BARS = 1500
@@ -812,6 +826,7 @@ def main() -> int:
         days = [day for day in days if day >= args.start]
     if args.end:
         days = [day for day in days if day < args.end]
+    print(f"  corpus {CORPUS}")
     print(f"  {len(data)} symbols, {len(days)} sessions {days[0]} -> {days[-1]}")
     print(f"  allocation ${args.allocation:,.0f} across {args.positions} positions")
 
