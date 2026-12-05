@@ -641,7 +641,7 @@ code. Redeploy is a manual step after every commit — and as of
 
 ### Infrastructure assessed and deliberately not used
 
-**The Mac mini** (`mac-mini.local`, ssh alias `mini`) is up as a home
+**The Mac mini** (`mac-mini.local`, ssh `mini-wifi`) is up as a home
 server: macOS 12.7.6, 4 cores, 8 GB, 439 GB free. It does **not** need
 Linux — PyPI still ships `macosx_10_9_x86_64` wheels for pandas and
 numpy, so Homebrew is not in the path at all. The one blocker is that

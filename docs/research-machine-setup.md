@@ -7,7 +7,7 @@ configured, which differs from the plan in one important way — see
 
 ## As-built, measured 2026-11-19 over ssh
 
-    host         mac-mini.local      ssh alias `mini`, key auth already works
+    host         mac-mini.local      ssh `mini-wifi`, key auth already works
     os           macOS 12.7.6 (Monterey), Darwin 21.6.0, x86_64
     cpu/mem      4 logical cores, 8 GB
     disk         439 GB free of 466 GB        (corpus is 1.6 GB)
@@ -17,6 +17,43 @@ configured, which differs from the plan in one important way — see
 
 Reachable, always on, and roomy. Two things stand between it and running
 this repository, and neither is the operating system.
+
+## Reaching the mini
+
+Two routes, named after **how** they connect rather than after what kind
+of network they use. Rewritten 2026-12-05.
+
+    ssh mini-wifi        direct over your Wi-Fi, via Bonjour/mDNS
+    ssh mini-tailscale   through Tailscale, from anywhere
+
+`mini-wifi` needs nothing but both machines on the same Wi-Fi: no
+internet, no account, no third party. Measured 2026-12-05, the mini is on
+**Wi-Fi** (en1, SSID `NOVUS-E783`, 192.168.1.168) with Ethernet
+**inactive** — there is no cable. Prefer the name over the address; the
+address is a DHCP lease and the name follows it. Use this route at home,
+and for bulk transfers: a corpus restore moves 1.6 GB per vintage.
+
+`mini-tailscale` needs the Tailscale app running on **both** ends. A
+tunnel has two.
+
+**Bare `mini` was deliberately removed.** It used to alias `mini`,
+`mac-mini` *and* `mac-mini.local` to the Tailscale name, and that last
+alias overrode mDNS — so even the correct local name was rewritten to the
+tailnet name and failed whenever Tailscale was not running on the laptop,
+which is most of the time. It surfaced as a DNS error that said nothing
+about the cause. A name that cannot say how it connects silently means
+"the broken route"; naming the mechanism makes a failure self-explaining.
+
+Avoid the word "LAN" here. Wi-Fi *is* a local area network, but the term
+is widely read as "the Ethernet cable", and that ambiguity is what made
+the previous `mini-lan` name worse than useless.
+
+**One asymmetry worth knowing, because it is a lockout risk.** If the
+laptop is off the tailnet you fix it in seconds by opening Tailscale. If
+the *mini* is off the tailnet and you are away from home you cannot fix
+it, because fixing it means reaching it — the mini sits behind the router
+on a private address with no port forwarding. So leave Tailscale running
+on the mini. As of 2026-12-05 it is up (`mac-mini 100.75.110.67`, idle).
 
 ## What this machine is for, and what it must not do
 
@@ -75,7 +112,7 @@ path is meaningless if the two run different interpreters.
 Install it from python.org rather than Homebrew, which works headless:
 
 ```bash
-ssh mini
+ssh mini-wifi
 cd /tmp
 curl -LO https://www.python.org/ftp/python/3.12.8/python-3.12.8-macos11.pkg
 sudo installer -pkg python-3.12.8-macos11.pkg -target /
