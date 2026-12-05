@@ -7,7 +7,7 @@ configured, which differs from the plan in one important way — see
 
 ## As-built, measured 2026-11-19 over ssh
 
-    host         mac-mini.local      ssh `mini-wifi`, key auth already works
+    host         mac-mini.local      ssh `mini-home`, key auth already works
     os           macOS 12.7.6 (Monterey), Darwin 21.6.0, x86_64
     cpu/mem      4 logical cores, 8 GB
     disk         439 GB free of 466 GB        (corpus is 1.6 GB)
@@ -20,20 +20,29 @@ this repository, and neither is the operating system.
 
 ## Reaching the mini
 
-Two routes, named after **how** they connect rather than after what kind
-of network they use. Rewritten 2026-12-05.
+Two routes, named after **where you are** when you use them — because
+that is the thing you always know. You may not know whether Tailscale is
+currently up; you do know whether you are home. Rewritten 2026-12-05.
 
-    ssh mini-wifi        direct over your Wi-Fi, via Bonjour/mDNS
-    ssh mini-tailscale   through Tailscale, from anywhere
+    ssh mini-home      you are on the same Wi-Fi as the mini
+    ssh mini-outside   you are away from home
 
-`mini-wifi` needs nothing but both machines on the same Wi-Fi: no
+There are only these two routes. `mac-mini.local` also has an entry, but
+it is a safety net rather than a route: it is the machine's real
+hostname, so someone will eventually type it, and without the entry ssh
+would fall through to mDNS with the wrong username and fail with an
+authentication error that looks like a permissions problem. Earlier
+versions carried `mini`, `mini-lan`, `mini-wifi` and `mac-mini` as well,
+which added names without adding ways in.
+
+`mini-home` needs nothing but both machines on the same Wi-Fi: no
 internet, no account, no third party. Measured 2026-12-05, the mini is on
 **Wi-Fi** (en1, SSID `NOVUS-E783`, 192.168.1.168) with Ethernet
 **inactive** — there is no cable. Prefer the name over the address; the
 address is a DHCP lease and the name follows it. Use this route at home,
 and for bulk transfers: a corpus restore moves 1.6 GB per vintage.
 
-`mini-tailscale` needs the Tailscale app running on **both** ends. A
+`mini-outside` needs the Tailscale app running on **both** ends. A
 tunnel has two.
 
 **Bare `mini` was deliberately removed.** It used to alias `mini`,
@@ -112,7 +121,7 @@ path is meaningless if the two run different interpreters.
 Install it from python.org rather than Homebrew, which works headless:
 
 ```bash
-ssh mini-wifi
+ssh mini-home
 cd /tmp
 curl -LO https://www.python.org/ftp/python/3.12.8/python-3.12.8-macos11.pkg
 sudo installer -pkg python-3.12.8-macos11.pkg -target /
