@@ -107,8 +107,9 @@ comfortably holds pandas plus the 1.6 GB corpus. Suggested split: 2 OCPU
 **The Mac mini works as a fallback** (4 cores, 8 GB, 439 GB free) but
 adds home power, network and ISP as failure modes. As of 2026-12-03 it
 has Python 3.12.16 via `uv` but no repo clone, no packages, no corpus,
-and its `ssh mini` alias resolves to a Tailscale name that does not
-resolve when the laptop is off the tailnet.
+and its `ssh mini` alias resolved to a Tailscale name that did not
+resolve when the laptop was off the tailnet. Fixed 2026-12-05 -- see
+"Reaching the mini" in docs/research-machine-setup.md.
 
 **Not the trading boxes**, for anything beyond Option A. They are 954 MB
 with ~475 MB free, and `runner/` is stdlib-only precisely so it fits.
