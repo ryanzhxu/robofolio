@@ -328,6 +328,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import statistics
 import sys
@@ -717,7 +718,7 @@ def report(label, result: Result, hold, allocation):
     costs = result.costs + result.borrow_paid
     if not strat:
         print(f"  {label}: no periods")
-        return
+        return None
     net = annualise(strat, hold)
     mkt = annualise(bench, hold)
     wins = sum(1 for r in strat if r > 0) / len(strat) * 100
@@ -736,12 +737,29 @@ def report(label, result: Result, hold, allocation):
     # A mean is a claim about the average period; `edge` is a claim
     # about the account.
     edge = compounded(strat) - compounded(bench)
+    cost_per_year = costs / allocation * 100 / (len(strat) * hold / 252)
     print(
         f"  {label:<16}{len(strat):>9}{net:>9.2f}%{mkt:>9.2f}%"
         f"{net - mkt:>+9.2f}%{wins:>8.0f}%{sharpe:>7.2f}"
-        f"{costs / allocation * 100 / (len(strat) * hold / 252):>8.2f}%"
+        f"{cost_per_year:>8.2f}%"
         f"{edge:>+10.1f}"
     )
+    # Returned as well as printed so a caller can collect it. Every
+    # automated consumer -- re-validation, and anything built on it --
+    # needs these as numbers rather than as a column-aligned string, and
+    # parsing that string back out would couple the consumer to the
+    # formatting.
+    return {
+        "label": label.strip(),
+        "periods": len(strat),
+        "net_per_year": net,
+        "passive_per_year": mkt,
+        "alpha": net - mkt,
+        "win_rate": wins,
+        "sharpe": sharpe,
+        "cost_per_year": cost_per_year,
+        "edge_pp": edge,
+    }
 
 
 def report_tail(result: Result, allocation: float) -> None:
@@ -792,6 +810,9 @@ def main() -> int:
     parser.add_argument("--borrow", type=float, default=None,
                         help="annualised borrow rate for shorts, e.g. 0.10 for 10%%; "
                              "omit to sweep a range")
+    parser.add_argument("--json", action="store_true",
+                        help="also emit the result rows as JSON, for an "
+                             "automated consumer such as research/revalidate.py")
     parser.add_argument("--detail", action="store_true",
                         help="also print the tail statistics and the per-year breakdown")
     parser.add_argument("--start", default=None,
@@ -878,6 +899,7 @@ def main() -> int:
         combos = [(lb, h, args.positions) for lb in args.lookbacks for h in args.holds]
     else:
         combos = [(args.lookback, args.hold, args.positions)]
+    collected: list[dict] = []
     for lookback, hold, positions in combos:
         print(f"lookback {lookback}d"
               + (f" skip {args.skip}d" if args.skip else "")
@@ -894,11 +916,21 @@ def main() -> int:
                     result = run(data, days, spec, args.allocation, per_share,
                                  minimum, sector_of, returns, market, volumes)
                     tag = label if args.side == "long" else f"{label}@{borrow:.0%}"
-                    report(f"{signal:<8}{tag}", result, hold, args.allocation)
+                    row = report(f"{signal:<8}{tag}", result, hold, args.allocation)
+                    if row is not None:
+                        row.update(corpus=str(CORPUS), signal=signal, schedule=label,
+                                   lookback=lookback, hold=hold, positions=positions,
+                                   sessions=len(days), first=days[0], last=days[-1],
+                                   symbols=len(data))
+                        collected.append(row)
                     if args.detail and label == "fixed":
                         report_tail(result, args.allocation)
                         report_years(result)
         print()
+    if args.json:
+        # To stdout after the human-readable report, prefixed so a
+        # caller can find it without the report confusing a parser.
+        print("JSON " + json.dumps(collected))
     return 0
 
 
