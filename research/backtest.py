@@ -411,6 +411,11 @@ def load(start: str = START) -> tuple[dict[str, dict[str, float]], dict[str, dic
     """
     closes: dict[str, dict[str, float]] = {}
     volumes: dict[str, dict[str, float]] = {}
+    # Intraday lows, kept only so a stop can be modelled. Every result in
+    # this file's history was measured with no stop at all -- the payoff
+    # was `exit_price - entry` and never looked between the two -- so the
+    # live book's 15% brake was entirely unmeasured until this was added.
+    lows: dict[str, dict[str, float]] = {}
     for path in sorted(CORPUS.glob("*.csv")):
         rows = bars.read_cache(path)
         if len(rows) < MIN_BARS:
@@ -422,7 +427,10 @@ def load(start: str = START) -> tuple[dict[str, dict[str, float]], dict[str, dic
                 r.date: float(r.close) * float(r.volume)
                 for r in rows if r.date >= start
             }
-    return closes, volumes
+            lows[path.stem] = {
+                r.date: float(r.low) for r in rows if r.date >= start
+            }
+    return closes, volumes, lows
 
 
 def sessions(data: dict[str, dict[str, float]], coverage: float = 0.9) -> list[str]:
@@ -561,10 +569,44 @@ class Result(NamedTuple):
     worst: tuple[float, str, str] | None      # (position return, symbol, entry day)
 
 
+def stopped_exit(
+    lows_for_symbol, days, index: int, hold: int, entry: float, stop: float,
+    pessimistic: bool = False
+) -> float | None:
+    """The stop price if the stop was breached during the hold, else None.
+
+    Scans the sessions **after** the entry day, never the entry day
+    itself. The live book checks its stop once per session at 10:20, so
+    it cannot react to a breach on the morning it bought -- modelling
+    that would be a look-ahead the real strategy does not have.
+
+    `pessimistic=False` returns the stop level, which assumes the exit
+    filled there rather than gapping through. That is optimistic, and
+    measurably so: AMD's real dry-run stop on 2026-11-25 filled at
+    373.94 against a 388.29 floor -- **3.7% through the level**, because
+    it gapped to a 382.89 open.
+
+    `pessimistic=True` returns the session's low instead, which is the
+    opposite extreme: nobody exits at the worst tick of the day. The
+    truth is between the two, so running both brackets the answer rather
+    than asserting one.
+    """
+    if stop <= 0:
+        return None
+    floor = entry * (1.0 - stop)
+    for day in days[index + 1:index + hold + 1]:
+        low = lows_for_symbol.get(day)
+        if low is not None and low <= floor:
+            return low if pessimistic else floor
+    return None
+
+
 def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: float,
         sector_of: dict[str, str] | None = None,
         returns: dict[str, array] | None = None, universe: array | None = None,
-        volumes: dict[str, dict[str, float]] | None = None) -> Result:
+        volumes: dict[str, dict[str, float]] | None = None,
+        lows: dict[str, dict[str, float]] | None = None,
+        stop: float = 0.0, stop_fill: str = "level") -> Result:
     """Walk forward over non-overlapping holding periods.
 
     Non-overlapping deliberately: it makes every period an independent
@@ -601,6 +643,7 @@ def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: fl
 
     periods: list[tuple[str, float, float]] = []
     trades, costs_paid, borrow_paid = 0, 0.0, 0.0
+    stops_fired = 0
     worst: tuple[float, str, str] | None = None
     index = lookback
     while index + hold < len(days):
@@ -640,10 +683,23 @@ def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: fl
         per_position = allocation / positions
 
         net = 0.0
+        stopped = 0
         for _score, symbol, entry, exit_price in picked:
             shares = int(per_position // entry)
             if shares <= 0:
                 continue
+            # The brake, when one is modelled. A stopped position exits at
+            # the stop level instead of holding to `exit_day`, which is
+            # what the live book does -- and which no result in this
+            # file's history has ever included.
+            if stop > 0 and lows is not None and not short:
+                hit = stopped_exit(
+                    lows.get(symbol) or {}, days, index, hold, entry, stop,
+                    stop_fill == "low",
+                )
+                if hit is not None:
+                    exit_price = hit
+                    stopped += 1
             notional = entry * shares
             move = (entry - exit_price) if short else (exit_price - entry)
             cost = one_way_cost(entry, shares, per_share, minimum) + one_way_cost(
@@ -660,7 +716,10 @@ def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: fl
 
         passive = statistics.fmean((c / b - 1.0) for _s, _sym, b, c in ranked)
         periods.append((entry_day, net / allocation, -passive if short else passive))
+        stops_fired += stopped
         index += hold
+    if stop > 0:
+        print(f"    stop {stop:.0%}: fired on {stops_fired} of {trades // 2} positions")
     return Result(periods, trades, costs_paid, borrow_paid, worst)
 
 
@@ -810,6 +869,15 @@ def main() -> int:
     parser.add_argument("--borrow", type=float, default=None,
                         help="annualised borrow rate for shorts, e.g. 0.10 for 10%%; "
                              "omit to sweep a range")
+    parser.add_argument("--stop-fill", default="level", choices=("level", "low"),
+                        help="where a stopped position is assumed to fill. "
+                             "`level` is optimistic (no gap-through), `low` is "
+                             "pessimistic (the day's worst tick). Run both: the "
+                             "truth is between them")
+    parser.add_argument("--stop", type=float, default=0.0,
+                        help="model a stop this far below entry, e.g. 0.15 for "
+                             "the live book's 15%% brake. 0 (default) models no "
+                             "stop, which is what every historical result here used")
     parser.add_argument("--json", action="store_true",
                         help="also emit the result rows as JSON, for an "
                              "automated consumer such as research/revalidate.py")
@@ -841,7 +909,7 @@ def main() -> int:
 
     print(f"loading corpus (>= {MIN_BARS} bars, from {START}; "
           f"${MIN_PRICE:.0f} floor applied per decision) ...")
-    data, volumes = load()
+    data, volumes, lows = load()
     days = sessions(data)
     if args.start:
         days = [day for day in days if day >= args.start]
@@ -914,7 +982,8 @@ def main() -> int:
                     spec = Spec(lookback, hold, positions, signal, args.side,
                                 borrow, args.reverse, args.skip)
                     result = run(data, days, spec, args.allocation, per_share,
-                                 minimum, sector_of, returns, market, volumes)
+                                 minimum, sector_of, returns, market, volumes,
+                                 lows, args.stop, args.stop_fill)
                     tag = label if args.side == "long" else f"{label}@{borrow:.0%}"
                     row = report(f"{signal:<8}{tag}", result, hold, args.allocation)
                     if row is not None:
