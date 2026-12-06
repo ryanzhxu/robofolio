@@ -547,18 +547,44 @@ own record of state transitions:
     2026-12-05T16:00:00Z  up=0   SCHEDULED, unprompted: 15:00 + 1h grace
     2026-12-01T04:41:34Z  up=1   first ever up
 
-**Two genuine DOWN transitions with the email channel attached, and
-zero mail** — not in the inbox, not in spam, not in trash, while
-unrelated mail reached the same address either side of both. The
-`degraded` signal session on 2026-11-16 pinged `/fail` too
-(`_CLEAN_STATUSES` is only `("ok", "skipped")`), so this is the third.
+**Two genuine DOWN transitions with the email channel attached, and no
+mail in the inbox**, while unrelated mail reached the same address
+either side of both. The `degraded` signal session on 2026-11-16 pinged
+`/fail` too (`_CLEAN_STATUSES` is only `("ok", "skipped")`), so this is
+the third.
 
-The most likely cause is an **unconfirmed email integration**:
-healthchecks sends a verification link when one is added, and until it
-is clicked the integration exists, reads as attached, and silently
-sends nothing. Its `name` is empty, which fits one that was added and
-never completed. The API does not expose the address or its
-confirmation state, so this has to be read in the browser.
+### Two hypotheses killed, and the cause is still open
+
+- **"The integration is unconfirmed."** Wrong. Its status reads **Ready
+  to deliver** (2026-12-06). It is confirmed and functional as far as
+  healthchecks is concerned.
+- **"It points at the wrong address."** A red herring, and worth
+  recording so it is not chased again. The integration is set to
+  `ryanxu282@gmail.com` while the account is `ryan.xu282@gmail.com` —
+  but **Gmail ignores dots**, so both are the same mailbox and cannot
+  even be registered separately. Proof rather than theory: every
+  robofolio digest in that inbox is addressed to the **dotless** form
+  and arrives.
+
+Also retract an unsupported claim made here earlier: "not in spam, not
+in trash". **The Gmail connector cannot see spam** — it filters spam and
+suspicious mail out before a search runs, so an empty result says
+nothing about that folder. Spam is still a live hypothesis and has to be
+checked by hand.
+
+### What would discriminate
+
+The check's own **Events log** in the browser, on the
+`robofolio-quant` detail page, for the `2026-12-06T05:15:20Z` flip:
+
+- it records a notification being sent → the failure is **delivery**
+  (Gmail dropped or spam-filed it)
+- it records nothing → the failure is **healthchecks-side**, and the
+  attached-channel reading from the API is not the whole story
+
+Plus **Send Test Notification** on the integration, which isolates "can
+this channel deliver at all" from "do transitions trigger it". Neither
+is exposed by the API.
 
 ### A methodological trap worth not repeating
 
@@ -574,12 +600,14 @@ unprompted 16:00 flip on 2026-12-05 was itself a valid natural
 experiment that produced no mail. **Check `flips/` before trusting any
 `/fail` test**, and confirm the check is `up` first.
 
-**What to do — browser only, and it is one thing now:**
+**What to do — browser only:**
 
-Open the project's **Integrations** page and look at the email
-integration. If it is unconfirmed, confirm it; if it points at the
-wrong address, fix it. The API can neither create an integration nor
-read its address, so this cannot be done from here.
+1. On the `robofolio-quant` check, read the **Events log** around
+   `2026-12-06 05:15 UTC` and see whether a notification was sent.
+2. Hit **Send Test Notification** on the email integration.
+3. Check the Gmail **Spam** folder by hand, since the connector cannot.
+
+The API exposes none of these three.
 
 Both schedules are **already correct and need no attention**:
 
@@ -892,15 +920,18 @@ deployed three, not the tip. Nothing is mid-flight in the repo. Today is a Satur
 
 ### Waiting on a human — in order of how soon it bites
 
-1. **Confirm the email integration on healthchecks.io.** Browser only,
-   one thing. The channel is already attached to both checks — the
-   earlier claim that it was missing was wrong — but two genuine DOWN
-   transitions produced no mail, so it almost certainly needs its
-   verification link clicked. Until then the dead-man's switch cannot
-   tell anyone anything, which is the single largest hole in the
-   monitoring. **Both schedules are already correct**; the quant check
-   was moved to cron `20 15 * * 1-5` UTC via the API on 2026-12-06.
-   Full evidence, and the `/fail` trap that voided the first test, under
+1. **healthchecks.io has never delivered an alert, and the cause is
+   still unknown.** Browser only. The channel is attached to both
+   checks and reads **Ready to deliver**, the address is deliverable
+   (Gmail ignores the dot), and two genuine DOWN transitions still
+   produced no mail — so both of the obvious explanations are dead. The
+   three things that would discriminate are the check's Events log, a
+   test notification, and the Spam folder; none is reachable from the
+   API. Until it is solved the dead-man's switch cannot tell anyone
+   anything, which is the single largest hole in the monitoring.
+   **Both schedules are already correct**; the quant check was moved to
+   cron `20 15 * * 1-5` UTC via the API on 2026-12-06. Full evidence,
+   and the `/fail` trap that voided the first test, under
    "healthchecks.io has never delivered an alert" in Open questions.
 
 2. **Mon 2026-12-14 — all 20 quant positions mature together.** The
