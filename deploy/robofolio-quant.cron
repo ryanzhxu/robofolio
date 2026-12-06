@@ -70,12 +70,14 @@
 # buy_zone_probe.py  queries the signals service, which the quant book
 #                    does not use. It measures a rate for the signal
 #                    strategy's entry rule and would mean nothing here.
-# latency_probe.py   answers whether a speed edge is reachable. It was
-#                    answered: no. The probe stays on the signal box
-#                    until that log is long enough to retire.
-# price_probe.py     this box already runs its own standalone copy from
-#                    an earlier cron block, on its own schedule. Two
-#                    copies writing one log would interleave.
+# latency_probe.py   RETIRED on both boxes 2026-12-06. It answered its
+#                    question -- no speed edge is reachable, p50 1150 ms
+#                    at the open against 418 ms with the market shut.
+# price_probe.py     RETIRED 2026-12-06. This box used to run a
+#                    standalone copy from a separate `robofolio quant
+#                    probe block`, removed with it. The question is
+#                    answered: this account is `DPB`, delayed ~15 min,
+#                    which is why Finnhub prices every order.
 
 # --- the supervisor: hourly at :40 UTC, every day -----------------------
 #
