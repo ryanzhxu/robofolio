@@ -32,12 +32,31 @@
 #   deploy/install.sh ubuntu@<quant-box> robofolio-quant.cron
 0 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.run --once >> $HOME/robofolio/runner.log 2>&1
 
-# --- price probe: is IBKR's feed live? weekdays -------------------------
-# 14:35=09:35 ET  15:05=10:05 ET  17:00=12:00 ET  20:55=15:55 ET
-35 14 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/price_probe.py >> $HOME/robofolio/price_probe.log 2>&1
-5 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/price_probe.py >> $HOME/robofolio/price_probe.log 2>&1
-0 17 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/price_probe.py >> $HOME/robofolio/price_probe.log 2>&1
-55 20 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/price_probe.py >> $HOME/robofolio/price_probe.log 2>&1
+# --- the price and latency probes have been RETIRED --------------------
+#
+# Both answered the question they existed to ask, and a probe that keeps
+# running after its answer is in is just a line in a log nobody reads.
+#
+# price_probe.py   7 runs/weekday across both boxes. Answer: this account
+#                  is unentitled. The signal box shows no price fields at
+#                  all during trading; the quant box is flagged `DPB`,
+#                  delayed ~15 min (measured 2026-11-19). That is why
+#                  Finnhub is the primary price source, and it is not a
+#                  thing that drifts day to day -- it changes when a
+#                  market-data subscription is bought, which is an event
+#                  we would know about.
+# latency_probe.py 3 runs/weekday. Answer: no. Order path p50 1150 ms at
+#                  the open, 418 ms with the market shut, so the gateway
+#                  roughly doubles under load. No speed edge is reachable
+#                  and the strategy was never built to need one.
+#
+# The scripts stay in deploy/ -- they are cheap to re-run by hand if a
+# subscription changes or the gateway's latency becomes suspect. What is
+# removed is the schedule.
+#
+# The BUY ZONE probe is deliberately kept below. It still measures a
+# live rate for the signal book's entry rule, and the digest surfaces it
+# as the `near-sup` line, so unlike these two it is still being read.
 
 # --- buy zone probe: would a corrected near-support rule find anything? -
 # 15:45=10:45 ET, clear of the runner (which finishes ~10:02) and in a
@@ -47,12 +66,6 @@
 # infrastructure is worth building. Reads only; places no orders and never
 # touches the strategy database.
 45 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/buy_zone_probe.py >> $HOME/robofolio/buy_zone_probe.log 2>&1
-
-# --- latency probe: is a speed edge reachable? weekdays, throwaway ------
-# 14:45=09:45 ET  16:00=11:00 ET  20:30=15:30 ET
-45 14 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/latency_probe.py >> $HOME/robofolio/latency_probe.log 2>&1
-0 16 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/latency_probe.py >> $HOME/robofolio/latency_probe.log 2>&1
-30 20 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/latency_probe.py >> $HOME/robofolio/latency_probe.log 2>&1
 
 # The one-shot that proved the round trip on 2026-11-18 has been removed.
 # It closed four positions through the maximum-hold exit: real sell
