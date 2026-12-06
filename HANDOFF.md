@@ -857,9 +857,11 @@ entries when you next touch either crontab.
 
 ## Where we left off — 2026-12-06
 
-Both boxes are byte-identical to `main` at `a73c78d` (verified by
-`sha256sum` on `deploy/daily_digest.py`). Nothing is mid-flight in the
-repo. Today is a Saturday; the next quant run is **Mon 2026-12-07
+Both boxes carry the current deployed tree, verified by `sha256sum` on
+`deploy/daily_digest.py` at `a73c78d`. `install.sh` syncs only
+`runner/`, `research/data/` and `deploy/`, so commits touching `docs/`
+or `research/*.py` leave the boxes correctly behind `main` — check the
+deployed three, not the tip. Nothing is mid-flight in the repo. Today is a Saturday; the next quant run is **Mon 2026-12-07
 10:20 ET** and the next digest **16:25 ET** the same day.
 
 ### Waiting on a human — in order of how soon it bites
