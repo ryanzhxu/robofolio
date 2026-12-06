@@ -456,11 +456,14 @@ That is the real decision at the end of the window:
    The account was verified flat (zero positions) on 2026-11-20. Check it
    is still flat before flipping.
 
-2. **Give it its own healthchecks.io check.** `ROBOFOLIO_HEALTHCHECK_URL`
-   is deliberately **unset** on the quant box. Reusing the signal box's
+2. **Give it its own healthchecks.io check.** Reusing the signal box's
    URL would let a missed *signal* run look answered by a quant ping,
-   which turns the dead-man's switch into a liability. Until it is set,
-   a quant run that never happens is invisible.
+   which turns the dead-man's switch into a liability.
+
+   **Done** — the two boxes carry distinct UUIDs and both ping. But the
+   check still cannot notify anyone, which is a separate and larger
+   problem; see "healthchecks.io has never been able to alert anyone"
+   under Open questions.
 
 ---
 
@@ -513,6 +516,88 @@ read `ticker` and returned `{}`, which masked a second bug), and the
 quant strategy now has both a design and a deployment.
 
 ### Carried, in rough order of how much they matter
+
+**healthchecks.io has never been able to alert anyone, on either box.
+Measured 2026-12-05, not inferred.** Both boxes have their own distinct
+`ROBOFOLIO_HEALTHCHECK_URL` and both ping correctly — the quant URL
+answers HTTP 200 from the quant box, so the UUID exists and egress
+works. What is missing is the other half: a notification channel on the
+healthchecks.io side.
+
+The evidence:
+
+- **Zero mail from healthchecks.io has ever arrived.** Not one message,
+  across the life of the project.
+- A `/fail` ping forces DOWN immediately, independent of the check's
+  schedule. One was sent to the quant check deliberately on 2026-12-05
+  (Saturday, market closed, restored with a success ping ~100s later).
+  **No notification arrived**, while unrelated mail reached the same
+  inbox minutes either side of it.
+- And a `/fail` has fired for real: `_CLEAN_STATUSES` is only
+  `("ok", "skipped")`, so the `degraded` signal session on 2026-11-16
+  pinged `/fail`. That check went DOWN and nobody was told.
+
+So the dead-man's switch is **decoration**. It cannot be fixed from
+here: a ping URL cannot read or change its own check's configuration,
+and healthchecks.io integrations can only be added in the browser.
+
+**What to do, ~2 minutes, on healthchecks.io:**
+
+1. Add an email integration for the account, and attach it to *both*
+   checks. This is the load-bearing step — everything else is tuning.
+2. Set the **quant** check's schedule to cron `20 15 * * 1-5` with
+   timezone **UTC**. Its runner is weekdays-only, so a simple "every 1
+   day" period false-alarms every Saturday and Sunday, and an alert that
+   cries wolf weekly is worse than none.
+3. Leave the **signal** check on a daily period. Its runner is
+   `0 15 * * *` — every day, seven days a week — so a period works and
+   there is nothing to change.
+
+Then confirm it by repeating the test above: `/fail`, wait, check mail,
+restore with a plain ping.
+
+**Until then the digest is the only channel known to deliver**, which is
+why the supervisor now reports through it. The digest cannot cover the
+case healthchecks exists for — Oracle reclaiming the box — as a dead box
+sends no digest either.
+
+**The hourly supervisor was failing into a log nobody read, and IBKR's
+contract lookup is unstable.** `runner/supervise.py` runs `40 * * * *`
+on both boxes and checks the invariants a run cannot see. Both cron
+files claimed its exit code was "surfaced by the digest". Nothing read
+that exit code — cron discards it — and the digest did not read its log
+either, so for its first two days every result went nowhere.
+
+Measured over the first 34 passes (2026-12-04 to 05): **8 failed.**
+`conids` 7 times and `reconciliation` once, the latter on a bare
+`HTTPError 500` from the gateway.
+
+The important part is the shape of the conid failures. EQR, MMC and BK
+each failed **three** passes and resolved correctly in others, and **the
+last pass of each day was clean both days.** So the obvious design —
+report the latest pass — would have printed "all ok" on both days while
+hiding all of it. That is the same instability the cron file already
+documented (MCD resolved to a CME futures contract in one audit and to
+NYSE McDonald's an hour later), and it is why the check is hourly.
+
+`checks_section` in `deploy/daily_digest.py` therefore aggregates the
+whole day and prints a ratio per failing check: `conids 5/24` is an
+unstable lookup, `24/24` is something broken. A failure also goes in the
+subject line, because the subject is the only part of the mail that is
+read every day.
+
+**Not yet answered:** whether an intermittent conid failure can actually
+reach an order. The supervisor only observes; `broker.resolve_conid` is
+called again at run time, and whether it hit the bad ordering during the
+10:20 window is not recorded anywhere.
+
+What is known: all 20 rows in `fills` are 20 distinct symbols, and a
+spot check on 2026-12-05 of NOW, HUBS, INTU and TJX had each resolving
+to the right USD company on a US venue, at prices agreeing with Finnhub
+to within the day's move. So no wrong-instrument fill has landed yet.
+That is a sample of four, not an audit — **the run does not record the
+conid it traded**, which is the gap worth closing, and it is one column
+in `log_fill`.
 
 **The signals service is still flaky, but one bad symbol no longer
 costs the session.** 72 of 435 names were lost on 2026-11-19, and one

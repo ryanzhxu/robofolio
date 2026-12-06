@@ -316,6 +316,96 @@ class TestProblemsSection(unittest.TestCase):
         self.assertLess(max(len(l) for l in out.splitlines()), 50)
 
 
+class TestChecksSection(unittest.TestCase):
+    """The supervisor's verdict has to reach the mail.
+
+    It had been failing on contract resolution every hour since it was
+    installed and nothing reported it, while the cron file claimed the
+    digest surfaced its exit code. These pin the claim down.
+    """
+
+    # Copied verbatim from the quant box's supervise.log, 2026-12-05.
+    REAL = [
+        "2026-12-05T22:40:01-05:00 [OK  ] config: allocation 100000, exposure 100000",
+        "2026-12-05T22:40:01-05:00 [OK  ] halt: not halted",
+        "2026-12-05T22:40:01-05:00 [OK  ] auth: gateway session authenticated",
+        "2026-12-05T22:40:01-05:00 [OK  ] reconciliation: 20 position(s) agree",
+        "2026-12-05T22:40:01-05:00 [OK  ] drawdown: drawdown 0.0008 of a 0.10 limit",
+        "2026-12-05T22:40:01-05:00 [OK  ] fill_sources: 3 of 20 recent fills at the limit",
+        "2026-12-05T22:40:01-05:00 [FAIL] conids: 2 of 60 did not resolve to a US stock: MMC, BK",
+        "2026-12-05T22:40:01-05:00 supervise finished: fail (7 checks)",
+    ]
+
+    def CLEAN(self, hour="23"):
+        out = [l.replace("[FAIL] conids: 2 of 60 did not resolve to a US stock: MMC, BK",
+                         "[OK  ] conids: 60 symbol(s) resolve to a US stock")
+               .replace("22:40", f"{hour}:40")
+               for l in self.REAL[:-1]]
+        return out + [f"2026-12-05T{hour}:40:01-05:00 supervise finished: ok (7 checks)"]
+
+    def test_a_real_failing_pass_names_the_check_and_the_symbols(self):
+        lines, failed = daily_digest.checks_section(self.REAL)
+        out = "\n".join(lines)
+        self.assertEqual(failed, 1)
+        self.assertIn("conids", out)
+        # The symbols are the only actionable part, so they must survive
+        # the column budget rather than being truncated away.
+        self.assertIn("MMC, BK", out)
+
+    def test_a_clean_day_is_one_line_and_raises_no_alarm(self):
+        lines, failed = daily_digest.checks_section(self.CLEAN())
+        self.assertEqual(failed, 0)
+        self.assertEqual(lines, ["  all ok across 1 pass(es)"])
+
+    def test_an_intermittent_failure_survives_a_clean_last_pass(self):
+        # The defect this section was redesigned around. Measured on the
+        # real log: 8 of the first 34 passes failed and the LAST pass of
+        # each day was clean, so reporting the latest pass would have said
+        # "all ok" on both days. The conid lookup is unstable, and a wrong
+        # contract that heals before anyone looks is the dangerous case.
+        lines, failed = daily_digest.checks_section(
+            self.REAL + self.CLEAN("23") + self.CLEAN("00")
+        )
+        out = "\n".join(lines)
+        self.assertEqual(failed, 1)
+        self.assertIn("MMC, BK", out)
+        # The ratio is the information: 1 of 3 is unstable, 3 of 3 is
+        # something broken, and they must not read alike.
+        self.assertIn("1/3", out)
+
+    def test_a_persistent_failure_reads_as_every_pass(self):
+        lines, _ = daily_digest.checks_section(self.REAL * 3)
+        self.assertIn("3/3", "\n".join(lines))
+
+    def test_a_warning_is_shown_but_is_not_counted_as_a_failure(self):
+        warned = self.REAL[:-2] + [
+            "2026-12-05T22:40:01-05:00 [WARN] config: ROBOFOLIO_HEALTHCHECK_URL is unset",
+            "2026-12-05T22:40:01-05:00 supervise finished: warn (7 checks)",
+        ]
+        lines, failed = daily_digest.checks_section(warned)
+        self.assertEqual(failed, 0)
+        self.assertIn("config", "\n".join(lines))
+
+    def test_a_silent_supervisor_is_stated_not_assumed_healthy(self):
+        # An empty log means the supervisor did not run, which is itself a
+        # problem. It must never render the same as "all checks passed".
+        lines, failed = daily_digest.checks_section([])
+        self.assertEqual(failed, 0)
+        self.assertIn("has not run", "\n".join(lines))
+
+    def test_an_unterminated_pass_is_not_reported_as_a_verdict(self):
+        # The digest can run while a pass is mid-flight. A partial pass has
+        # no "finished" line and must not be read as a result.
+        self.assertEqual(daily_digest.checks_section(self.REAL[:3])[0],
+                         ["  (supervisor has not run)"])
+
+    def test_a_failing_check_is_not_tinted_as_a_gain(self):
+        # WARN and UP are the same glyph, so a naive marker would have been
+        # classified "gain" and rendered green in the HTML part.
+        lines, _ = daily_digest.checks_section(self.REAL)
+        self.assertEqual(daily_digest.tone_of(lines[0]), "loss")
+
+
 class TestWholeShareQuantities(unittest.TestCase):
     def test_an_integral_quantity_loses_its_decimal_point(self):
         # Decimal("6.0") formats as "6.0" under :g because it keeps its
@@ -390,6 +480,27 @@ class TestMobileWidth(unittest.TestCase):
         for needle, _label in daily_digest._PROBLEM_KINDS:
             lines += [f"2026-11-19 x: {needle} detail here"] * 1234
         self.every_line(daily_digest.problems_section(lines))
+
+    def test_the_checks_block_fits(self):
+        self.every_line(daily_digest.checks_section(TestChecksSection.REAL)[0])
+
+    def test_a_long_check_detail_wraps_rather_than_overhanging(self):
+        # The conid check names every symbol it could not resolve, so its
+        # detail grows without bound as the universe does.
+        symbols = ", ".join(f"SYM{i}" for i in range(40))
+        lines, _ = daily_digest.checks_section([
+            f"2026-12-05T22:40:01-05:00 [FAIL] conids: 40 of 60 did not resolve: {symbols}",
+            "2026-12-05T22:40:01-05:00 supervise finished: fail (7 checks)",
+        ])
+        self.every_line(lines)
+        self.assertIn("SYM39", "\n".join(lines))
+
+    def test_a_check_name_alone_cannot_widen_the_mail(self):
+        lines, _ = daily_digest.checks_section([
+            f"2026-12-05T22:40:01-05:00 [FAIL] {'n' * 200}: detail",
+            "2026-12-05T22:40:01-05:00 supervise finished: fail (1 checks)",
+        ])
+        self.every_line(lines)
 
     def test_a_trade_line_fits_at_implausible_sizes(self):
         wide = trade(symbol="GOOGL", quantity=Decimal("9999"),
@@ -490,9 +601,11 @@ class TestAssembledMessageWidth(unittest.TestCase):
             symbol="GOOGL", quantity=Decimal("9999"), price=Decimal("9999.99")
         ))]
         probes = daily_digest.probe_line("Order path test (one-shot)", Path("/nonexistent"), "x")
+        checks, _ = daily_digest.checks_section(TestChecksSection.REAL)
         return daily_digest.build_lines(
             datetime(2026, 11, 19, 16, 15, tzinfo=timezone.utc), Cfg(),
             summary, state, trades, 1, probes or ["  Probe          ran 1x"],
+            checks,
         )
 
     def test_the_book_label_does_not_overflow_the_budget(self):
