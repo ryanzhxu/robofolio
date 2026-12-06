@@ -1,13 +1,16 @@
 # robofolio — handoff
 
-Written 2026-11-13, revised **2026-11-20**. Read this before changing
+Written 2026-11-13, revised **2026-12-06**. Read this before changing
 anything; it records *why* things are the way they are, which the code
 cannot tell you.
 
-**If you are picking this up after a break, read "The week ahead" first**
-— the quant book is mid-experiment with a decision waiting at the end of
-it, and a dated window is the one thing in here that goes stale on its
-own.
+**If you are picking this up after a break, read "Where we left off"
+at the bottom** — it carries the dated state and what is waiting on a
+human. Everything above it is standing context.
+
+Both books are now live on paper. The dry-run window described under
+"The week ahead" **closed on 2026-12-01**; that section is kept as a
+record of what the window did and did not prove, not as instructions.
 
 The canonical design is
 `docs/superpowers/specs/2026-11-11-daily-paper-trading-runner-design.md`
@@ -19,8 +22,7 @@ wrong, and what is still open.
 
 ## Where it stands
 
-Both strategies are now built and deployed. The signal book trades live
-paper; the quant book is in a dry-run window that ends next week.
+Both strategies are built, deployed, and placing real paper orders.
 
 | | signal | quant |
 |---|---|---|
@@ -33,7 +35,8 @@ paper; the quant book is in a dry-run window that ends next week.
 | Entry point | `python3 -m runner.run` | `python3 -m runner.runquant` |
 | Cron file | `deploy/robofolio.cron` | `deploy/robofolio-quant.cron` |
 | Runs at | 10:00 ET daily | 10:20 ET weekdays |
-| `ROBOFOLIO_DRY_RUN` | `false` — real paper orders | **`true`** — simulated |
+| `ROBOFOLIO_DRY_RUN` | `false` — real paper orders | `false` since 2026-12-01 |
+| Healthcheck UUID | `02c63f77…` | `0123759c…` (distinct, by design) |
 | Allocation | $10,000 / 5 positions | $100,000 / 20 positions |
 | Market data | Finnhub (IBKR unentitled) | Finnhub (IBKR `DPB`, 15-min) |
 
@@ -48,10 +51,17 @@ maximum-hold exit on 2026-11-18, real sell orders, all four filled better
 than their limits, with fill prices and commissions recorded from the
 broker.
 
-**The quant book has never placed a real order.** It is deliberately in
-dry-run. It is a *labelled experiment with no measured edge* — read the
-module docstring in `runner/quant.py` before drawing any conclusion from
-its results, and see "The research, and what it concluded" below.
+**The quant book is live and has placed real orders.** The flag flipped
+2026-12-01 with the dry-run book moved aside in the same change
+(`quant.db.dryrun`), and the first 20 real orders went in on 2026-12-02.
+
+It remains a *labelled experiment with no measured edge*, and that is
+not a formality — the configuration it runs was chosen for being
+approximately flat in both halves of a split sample, and **that evidence
+did not survive a fresh corpus draw** (see the refresh spec). Read the
+module docstring in `runner/quant.py` and "The research, and what it
+concluded" below before drawing any conclusion from its results. A good
+week is not a result.
 
 ### The two systems
 
@@ -641,15 +651,24 @@ is measuring beta rather than opportunity — which is the same failure
 mode that produced 60 qualifying candidates in a single market-wide
 selloff.
 
-**The quant book's exit path has never run live**, and the dry-run
-window will not exercise it either. See "The week ahead".
+**The quant book's exit path has never run live.** The dry-run window
+did not exercise it, and nor has the live book yet — every position is
+still inside its hold. It fires for the first time on **Mon 2026-12-14**,
+when all 20 positions mature on the same session because they were all
+opened 2026-12-02 and the hold counts calendar days. Twenty simultaneous
+sells, first run, unattended. See "Where we left off".
 
 **The USD margin debit is still there.** The account is CAD-base with
 `autoFx` false, so FX was never actually removed from the experiment —
 it was only made invisible. Converting CAD→USD once would remove it.
 
-**IBKR Pro is still on Fixed, not Tiered.** Worth ~0.3 pp/yr at the
-quant book's turnover and ~0.1 pp at signal pace. User-owned task.
+**IBKR Pro is still on Fixed, not Tiered.** This file says it is worth
+~0.3 pp/yr at the quant book's turnover and ~0.1 pp at signal pace.
+**`2026-11-16-quant-strategy-design.md` says Tiered ≈ Fixed for a
+liquidity taker, which contradicts it**, and a `whatif` returned a $0.23
+Tiered commission on 1 share — inconsistent with Fixed's $1.00 minimum
+and never chased down. Resolve the contradiction before switching;
+neither number has been verified against a real fill. User-owned task.
 
 **The monorepo's `main` is ~264 files and 42k insertions behind the code
 actually in production**, which lives on
@@ -803,8 +822,8 @@ kill switch has no programmatic un-halt, on purpose.
 `IBEAM_ACCOUNT/PASSWORD`, `ROBOFOLIO_ACCOUNT_ID/DB_PATH/DRY_RUN/`
 `HEALTHCHECK_URL/FINNHUB_KEY/RESEND_API_KEY/RESEND_FROM/RESEND_TO`.
 
-`ROBOFOLIO_DRY_RUN` is **`false` on the signal box** — it places real
-paper orders — and **`true` on the quant box**. Only the exact string
+`ROBOFOLIO_DRY_RUN` is **`false` on both boxes** — the quant box since
+2026-12-01 — so both place real paper orders. Only the exact string
 `"false"` enables real orders; anything else, including a typo, is
 dry-run.
 
@@ -833,3 +852,69 @@ quant box's entitlement question (`DPB`, delayed ~15 min, 2026-11-19);
 that box's standalone copy can go too, now that the answer is recorded
 here. `order_path_test.py` is already unscheduled. Delete their cron
 entries when you next touch either crontab.
+
+---
+
+## Where we left off — 2026-12-06
+
+Both boxes are byte-identical to `main` at `a73c78d` (verified by
+`sha256sum` on `deploy/daily_digest.py`). Nothing is mid-flight in the
+repo. Today is a Saturday; the next quant run is **Mon 2026-12-07
+10:20 ET** and the next digest **16:25 ET** the same day.
+
+### Waiting on a human — in order of how soon it bites
+
+1. **Attach a notification channel to both healthchecks.io checks.**
+   ~2 minutes, browser only. Until it is done the dead-man's switch
+   cannot tell anyone anything, which is the single largest hole in the
+   monitoring. Then set the **quant** check to cron `20 15 * * 1-5`
+   in **UTC** (weekdays-only runner); leave the **signal** check on a
+   daily period (`0 15 * * *`, seven days a week). Full evidence under
+   "healthchecks.io has never been able to alert anyone" in Open
+   questions.
+
+2. **Mon 2026-12-14 — all 20 quant positions mature together.** The
+   calendar-day hold means they were all opened 2026-12-02 and all hit
+   `quant_hold_days` on the same session. This will be the **first ever
+   execution of the max-hold exit on the quant book**, and it is 20
+   simultaneous sells through a Finnhub-paced quote loop. Worth watching
+   live rather than reading afterwards. A calendar reminder exists.
+
+3. **IBKR Pro Fixed → Tiered: still undecided, and the file contradicts
+   itself.** This document says ~0.3 pp/yr; the design spec says Tiered
+   ≈ Fixed for a liquidity taker. A `whatif` returned a $0.23 Tiered
+   commission on 1 share, which does not match Fixed's $1.00 minimum and
+   was never chased down. Resolve the contradiction before acting; it
+   affects the real accounts as well as the paper mirrors.
+
+### Settled in this pass, so nobody re-opens it
+
+- **`tif: DAY` means `CLOSE`** on this gateway — verified against a real
+  order, not documentation. We expire at the close and carry no overnight
+  exposure. **And there is no verified route to the overnight session:**
+  `exchange: IBEOS` and `outsideRth: true` are silently ignored. See
+  `docs/superpowers/specs/2026-12-06-trading-hours-and-overnight-routing.md`,
+  including the one result there with a shelf life.
+- **The 15% stop's effect is unmeasurable from daily bars** — a 12-point
+  bracket straddling the no-stop case, and the optimistic end is known
+  wrong. Section in `research/backtest.py`.
+- **The supervisor now reports through the digest**, aggregating the day
+  rather than sampling the latest pass.
+
+### Known-failing, accepted for now
+
+`conids` fails intermittently — EQR, MMC and BK each failed 3 of 24
+passes and resolved correctly in others. It is IBKR's secdef hit
+ordering, not our code, and `_usd_stock` already discriminates on
+currency. The digest will now say so every day. **The gap worth closing
+is that the run does not record the conid it traded**, so an
+intermittent failure that reached an order could not be proven after
+the fact. One column in `log_fill`.
+
+### Still carried from before, unchanged
+
+`runner/signals.py` has no retry or backoff; the dead tickers in
+`runner/universe.py` are unpruned; the error class per failure is
+unlogged. v3 of the corpus is **local-only on the mini**, not in R2
+(bucket at 4.98 of 8 GiB). There is no cron on the mini for Option B or
+the corpus refresh — both are run by hand.
