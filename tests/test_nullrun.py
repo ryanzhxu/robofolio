@@ -27,10 +27,25 @@ class TestPickerSeamIsBackwardCompatible(unittest.TestCase):
         # behaviour by omitting it.
         self.assertIsNone(inspect.signature(bt.run).parameters["picker"].default)
 
-    def test_picker_is_the_last_parameter(self):
-        # Appended rather than inserted: `main` passes allocation through
-        # stop_fill positionally, and inserting would silently shift them.
-        self.assertEqual(list(inspect.signature(bt.run).parameters)[-1], "picker")
+    def test_the_positional_prefix_main_relies_on_is_unchanged(self):
+        # `main` calls run(...) positionally all the way through stop_fill.
+        # Any new parameter must be APPENDED after that prefix -- inserting
+        # one would silently shift allocation, costs, the stop and the fill
+        # model into each other's places. Asserting the prefix rather than
+        # "x is last" means this keeps working as more seams are added.
+        prefix = [
+            "data", "days", "spec", "allocation", "per_share", "minimum",
+            "sector_of", "returns", "universe", "volumes", "lows",
+            "stop", "stop_fill",
+        ]
+        self.assertEqual(list(inspect.signature(bt.run).parameters)[:len(prefix)], prefix)
+
+    def test_every_extra_seam_defaults_to_none(self):
+        # A seam that defaults to anything else changes the strategy for
+        # every existing caller the moment it is added.
+        params = inspect.signature(bt.run).parameters
+        for extra in ("picker", "scorer"):
+            self.assertIsNone(params[extra].default, extra)
 
 
 class TestRandomPicker(unittest.TestCase):

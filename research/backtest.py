@@ -299,6 +299,31 @@ overstated as a *deficit* by roughly a point, and -- far more important
 -- **alpha-against-passive cannot distinguish "no signal" from
 "unlucky". A null can.** Quote one.
 
+### The rest of the family, and what the stop actually does
+
+Same window, same 5,000-replica null, v2:
+
+    run                      strategy   null mean   null sd      p
+    sector (live config)      -4.48%      -1.09%      3.18     0.86
+    raw                       -2.14%      -1.07%      3.20     0.62
+    beta                      +0.28%      -1.05%      3.13     0.34
+    sector + 15% stop         -0.26%      +0.14%      3.08     0.55
+
+**Every member of the family is inside its null.** `beta` is the only one
+with positive alpha and it sits at the 34th percentile -- two thirds of
+random draws did worse, which is not a finding, it is a coin.
+
+The stop row is the useful one. A 15% stop lifts the **null** mean from
+-1.09% to **+0.14%**, so it improves a *randomly selected* book of this
+shape by ~1.2 pp/yr. The stop is a risk-reduction device that helps
+anything, not an edge. Of the 4.2 pp the stop appeared to add to the
+strategy, about 1.2 pp is that effect and the remainder is inside one
+standard deviation. And the strategy *with* a stop is still slightly
+worse than a random book with the same stop.
+
+So: keep the stop because it reduces drawdown, never because it adds
+alpha.
+
 ### Cost, so this is repeatable
 
 The whole measurement is 10,000 backtests. It ran in **18 minutes** on 16
@@ -698,7 +723,8 @@ def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: fl
         volumes: dict[str, dict[str, float]] | None = None,
         lows: dict[str, dict[str, float]] | None = None,
         stop: float = 0.0, stop_fill: str = "level",
-        picker: Callable[[list, int], list] | None = None) -> Result:
+        picker: Callable[[list, int], list] | None = None,
+        scorer: Callable[..., float | None] | None = None) -> Result:
     """Walk forward over non-overlapping holding periods.
 
     Non-overlapping deliberately: it makes every period an independent
@@ -764,7 +790,23 @@ def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: fl
                     continue
                 if statistics.median(liquid) < MIN_DOLLAR_VOLUME:
                     continue
-            rows.append((s / a - 1.0, symbol, b, c))
+            # `scorer` lets a caller rank on something other than the
+            # lookback return, which is the only thing this file has ever
+            # ranked on. Default None is that return, unchanged.
+            #
+            # The eligibility checks above run FIRST and are deliberately
+            # not delegated: every feature is then screened over the same
+            # eligible set, so two cells differ only in how they order it,
+            # never in which names they could have held. That also keeps a
+            # single random-selection null valid across the whole screen.
+            if scorer is None:
+                score = s / a - 1.0
+            else:
+                score = scorer(symbol, series, days, index, lookback,
+                               volumes, lows)
+                if score is None:
+                    continue
+            rows.append((score, symbol, b, c))
         ranked = rank(rows, spec.signal, sector_of or {}, returns or {}, universe, index)
         if len(ranked) < positions * 4:
             index += hold
