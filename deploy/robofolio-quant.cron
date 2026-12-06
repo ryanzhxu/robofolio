@@ -91,6 +91,12 @@
 #
 # It reads only. It cannot place an order, write a book, set state or
 # clear a halt; tests/test_supervise.py asserts that by reading the
-# module source. Exit code 1 on any FAIL, which the digest surfaces.
+# module source. Exit code 1 on any FAIL.
+#
+# Nothing reads that exit code -- cron discards it. The digest is what
+# surfaces the result, and it aggregates the whole day rather than
+# sampling the latest pass: 8 of the first 34 passes failed and the last
+# pass of each day was clean, so a latest-pass report would have shown
+# "all ok" on both days.
 40 * * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.supervise --once >> $HOME/robofolio/supervise.log 2>&1
 # <<< robofolio quant managed block <<<

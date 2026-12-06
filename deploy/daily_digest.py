@@ -51,6 +51,7 @@ nothing at all, which is worse than a digest with a gap in it.
 import os
 import sqlite3
 import sys
+import textwrap
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -70,6 +71,12 @@ SOURCES = [
     ("Latency probe", HOME / "latency_probe.log"),
     ("Order path test (one-shot)", HOME / "order_path_test.log"),
 ]
+
+# Deliberately NOT in SOURCES, which renders one "ran Nx" line per entry.
+# The supervisor runs hourly, so "ran 24x" is the least interesting thing
+# about it -- the whole point of the module is the invariants a run cannot
+# see, and what matters is the verdict. It gets a section of its own.
+SUPERVISOR_LOG = HOME / "supervise.log"
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -428,6 +435,91 @@ def problems_section(lines: list[str]) -> list[str]:
     return found or ["  (none)"]
 
 
+def supervisor_passes(lines: list[str]) -> list[list[str]]:
+    """Today's supervisor passes, split on their own "finished" lines.
+
+    A partial pass at the tail -- the digest can run while one is in
+    flight -- is dropped rather than reported, because a pass with no
+    verdict line has no verdict.
+    """
+    passes: list[list[str]] = []
+    current: list[str] = []
+    for line in lines:
+        current.append(line)
+        if "supervise finished" in line:
+            passes.append(current)
+            current = []
+    return passes
+
+
+def checks_section(lines: list[str]) -> tuple[list[str], int]:
+    """What the supervisor found today, and how many checks failed.
+
+    This exists because the supervisor was writing FAILs to a log nobody
+    read. `deploy/robofolio-quant.cron` claimed "the digest surfaces" its
+    exit code and that was untrue: it had been failing on contract
+    resolution since it was installed on 2026-12-04 and nothing reported
+    it. The digest is the only notification channel this project has that
+    is known to deliver, so anything that needs to be seen comes here.
+
+    **The day is aggregated, not sampled at the end.** Reporting the
+    latest pass was the obvious design and it was wrong. Measured over the
+    first 34 passes: 8 failed, and the *last* pass of each day was clean
+    both days, so a latest-pass section would have reported "all ok" while
+    hiding every one of them. The conid check fails intermittently because
+    IBKR's secdef hit ordering is unstable -- EQR, MMC and BK each failed
+    three passes and resolved correctly in others -- and an intermittent
+    wrong-contract resolution is the dangerous case precisely because it
+    heals before anyone looks.
+
+    So each failing check is one line carrying how many of the day's
+    passes it failed. The ratio is the information: 7/24 is an unstable
+    lookup, 24/24 is something broken.
+
+    Only failures and warnings are rendered. A list of seven OKs trains
+    the reader to skip the section, and a skipped section is the state
+    this change is fixing.
+
+    Detail is wrapped rather than truncated. "2 of 60 did not resolve to a
+    US stock: MMC, BK" is 48 columns against a budget of 31, and the part
+    that would be cut -- the symbols -- is the only part that tells you
+    where to look.
+    """
+    passes = supervisor_passes(lines)
+    if not passes:
+        return ["  (supervisor has not run)"], 0
+
+    counts: dict[str, int] = {}
+    fails: set[str] = set()
+    latest: dict[str, str] = {}
+    for block in passes:
+        for line in block:
+            if "[FAIL]" not in line and "[WARN]" not in line:
+                continue
+            # "<stamp> [FAIL] conids: 2 of 60 did not ..." -- the stamp
+            # carries no "]" of its own, so the first one ends the tag.
+            name, _, detail = line.split("]", 1)[1].strip().partition(":")
+            name = name.strip()
+            counts[name] = counts.get(name, 0) + 1
+            latest[name] = detail.strip()
+            if "[FAIL]" in line:
+                fails.add(name)
+
+    total = len(passes)
+    if not counts:
+        return [f"  all ok across {total} pass(es)"], 0
+
+    out: list[str] = []
+    for name in sorted(counts, key=lambda n: (-counts[n], n)):
+        # "!" rather than the WARN arrow. The arrows carry a *direction*
+        # and `tone_of` reads them that way -- it would have tinted a
+        # failing check green, because WARN and UP are the same glyph and
+        # only `problems_section`'s "Nx  " shape distinguishes them.
+        out.append(f"  ! {name} {counts[name]}/{total}"[:WIDTH])
+        out += [f"    {row}" for row in textwrap.wrap(latest[name], WIDTH - 4)]
+    return out, len(fails)
+
+
 def probe_line(title: str, path: Path, date_stamp: str) -> list[str]:
     """One line per probe, plus any headline worth reading daily.
 
@@ -511,6 +603,10 @@ def tone_of(line: str) -> str | None:
         return "rule"
     if WARN in line and "x  " in line:
         return "warn"
+    # A failing supervisor check. No other section emits a leading "!",
+    # and it is tested before the arrows because a check has no direction.
+    if stripped.startswith("! "):
+        return "loss"
     if "NO - the next run will halt" in line:
         return "loss"
     if DOWN in line:
@@ -657,7 +753,7 @@ def gather(cfg, date_stamp: str) -> dict:
 
 
 def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
-                trade_count, probes: list[str]) -> list[str]:
+                trade_count, probes: list[str], checks: list[str]) -> list[str]:
     """The whole message as lines.
 
     Separate from `main` so the column budget can be asserted against the
@@ -687,6 +783,7 @@ def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
     lines += positions_section(state["positions"])
     lines += [""] + heading("TODAY'S RUN") + run_section(summary, state["reconciled"])
     lines += [""] + heading("PROBLEMS") + problems_section(summary["lines"])
+    lines += [""] + heading("CHECKS") + checks
     if probes:
         lines += [""] + heading("PROBES") + probes
     lines += [
@@ -713,6 +810,7 @@ def main() -> int:
     probes: list[str] = []
     for title, path in SOURCES[1:]:
         probes += probe_line(title, path, date_stamp)
+    checks, failed_checks = checks_section(todays_entries(SUPERVISOR_LOG, date_stamp))
 
     equity = state["equity"]
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"
@@ -722,12 +820,19 @@ def main() -> int:
     # address on the same schedule, and without it the only thing
     # separating a signal digest from a quant one is the equity figure.
     label = f" {cfg.book}" if cfg.book else ""
+    # A failure goes in the subject, ahead of the trade count, because the
+    # subject is the only part of this mail that gets read every day. It
+    # sits after the date so the recognisable prefix is unchanged and a
+    # filter on it still matches.
+    alarm = f"{failed_checks} CHECK(S) FAILED \u00b7 " if failed_checks else ""
     subject = (
-        f"robofolio{label} {date_stamp}: "
+        f"robofolio{label} {date_stamp}: {alarm}"
         f"{trade_count_suffix(trade_count)} \u00b7 {headline}"
     )
 
-    lines = build_lines(now_et, cfg, summary, state, trades, trade_count, probes)
+    lines = build_lines(
+        now_et, cfg, summary, state, trades, trade_count, probes, checks
+    )
     body = "\n".join(lines) + "\n"
     sent = notify.send(subject, body, html=to_html(lines, subject))
     print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
