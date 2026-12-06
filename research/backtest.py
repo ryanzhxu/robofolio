@@ -375,7 +375,7 @@ import statistics
 import sys
 from array import array
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -647,7 +647,8 @@ def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: fl
         returns: dict[str, array] | None = None, universe: array | None = None,
         volumes: dict[str, dict[str, float]] | None = None,
         lows: dict[str, dict[str, float]] | None = None,
-        stop: float = 0.0, stop_fill: str = "level") -> Result:
+        stop: float = 0.0, stop_fill: str = "level",
+        picker: Callable[[list, int], list] | None = None) -> Result:
     """Walk forward over non-overlapping holding periods.
 
     Non-overlapping deliberately: it makes every period an independent
@@ -720,7 +721,13 @@ def run(data, days, spec: Spec, allocation: float, per_share: float, minimum: fl
             continue
 
         ranked.sort(reverse=spec.reverse)
-        picked = ranked[:positions]
+        # `picker` exists so a null can reuse this entire function unchanged.
+        # Everything downstream -- sizing, both commissions, the passive
+        # benchmark, the period bookkeeping -- is identical no matter how the
+        # names are chosen, so swapping only the selection isolates the
+        # question "is the signal better than drawing from the same eligible
+        # set at random?" Default None is the strategy, byte for byte.
+        picked = ranked[:positions] if picker is None else picker(ranked, positions)
         per_position = allocation / positions
 
         net = 0.0
