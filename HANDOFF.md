@@ -558,13 +558,51 @@ the third.
 - **"The integration is unconfirmed."** Wrong. Its status reads **Ready
   to deliver** (2026-12-06). It is confirmed and functional as far as
   healthchecks is concerned.
-- **"It points at the wrong address."** A red herring, and worth
-  recording so it is not chased again. The integration is set to
-  `ryanxu282@gmail.com` while the account is `ryan.xu282@gmail.com` —
-  but **Gmail ignores dots**, so both are the same mailbox and cannot
-  even be registered separately. Proof rather than theory: every
-  robofolio digest in that inbox is addressed to the **dotless** form
-  and arrives.
+- **"It points at the wrong address."** Still open, because the address
+  was never actually read. See below — the claim that it was the dotless
+  variant came from a tool artifact, not from the integration.
+
+### Gmail really does ignore dots, and the first evidence for it was bogus
+
+Challenged and checked properly on 2026-12-06. The conclusion holds;
+the reasoning behind it did not.
+
+**Verified, three independent ways:**
+
+1. Google's own help pages, twice: *"If your email is
+   johnsmith@gmail.com, you own all dotted versions"* and
+   *"johnsmith@gmail.com and j.o.h.n.s.m.i.t.h@gmail.com are the same
+   address and go to one inbox."*
+2. The documented exception, which does **not** apply here: *"If you
+   use Gmail through work, school, or other organization… dots do
+   change your address."* The account is `@gmail.com`, not Workspace.
+3. A live send to the dotless form. Raw header
+   `To: ryanxu282@gmail.com`, and the message landed with label
+   `INBOX`. Subject `claude dot-test 06A4F2`, left in place so the
+   result can be re-read.
+
+**The retracted part. `toRecipients` from the Gmail connector strips
+dots.** The digests were cited as proof that the dotless form delivers,
+because the connector reported their recipient as `ryanxu282@gmail.com`.
+The raw MIME says otherwise:
+
+    Delivered-To: ryan.xu282@gmail.com
+    To: ryan.xu282@gmail.com
+
+and `ROBOFOLIO_RESEND_TO=ryan.xu282@gmail.com` on both boxes. So the
+digests go to the **dotted** form; the dotless reading was the
+connector normalising a field.
+
+Two consequences:
+
+- **Read `messageFormat=RAW` before asserting anything about an
+  address.** The convenience field is normalised and will quietly agree
+  with whatever you already believe.
+- **The healthchecks integration's address is still unknown here.** It
+  was inferred from the same artifact. If it is a dot variant it is
+  harmless, per the above; if it is a different string — a dropped
+  character, a wrong domain — it is the whole bug. Only the browser can
+  say.
 
 Also retract an unsupported claim made here earlier: "not in spam, not
 in trash". **The Gmail connector cannot see spam** — it filters spam and
