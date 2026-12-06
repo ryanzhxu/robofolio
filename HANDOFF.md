@@ -950,7 +950,7 @@ market-data subscription is bought, which is an event we would know
 about.
 
 The scripts stay in `deploy/` and are cheap to run by hand. **11 of the
-19 scheduled jobs across the two boxes were these two probes.** What
+18 scheduled jobs across the two boxes were these two probes**, leaving 7. What
 remains per box is the runner, the digest and the hourly supervisor,
 plus the buy-zone probe on the signal box.
 
