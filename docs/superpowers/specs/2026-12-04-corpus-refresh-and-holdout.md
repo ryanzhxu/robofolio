@@ -211,3 +211,95 @@ drawn from the same vintage.
 The honest summary of the research position is now: **four strategies
 tested, none beat the universe, and the one cell chosen for consistency
 does not survive a fresh draw of the data.**
+
+---
+
+## The three vintages, and why all of them are kept
+
+    vintage  built        where    symbols  data through   role
+    v1       2026-07-14   laptop     4,632  2026-07-10     every prior result
+    v2       2026-12-04   laptop     4,572  2026-12-04     the refresh
+    v3       2026-12-05   MINI       4,573  2026-12-05     a control
+
+They differ in three ways at once, which is why cross-vintage work is
+delicate:
+
+1. **Date coverage.** v1 stops 2026-07-10, five months before the live
+   book started trading. v2 and v3 are current.
+2. **Universe membership.** Each is drawn from the *currently listed*
+   NASDAQ common stocks at build time. v1 had 4,632; by December 60 had
+   delisted, giving 4,572; one more appeared overnight, giving 4,573. A
+   delisted name vanishes from the **entire history**, not just the
+   tail.
+3. **Price values.** Adjusted prices are restated on every dividend, so
+   the same symbol on the same date differs between vintages — KMI's
+   close for 2026-07-13 is 32.2400 in v1 and 31.6604 on a fresh fetch,
+   a 1.80% gap.
+
+A vintage is therefore a point-in-time artifact: the only thing that can
+reproduce a result measured against it. None can be deleted without
+losing the ability to check the work that used it.
+
+## Vintage differences are real, not measurement noise
+
+v3's purpose. Built one day after v2 and on a **different machine**, so
+if v2 and v3 agree while v1 differs, the gap is genuine universe drift
+rather than noise or a machine artifact.
+
+`--signal sector --lookback 5 --hold 10 --positions 20`,
+`--start 2019-03-01 --end 2026-07-10` forced on all three:
+
+    vintage  symbols  periods   net/yr  passive    alpha   edge pp
+    v1          3195      183   11.49%   12.34%   -0.85%     -49.3
+    v2          3250      183    7.12%   11.60%   -4.48%     -77.9
+    v3          3253      183    6.51%   11.58%   -5.07%     -82.1
+
+    VERDICT: NEGATIVE -- spread 4.22 pp
+
+**v2 and v3 land within 0.6 pp of each other; v1 sits 3.6 pp away.** Two
+independent builds, five months after v1, agreeing with each other and
+disagreeing with it. Had the earlier v1-to-v2 gap been noise, v3 would
+have scattered randomly instead of landing beside v2. So the drift is
+real.
+
+The machine is not a confound either, measured directly: the same five
+symbols downloaded on both machines minutes apart differ by at most
+**0.0002%** on any close, and the most recent row is bit-identical.
+CDNS, the only non-dividend payer of the five, is byte-identical
+throughout. Laptop and mini run different pandas (3.0.3 vs 3.1.2) and
+yfinance (1.4.1 vs 1.8.0) and it still does not matter at this
+magnitude — four orders smaller than the 1.8% restatement being
+measured.
+
+## No single number from this harness means much
+
+Shifting the window start by **eight days** — 2019-02-21 to 2019-03-01 —
+moved every alpha by more than 5 pp:
+
+    window from   v1       v2        v3
+    2019-02-21    -6.26%   -12.14%   -7.37%
+    2019-03-01    -0.85%    -4.48%   -5.07%
+
+Only the **sign** survived, and only because it was consistent across
+every draw. That is the reason `research/revalidate.py` reports a spread
+and refuses single-vintage verdicts, and why its accept bar is
+asymmetric: a negative result is actionable at any spread, a positive
+one has to reproduce.
+
+## The incomparability guard earned its keep immediately
+
+The first three-way attempt passed `--start 2019-02-21` to all three and
+came back:
+
+    VERDICT: INCOMPARABLE -- vintages span different windows
+      [('2019-02-21','2026-07-09'), ('2019-02-26','2026-07-09')]
+
+One vintage's first qualifying session was **five days later** than the
+others, because three extra listings changed which dates count as "most
+of the universe trading". The `--start` flag filters the session list; it
+does not guarantee two vintages share a first session.
+
+Without that check the three alphas would have been read as comparable
+and v2 reported as an outlier. **A forced window is necessary but not
+sufficient — the resulting sessions have to be checked for agreement,
+which is what `verdict` does before comparing anything.**
