@@ -259,6 +259,56 @@ it is the only cell that is approximately flat in both (+0.38%,
 -0.97%) rather than swinging by ten points. A consistent zero is a
 better basis for a comparison than an inconsistent positive.
 
+## The null: the signal is indistinguishable from a hat (2026-12-06)
+
+Every result above is quoted as alpha **against owning the eligible
+universe**. That was the wrong comparison, and it could never answer the
+question it was being used for.
+
+`research/nullrun.py` draws random portfolios from exactly the set the
+strategy picked from, each period, under the identical sizing, both
+commissions, the same schedule and the same period bookkeeping -- only
+the selection differs. 5,000 replicas per vintage, `--signal sector
+--lookback 5 --hold 10 --positions 20`, `--start 2019-03-01 --end
+2026-07-10`:
+
+    vintage  strategy  sharpe   null mean   null sd   p5      p95     random >= strategy
+    v2        -4.48%    0.21     -1.09%      3.18   -6.26%  +4.25%   4298/5000  (p 0.86)
+    v1        -1.27%    0.33     -1.47%      3.20   -6.68%  +3.86%   2340/5000  (p 0.47)
+
+**On v1 the strategy sits at the 53rd percentile of random selection.**
+It is statistically identical to drawing twenty names out of a hat. On v2
+it sits at the 14th -- worse than random, but 1.07 standard deviations
+below the null mean, comfortably inside the distribution.
+
+So the conclusion is sharper than "it does not beat the universe", which
+was already known. **The ranking rule carries no measurable information
+about forward returns.** Not a weak edge; no detectable edge.
+
+### What the passive benchmark was hiding
+
+Random 20-name selection *itself* loses **1.1-1.5%/yr** against the
+universe it is drawn from. That is the cost of concentration plus two
+commissions on twenty names, and it is the honest floor for any book of
+this shape.
+
+So `-4.48%` was never "the signal destroys 4.5 points a year". About a
+quarter of it is the shape of the book, and the rest is inside one
+standard deviation of noise. Every alpha figure in this file is
+overstated as a *deficit* by roughly a point, and -- far more important
+-- **alpha-against-passive cannot distinguish "no signal" from
+"unlucky". A null can.** Quote one.
+
+### Cost, so this is repeatable
+
+The whole measurement is 10,000 backtests. It ran in **18 minutes** on 16
+vCPU, because `nullrun.py` loads the corpus once and forks rather than
+spawning a process per run: of a 100.3 s invocation, `load()` is 97.3 s
+and the simulation is ~3 s. Measured throughput 9-10 replicas/second
+against the ~0.01/s that process-per-cell gives.
+
+Artefacts in `research/results/`.
+
 ## The stop, and why daily bars cannot price it (2026-12-05)
 
 `--stop` and `--stop-fill` were added to answer one question: does the
