@@ -938,12 +938,27 @@ Fine for a personal experiment; it does not follow this code if monetised.
 `deploy/price_probe.py`, `deploy/latency_probe.py` and
 `deploy/order_path_test.py` are diagnostics, not strategy.
 
-The **latency probe** has served its purpose — no speed edge is
-reachable at 1,150 ms — and can go. The **price probe** answered the
-quant box's entitlement question (`DPB`, delayed ~15 min, 2026-11-19);
-that box's standalone copy can go too, now that the answer is recorded
-here. `order_path_test.py` is already unscheduled. Delete their cron
-entries when you next touch either crontab.
+**Both are now unscheduled, 2026-12-06.** They answered their
+questions, and a probe that keeps running after its answer is in is a
+line in a log nobody reads. The **latency probe** (3 runs/weekday):
+no speed edge is reachable — order path p50 1,150 ms at the open
+against 418 ms with the market shut. The **price probe** (7
+runs/weekday across both boxes): the account is unentitled — no price
+fields at all on the signal box during trading, `DPB` and ~15 min
+delayed on the quant box. Neither drifts day to day; they change when a
+market-data subscription is bought, which is an event we would know
+about.
+
+The scripts stay in `deploy/` and are cheap to run by hand. **11 of the
+19 scheduled jobs across the two boxes were these two probes.** What
+remains per box is the runner, the digest and the hourly supervisor,
+plus the buy-zone probe on the signal box.
+
+The **buy-zone probe is deliberately kept.** It measures a live rate
+for the signal book's entry rule and the digest surfaces it as the
+`near-sup` line, so unlike the other two it is still being read.
+
+`order_path_test.py` was already unscheduled.
 
 ---
 
