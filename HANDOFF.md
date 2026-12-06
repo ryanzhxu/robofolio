@@ -472,7 +472,7 @@ That is the real decision at the end of the window:
 
    **Done** — the two boxes carry distinct UUIDs and both ping. But the
    check still cannot notify anyone, which is a separate and larger
-   problem; see "healthchecks.io has never been able to alert anyone"
+   problem; see "healthchecks.io has never delivered an alert"
    under Open questions.
 
 ---
@@ -527,44 +527,70 @@ quant strategy now has both a design and a deployment.
 
 ### Carried, in rough order of how much they matter
 
-**healthchecks.io has never been able to alert anyone, on either box.
-Measured 2026-12-05, not inferred.** Both boxes have their own distinct
-`ROBOFOLIO_HEALTHCHECK_URL` and both ping correctly — the quant URL
-answers HTTP 200 from the quant box, so the UUID exists and egress
-works. What is missing is the other half: a notification channel on the
-healthchecks.io side.
+**healthchecks.io has never delivered an alert, on either box.
+Confirmed 2026-12-06 against the management API.** Both boxes have their
+own distinct `ROBOFOLIO_HEALTHCHECK_URL` and both ping correctly.
 
-The evidence:
+**The first diagnosis of this was wrong about the cause**, and the
+correction matters more than the original. It said no notification
+channel was attached. An API read showed the opposite: a single `email`
+integration `a8d12822…` exists and is attached to **every check on the
+account**, including both robofolio checks. The channel is wired. It
+does not deliver.
 
-- **Zero mail from healthchecks.io has ever arrived.** Not one message,
-  across the life of the project.
-- A `/fail` ping forces DOWN immediately, independent of the check's
-  schedule. One was sent to the quant check deliberately on 2026-12-05
-  (Saturday, market closed, restored with a success ping ~100s later).
-  **No notification arrived**, while unrelated mail reached the same
-  inbox minutes either side of it.
-- And a `/fail` has fired for real: `_CLEAN_STATUSES` is only
-  `("ok", "skipped")`, so the `degraded` signal session on 2026-11-16
-  pinged `/fail`. That check went DOWN and nobody was told.
+The evidence, from `GET /api/v3/checks/<uuid>/flips/` — healthchecks'
+own record of state transitions:
 
-So the dead-man's switch is **decoration**. It cannot be fixed from
-here: a ping URL cannot read or change its own check's configuration,
-and healthchecks.io integrations can only be added in the browser.
+    2026-12-06T05:17:21Z  up=1   restore ping
+    2026-12-06T05:15:20Z  up=0   deliberate /fail, a clean up->down
+    2026-12-06T04:36:06Z  up=1   restore ping
+    2026-12-05T16:00:00Z  up=0   SCHEDULED, unprompted: 15:00 + 1h grace
+    2026-12-01T04:41:34Z  up=1   first ever up
 
-**What to do, ~2 minutes, on healthchecks.io:**
+**Two genuine DOWN transitions with the email channel attached, and
+zero mail** — not in the inbox, not in spam, not in trash, while
+unrelated mail reached the same address either side of both. The
+`degraded` signal session on 2026-11-16 pinged `/fail` too
+(`_CLEAN_STATUSES` is only `("ok", "skipped")`), so this is the third.
 
-1. Add an email integration for the account, and attach it to *both*
-   checks. This is the load-bearing step — everything else is tuning.
-2. Set the **quant** check's schedule to cron `20 15 * * 1-5` with
-   timezone **UTC**. Its runner is weekdays-only, so a simple "every 1
-   day" period false-alarms every Saturday and Sunday, and an alert that
-   cries wolf weekly is worse than none.
-3. Leave the **signal** check on a daily period. Its runner is
-   `0 15 * * *` — every day, seven days a week — so a period works and
-   there is nothing to change.
+The most likely cause is an **unconfirmed email integration**:
+healthchecks sends a verification link when one is added, and until it
+is clicked the integration exists, reads as attached, and silently
+sends nothing. Its `name` is empty, which fits one that was added and
+never completed. The API does not expose the address or its
+confirmation state, so this has to be read in the browser.
 
-Then confirm it by repeating the test above: `/fail`, wait, check mail,
-restore with a plain ping.
+### A methodological trap worth not repeating
+
+The first `/fail` test was **void**, and it is not obvious why. It was
+sent at ~04:30 on 2026-12-06, when the check had already been DOWN
+since the 16:00 scheduled flip the previous day. **A `/fail` on an
+already-down check notifies nothing, because notification follows a
+state transition, not a ping.** The test looked conclusive and could
+not have produced an email whatever the channel state.
+
+The conclusion happened to survive, but on different evidence: the
+unprompted 16:00 flip on 2026-12-05 was itself a valid natural
+experiment that produced no mail. **Check `flips/` before trusting any
+`/fail` test**, and confirm the check is `up` first.
+
+**What to do — browser only, and it is one thing now:**
+
+Open the project's **Integrations** page and look at the email
+integration. If it is unconfirmed, confirm it; if it points at the
+wrong address, fix it. The API can neither create an integration nor
+read its address, so this cannot be done from here.
+
+Both schedules are **already correct and need no attention**:
+
+| check | schedule | why |
+|---|---|---|
+| `robofolio-signal` | cron `0 15 * * *` UTC, grace 3600 | runner is `0 15 * * *`, every day — was already right |
+| `robofolio-quant` | cron `20 15 * * 1-5` UTC, grace 3600 | **set via the API 2026-12-06.** It was on `0 15 * * *` daily, which is what flipped it DOWN on the Saturday above and would have false-alarmed every weekend |
+
+Then verify, in this order: read `flips/` to confirm the check is `up`,
+send `/fail`, wait, check mail, restore with a plain ping. A configured
+channel is not proof; a received email is.
 
 **Until then the digest is the only channel known to deliver**, which is
 why the supervisor now reports through it. The digest cannot cover the
@@ -866,14 +892,16 @@ deployed three, not the tip. Nothing is mid-flight in the repo. Today is a Satur
 
 ### Waiting on a human — in order of how soon it bites
 
-1. **Attach a notification channel to both healthchecks.io checks.**
-   ~2 minutes, browser only. Until it is done the dead-man's switch
-   cannot tell anyone anything, which is the single largest hole in the
-   monitoring. Then set the **quant** check to cron `20 15 * * 1-5`
-   in **UTC** (weekdays-only runner); leave the **signal** check on a
-   daily period (`0 15 * * *`, seven days a week). Full evidence under
-   "healthchecks.io has never been able to alert anyone" in Open
-   questions.
+1. **Confirm the email integration on healthchecks.io.** Browser only,
+   one thing. The channel is already attached to both checks — the
+   earlier claim that it was missing was wrong — but two genuine DOWN
+   transitions produced no mail, so it almost certainly needs its
+   verification link clicked. Until then the dead-man's switch cannot
+   tell anyone anything, which is the single largest hole in the
+   monitoring. **Both schedules are already correct**; the quant check
+   was moved to cron `20 15 * * 1-5` UTC via the API on 2026-12-06.
+   Full evidence, and the `/fail` trap that voided the first test, under
+   "healthchecks.io has never delivered an alert" in Open questions.
 
 2. **Mon 2026-12-14 — all 20 quant positions mature together.** The
    calendar-day hold means they were all opened 2026-12-02 and all hit
