@@ -259,6 +259,47 @@ it is the only cell that is approximately flat in both (+0.38%,
 -0.97%) rather than swinging by ten points. A consistent zero is a
 better basis for a comparison than an inconsistent positive.
 
+## The stop, and why daily bars cannot price it (2026-12-05)
+
+`--stop` and `--stop-fill` were added to answer one question: does the
+live book's 15% invalidation level help or hurt? It cannot be answered
+from this corpus. The two defensible fill assumptions bracket the
+no-stop case by **12 points**:
+
+    v2, --signal sector --lookback 5 --hold 10 --positions 20,
+    --start 2019-03-01 --end 2026-07-10, 183 periods
+
+    run                        alpha    sharpe   stop fired
+    --stop 0                  -4.48%            --
+    --stop 0.15               -0.26%      0.37  481 of 3461
+    --stop 0.15 --stop-fill low
+                             -12.44%
+
+`--stop 0` reproduces the prior `-4.48%` **exactly**, so the refactor
+that threaded lows through `load`/`run` is a verified no-op and the
+bracket is a property of the data rather than of the change.
+
+**The optimistic end is known to be wrong.** `--stop-fill level`
+assumes a stopped position exits at the stop price. AMD's real dry-run
+stop on 2026-11-25 filled at 373.94 against a 388.29 floor -- **3.7%
+through it** -- because the live book checks its stop once per session
+at 10:20 and a gap opens below the level before anything can be sent.
+The true figure sits somewhere inside the bracket, nearer the
+pessimistic end than the optimistic one, and a daily bar carries no
+information about where.
+
+So: do not report a stopped alpha as a single number, and do not read
+the `level` figure as evidence the stop helps. On v1 it reads +2.28%
+against -1.27% unstopped -- a positive result, obtainable by running
+one variant and not the other. That is the fourth time this file has
+produced a flattering number from an unexamined assumption, which is
+why both variants now have to be run and shown together.
+
+`limit_slippage` stays untestable here for a different reason: the
+offset is a **cap, not a cost** (`decide.py:95`), so a backtest cannot
+model it. Only the `fills` table can, by comparing `limit_price` to
+`fill_price` on real orders.
+
 ## Why `edge` exists, and why `alpha` is not enough
 
 `alpha` annualises the *mean* period return. `edge` compounds the
