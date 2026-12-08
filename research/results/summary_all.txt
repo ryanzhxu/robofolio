@@ -1,0 +1,98 @@
+All three vintages screened.
+
+######## free_price_v2 ########
+144 cells, family-wise bar p <= 0.00036
+cell                                  alpha  null mean        p
+illiquidity|63|bottom|sector        +11.39%     -1.06%   0.0000
+illiquidity|63|bottom|raw            +7.95%     -1.04%   0.0020
+illiquidity|21|bottom|raw            +7.16%     -1.02%   0.0050
+illiquidity|21|bottom|sector         +7.91%     -0.97%   0.0070
+fromlow|63|bottom|sector             +7.29%     -1.10%   0.0100
+illiquidity|10|bottom|sector         +6.94%     -1.04%   0.0120
+illiquidity|10|bottom|raw            +6.46%     -0.94%   0.0140
+streak|21|top|sector                 +4.95%     -1.11%   0.0250
+maxday|63|bottom|sector              +4.75%     -1.02%   0.0380
+skew|21|bottom|sector                +3.89%     -1.01%   0.0570
+streak|21|top|raw                    +2.89%     -1.17%   0.1130
+fromhigh|10|top|sector               +3.09%     -0.87%   0.1140
+vol|63|bottom|sector                 +3.06%     -0.88%   0.1240
+fromlow|21|bottom|sector             +2.51%     -1.04%   0.1300
+streak|63|bottom|raw                 +2.65%     -1.02%   0.1310
+skew|21|bottom|raw                   +2.06%     -0.96%   0.1480
+fromlow|10|bottom|sector             +1.74%     -1.05%   0.1770
+fromlow|10|bottom|raw                +1.96%     -0.92%   0.1880
+skew|10|bottom|raw                   +2.02%     -0.95%   0.1910
+closetolow|63|bottom|sector          +1.26%     -1.11%   0.2330
+closetolow|63|bottom|raw             +0.85%     -0.94%   0.2770
+closetolow|21|bottom|sector          +0.63%     -1.12%   0.2870
+closetolow|21|bottom|raw             +0.71%     -0.95%   0.2890
+maxday|10|bottom|raw                 +0.61%     -0.78%   0.3150
+fromlow|63|bottom|raw                +0.08%     -1.00%   0.3560
+
+CLEARING THE FAMILY-WISE BAR: 1
+  illiquidity|63|bottom|sector  alpha +11.39%  p 0.00000
+
+######## free_price_v1 ########
+144 cells, family-wise bar p <= 0.00036
+cell                                  alpha  null mean        p
+illiquidity|21|bottom|raw            +5.95%     -1.45%   0.0090
+illiquidity|63|bottom|sector         +7.04%     -1.35%   0.0090
+illiquidity|10|bottom|raw            +6.22%     -1.00%   0.0160
+illiquidity|21|bottom|sector         +5.19%     -1.37%   0.0200
+illiquidity|63|bottom|raw            +5.08%     -1.26%   0.0210
+streak|21|top|sector                 +4.27%     -1.36%   0.0360
+illiquidity|10|bottom|sector         +3.20%     -1.23%   0.0790
+fromlow|10|bottom|sector             +3.22%     -1.28%   0.0840
+fromlow|10|bottom|raw                +2.97%     -1.35%   0.0950
+fromlow|63|bottom|sector             +2.15%     -1.39%   0.1190
+streak|21|top|raw                    +1.85%     -1.19%   0.1580
+fromlow|21|bottom|sector             +1.43%     -1.37%   0.1890
+skew|21|bottom|sector                +0.35%     -1.54%   0.2590
+skew|10|bottom|raw                   +0.89%     -1.19%   0.2610
+vol|63|bottom|sector                 +0.70%     -1.31%   0.2660
+streak|63|bottom|raw                 +0.66%     -1.43%   0.2670
+closetolow|21|bottom|raw             +0.39%     -1.28%   0.2880
+maxday|10|bottom|raw                 +0.22%     -1.32%   0.2940
+fromlow|63|bottom|raw                +0.08%     -1.33%   0.3200
+maxday|63|bottom|sector              +0.08%     -1.41%   0.3360
+vol|21|bottom|raw                    -0.13%     -1.33%   0.3410
+closetolow|63|bottom|raw             -0.59%     -1.36%   0.3850
+streak|63|bottom|sector              -0.70%     -1.52%   0.4040
+closetolow|63|bottom|sector          -0.75%     -1.33%   0.4040
+skew|21|bottom|raw                   -1.16%     -1.39%   0.4700
+
+CLEARING THE FAMILY-WISE BAR: 0
+
+######## free_price_v3 ########
+144 cells, family-wise bar p <= 0.00036
+cell                                  alpha  null mean        p
+illiquidity|63|bottom|raw            +8.04%     -1.08%   0.0000
+illiquidity|63|bottom|sector        +11.35%     -1.06%   0.0000
+illiquidity|21|bottom|raw            +7.26%     -0.98%   0.0040
+illiquidity|10|bottom|sector         +7.10%     -0.98%   0.0070
+illiquidity|21|bottom|sector         +7.92%     -1.06%   0.0070
+fromlow|63|bottom|sector             +7.00%     -1.07%   0.0080
+illiquidity|10|bottom|raw            +6.44%     -0.95%   0.0100
+streak|21|top|sector                 +4.83%     -1.10%   0.0310
+maxday|63|bottom|sector              +4.75%     -1.02%   0.0330
+skew|21|bottom|sector                +4.01%     -1.04%   0.0480
+fromhigh|10|top|sector               +3.31%     -0.97%   0.0910
+streak|21|top|raw                    +2.88%     -1.23%   0.0970
+vol|63|bottom|sector                 +3.07%     -0.92%   0.1210
+fromlow|21|bottom|sector             +2.48%     -1.02%   0.1490
+fromlow|10|bottom|sector             +1.94%     -1.04%   0.1600
+fromlow|10|bottom|raw                +2.33%     -0.88%   0.1610
+streak|63|bottom|raw                 +2.28%     -1.03%   0.1660
+skew|10|bottom|raw                   +2.11%     -0.96%   0.1670
+skew|21|bottom|raw                   +2.14%     -1.01%   0.1690
+closetolow|63|bottom|sector          +1.26%     -1.05%   0.2390
+closetolow|21|bottom|sector          +0.63%     -1.09%   0.2920
+closetolow|21|bottom|raw             +0.70%     -0.95%   0.2960
+closetolow|63|bottom|raw             +0.85%     -0.90%   0.2990
+maxday|10|bottom|raw                 +0.61%     -0.88%   0.3120
+skew|10|bottom|sector                -0.07%     -0.96%   0.3730
+
+CLEARING THE FAMILY-WISE BAR: 2
+  illiquidity|63|bottom|raw  alpha +8.04%  p 0.00000
+  illiquidity|63|bottom|sector  alpha +11.35%  p 0.00000
+
