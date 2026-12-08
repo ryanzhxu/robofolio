@@ -1,0 +1,29 @@
+144 cells, family-wise bar p <= 0.00036
+cell                                  alpha  null mean        p
+illiquidity|21|bottom|raw            +5.95%     -1.45%   0.0090
+illiquidity|63|bottom|sector         +7.04%     -1.35%   0.0090
+illiquidity|10|bottom|raw            +6.22%     -1.00%   0.0160
+illiquidity|21|bottom|sector         +5.19%     -1.37%   0.0200
+illiquidity|63|bottom|raw            +5.08%     -1.26%   0.0210
+streak|21|top|sector                 +4.27%     -1.36%   0.0360
+illiquidity|10|bottom|sector         +3.20%     -1.23%   0.0790
+fromlow|10|bottom|sector             +3.22%     -1.28%   0.0840
+fromlow|10|bottom|raw                +2.97%     -1.35%   0.0950
+fromlow|63|bottom|sector             +2.15%     -1.39%   0.1190
+streak|21|top|raw                    +1.85%     -1.19%   0.1580
+fromlow|21|bottom|sector             +1.43%     -1.37%   0.1890
+skew|21|bottom|sector                +0.35%     -1.54%   0.2590
+skew|10|bottom|raw                   +0.89%     -1.19%   0.2610
+vol|63|bottom|sector                 +0.70%     -1.31%   0.2660
+streak|63|bottom|raw                 +0.66%     -1.43%   0.2670
+closetolow|21|bottom|raw             +0.39%     -1.28%   0.2880
+maxday|10|bottom|raw                 +0.22%     -1.32%   0.2940
+fromlow|63|bottom|raw                +0.08%     -1.33%   0.3200
+maxday|63|bottom|sector              +0.08%     -1.41%   0.3360
+vol|21|bottom|raw                    -0.13%     -1.33%   0.3410
+closetolow|63|bottom|raw             -0.59%     -1.36%   0.3850
+streak|63|bottom|sector              -0.70%     -1.52%   0.4040
+closetolow|63|bottom|sector          -0.75%     -1.33%   0.4040
+skew|21|bottom|raw                   -1.16%     -1.39%   0.4700
+
+CLEARING THE FAMILY-WISE BAR: 0

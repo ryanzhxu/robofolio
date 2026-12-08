@@ -375,6 +375,56 @@ offset is a **cap, not a cost** (`decide.py:95`), so a backtest cannot
 model it. Only the `fills` table can, by comparing `limit_price` to
 `fill_price` on real orders.
 
+## The 144-cell feature screen, and the regime trap inside it (2026-12-08)
+
+`research/screen.py` ran every feature in `features.py` -- 12 features x
+3 lookbacks x 2 tails x 2 signals = 144 cells -- against its own
+1,000-replica null, on three independent corpus vintages (`free_price_
+v1/v2/v3`), 432,432 backtests total. Family-wise 0.05 over 144 cells
+needs per-cell p <= 0.00036 (Sidak).
+
+Three cell-instances cleared it: `illiquidity|63|bottom|sector` on v2
+(p 0.0000) and v3 (p 0.0000), and `illiquidity|63|bottom|raw` on v3
+(p 0.0000). The same cells on v1 sit at p 0.009-0.021 -- strong, but not
+below the bar.
+
+A hit this clean is a bug until proven otherwise. The lookahead tests
+(`test_no_feature_reads_beyond_the_decision_day` and the planted-leak
+detector) pass, the full suite passes (596 tests), and the eligibility
+filters (`MIN_PRICE`, `MIN_DOLLAR_VOLUME`) run before every scorer
+identically, so `illiquidity` is not escaping a check the other 143
+cells obey. No bug found.
+
+What it actually is: the Amihud ratio's bottom tail, inside a universe
+already filtered to >= $5M median daily dollar volume, selects the most
+liquid handful of names left in it -- mega-caps. Split the same cell,
+same vintage, by regime:
+
+    window                           alpha    sharpe
+    2019-03 to 2021-01              -5.16%     +1.07
+    2021-01 to 2023-01             +16.19%     +0.14
+    2023-01 to 2026-07-10          +22.48%     +1.72
+
+Negative before 2021, and most of the full-period alpha comes from
+2023-2026. This is the same failure mode that retired 12-1 momentum
+above: a real, reproducible number that describes one regime -- mega-cap
+concentration -- rather than a persistent anomaly. It reproduces across
+all three vintages because it is a macro fact about 2021-2026, not a
+vintage-specific artefact.
+
+**144 hypotheses over the daily price/volume/lows feature space. None
+cleared a family-wise bar as a persistent effect.** The low-volatility
+cell (`vol|63|bottom|sector`) that motivated running three vintages in
+the first place reproduces on v2 (+3.06%, p 0.124) and v3 (+3.07%,
+p 0.121) but not on v1 (+0.70%, p 0.266) -- one third of the
+pre-specified reproduction condition failed, so the holdout was not
+spent on it either.
+
+The next move needs different **data** -- fundamentals, highs, intraday,
+anything this corpus does not carry -- not more compute. A fourth
+vintage or a finer grid over the same three columns would not have found
+anything this screen could not.
+
 ## Why `edge` exists, and why `alpha` is not enough
 
 `alpha` annualises the *mean* period return. `edge` compounds the
