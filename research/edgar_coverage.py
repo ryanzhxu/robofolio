@@ -81,11 +81,21 @@ def main() -> int:
     ticker_to_cik = load_ticker_to_cik(args.edgar_root)
     print(f"EDGAR ticker index: {len(ticker_to_cik)} tickers")
 
+    # The per-company API caches a bare "<cik>.json"; SEC's bulk
+    # companyfacts.zip names the same file "CIK<cik>.json". Both are the
+    # same data under a different filename convention, so try both rather
+    # than assume which source populated `edgar_root`.
     covered, missing = [], []
     for sym in symbols:
         cik = ticker_to_cik.get(sym)
-        path = args.edgar_root / "companyfacts" / f"{cik}.json" if cik else None
-        if path and path.exists():
+        path = None
+        if cik:
+            for candidate in (f"{cik}.json", f"CIK{cik}.json"):
+                candidate_path = args.edgar_root / "companyfacts" / candidate
+                if candidate_path.exists():
+                    path = candidate_path
+                    break
+        if path:
             covered.append((sym, path))
         else:
             missing.append(sym)
