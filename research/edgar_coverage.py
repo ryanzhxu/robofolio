@@ -41,8 +41,8 @@ CORE_TAGS = (
 RECENT_DAYS = 455  # ~15 months: a late 10-K plus a quarter's grace
 
 
-def load_ticker_to_cik() -> dict[str, str]:
-    data = json.loads((EDGAR_ROOT / "company_tickers.json").read_text())
+def load_ticker_to_cik(edgar_root: Path) -> dict[str, str]:
+    data = json.loads((edgar_root / "company_tickers.json").read_text())
     out = {}
     for row in data.values():
         ticker = str(row.get("ticker", "")).upper()
@@ -70,19 +70,21 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--corpus-dir", type=Path, default=None,
                     help="defaults to ROBOFOLIO_CORPUS_DIR or research/backtest.py's CORPUS")
+    p.add_argument("--edgar-root", type=Path, default=EDGAR_ROOT,
+                    help="directory holding company_tickers.json and companyfacts/")
     args = p.parse_args()
 
     corpus_dir = args.corpus_dir or bt.CORPUS
     symbols = sorted(p.stem for p in corpus_dir.glob("*.csv"))
     print(f"universe: {len(symbols)} symbols in {corpus_dir}")
 
-    ticker_to_cik = load_ticker_to_cik()
+    ticker_to_cik = load_ticker_to_cik(args.edgar_root)
     print(f"EDGAR ticker index: {len(ticker_to_cik)} tickers")
 
     covered, missing = [], []
     for sym in symbols:
         cik = ticker_to_cik.get(sym)
-        path = EDGAR_ROOT / "companyfacts" / f"{cik}.json" if cik else None
+        path = args.edgar_root / "companyfacts" / f"{cik}.json" if cik else None
         if path and path.exists():
             covered.append((sym, path))
         else:
