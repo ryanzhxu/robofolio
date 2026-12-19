@@ -276,6 +276,30 @@ class TestEntries(unittest.TestCase):
                                 self._prices(1))
         self.assertGreater(actions[0].limit_price, Decimal("100"))
 
+    def test_opens_never_spend_more_than_uninvested_cash(self):
+        # Reproduces 2026-12-14: a mass rollover closes most of the book
+        # for its holding-period exit, but the closes' proceeds are not
+        # credited this run -- same rule as the signal book -- so the
+        # reopens must stay inside the small balance actually on hand,
+        # not the full per-position allocation times the number of slots.
+        actions = quant.entries(
+            Book(Decimal("1888.46"), ()), self._candidates(19),
+            cfg(max_positions=20, per_position_usd=Decimal("5000")),
+            self._prices(19),
+        )
+        spent = sum(a.limit_price * a.quantity for a in actions)
+        self.assertLessEqual(spent, Decimal("1888.46"))
+
+    def test_a_later_candidate_is_skipped_once_cash_runs_out(self):
+        actions = quant.entries(
+            Book(Decimal("150"), ()), self._candidates(3),
+            cfg(max_positions=20, per_position_usd=Decimal("200")),
+            self._prices(3),
+        )
+        # Each candidate costs ~$100.20 (one share, priced through the
+        # quote), so the $150 balance fits exactly one.
+        self.assertEqual([a.symbol for a in actions], ["C00"])
+
 
 class TestDecideAll(unittest.TestCase):
     def test_exits_come_before_entries(self):

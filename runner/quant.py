@@ -241,6 +241,18 @@ def entries(
     That is the behaviour the backtest measured -- it replaces the whole
     book every period -- so counting the cap any other way would make the
     live book a different strategy.
+
+    **Spending is capped at `bk.uninvested` -- cash actually on hand.**
+    `closing`'s proceeds are not credited: these are DAY limit orders
+    that may not fill, and the signal book's `run._decide_all` already
+    established the rule this mirrors -- a close decided today does not
+    fund a buy today. Without this, a day that closes most of the book
+    for its holding-period exit (every position opened together matures
+    together) sizes every reopen at the full `per_position_usd` against
+    a cash balance that is still mostly tied up in the names being sold,
+    which is exactly what happened 2026-12-14: 19 opens sized to ~93,000
+    against ~1,900 actually uninvested, caught only after submission by
+    the end-of-run solvency check, too late to stop the orders.
     """
     exiting = set(closing)
     held = {p.symbol for p in bk.positions}
@@ -249,6 +261,7 @@ def entries(
     if slots <= 0:
         return []
 
+    available = bk.uninvested
     actions: list[Action] = []
     for candidate in candidates:
         if len(actions) >= slots:
@@ -267,6 +280,10 @@ def entries(
         quantity = size_position(cfg.per_position_usd, limit)
         if quantity == 0:
             continue
+        cost = limit * quantity
+        if cost > available:
+            continue
+        available -= cost
         actions.append(Action(
             candidate.symbol, "open", quantity, limit,
             f"sector-neutral reversal: {candidate.raw_return:.4f} vs "
