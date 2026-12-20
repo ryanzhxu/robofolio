@@ -129,6 +129,7 @@ class LocalFills:
 
     executions: dict[str, broker.Fill]
     fallback_refs: frozenset[str]  # priced at the limit, not at a fill
+    simulated: int                 # dry-run rows, excluded from the replay
     no_ref: int                    # unkeyable, so unreplayable
 
 
@@ -146,6 +147,14 @@ def store_executions(
     `resolve_unknown_sell` -- see that function for what `arm_share` must
     already have had subtracted from it.
 
+    `simulated` rows are excluded outright. `run.py` writes one for every
+    dry-run order, at the submitted quantity with the limit as the fill
+    price and a commission of 0, and replaying them spends cash on orders
+    that were never placed and prices positions off them. Both new arms
+    run dry before they trade, so both carry such rows before their first
+    real order. `supervise.check_fill_sources` excludes them for the same
+    reason.
+
     A BUY recorded at quantity 0 or NULL is dropped rather than resolved:
     an *unconfirmed* open is always recorded at the submitted quantity in
     `run.py`, never 0, but `_confirmed_quantity` also has a branch where
@@ -161,8 +170,12 @@ def store_executions(
     ).fetchall()
     executions: dict[str, broker.Fill] = {}
     fallback_refs: set[str] = set()
+    simulated = 0
     no_ref = 0
     for symbol, side, ref, fill_price, fill_source, quantity, commission in rows:
+        if fill_source == "simulated":
+            simulated += 1
+            continue
         if not ref:
             # Cannot be keyed into the dict every consumer expects. Counted
             # and printed rather than dropped in silence, which is the
@@ -183,6 +196,7 @@ def store_executions(
     return LocalFills(
         executions=executions,
         fallback_refs=frozenset(fallback_refs),
+        simulated=simulated,
         no_ref=no_ref,
     )
 
@@ -417,8 +431,8 @@ def main() -> int:
         executions = arm_executions(local.executions, symbols, cfg.book)
     print(f"  source : {source}")
     if local is not None:
-        print(f"    {len(local.fallback_refs)} priced at the limit, "
-              f"{local.no_ref} with no ref (excluded)")
+        print(f"    {len(local.fallback_refs)} priced at the limit, {local.simulated} simulated "
+              f"(excluded), {local.no_ref} with no ref (excluded)")
 
     if not executions:
         if reported:

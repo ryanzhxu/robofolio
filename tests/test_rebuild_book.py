@@ -351,6 +351,22 @@ class TestStoreExecutions(unittest.TestCase):
         local = rebuild_book.store_executions(self.conn_with_fills([]), {}, {})
         self.assertEqual((local.executions, local.fallback_refs), ({}, frozenset()))
 
+    def test_a_dry_runs_simulated_rows_are_never_replayed(self):
+        """`run.py` writes a `fills` row for every dry-run order, at the
+        submitted quantity with the limit as the fill price and commission
+        0. Replaying those spends cash the book never spent and prices
+        positions off an order that never existed -- and for quant the
+        live stop is recomputed from that entry price every run."""
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([
+                ("ACN", "BUY", 10, "100.00", "broker"),
+                ("MSFT", "BUY", 10, "410.00", "simulated"),
+            ]),
+            {}, {},
+        )
+        self.assertEqual(list(local.executions), ["2026-12-19-ACN-BUY-0"])
+        self.assertEqual(local.simulated, 1)
+
 
 class TestThisArmsShareOfTheAccount(unittest.TestCase):
     """The broker reports one quantity per symbol for the whole account."""
@@ -575,6 +591,27 @@ class TestMainRefusesRatherThanProposing(unittest.TestCase):
 
 
 class TestMainReportsWhatItReplayed(unittest.TestCase):
+    def test_simulated_rows_are_excluded_from_the_replay_and_counted(self):
+        """The two new arms both go through dry run before they trade, so
+        both will carry `simulated` rows before their first real order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("SHAK", "BUY", "2026-12-19-quant-SHAK-BUY", 73, "67.57488", "broker"),
+                ("MSFT", "BUY", "2026-12-19-quant-MSFT-BUY", 10, "410.00", "simulated"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path), account={"SHAK": 73},
+            )
+
+        self.assertEqual(exit_code, 0)
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        # 10000 - 73 x 67.57488 - 1. Replaying the simulated BUY takes a
+        # further 4,100 out of a book that never placed it.
+        self.assertEqual(Decimal(match.group(1)), Decimal("5066.03376"))
+        self.assertIn("1 simulated", printed)
+
     def test_a_position_priced_from_a_recorded_limit_is_marked(self):
         """A `limit_fallback` row carries the limit, not a fill, and a
         commission of 0 -- so it overstates the entry and understates the
