@@ -911,8 +911,8 @@ on the next deploy. `python3.12 -m unittest discover -s tests`.
 kill switch has no programmatic un-halt, on purpose.
 
 **Config** lives in `~/.env` on the box, never in git:
-`IBEAM_ACCOUNT/PASSWORD`, `ROBOFOLIO_ACCOUNT_ID/DRY_RUN/`
-`HEALTHCHECK_URL/FINNHUB_KEY/RESEND_API_KEY/RESEND_FROM/RESEND_TO`.
+`IBEAM_ACCOUNT/PASSWORD`, `ROBOFOLIO_ACCOUNT_ID`,
+`FINNHUB_KEY/RESEND_API_KEY/RESEND_FROM/RESEND_TO`.
 
 **`ROBOFOLIO_DB_PATH` now belongs in `~/.env.<arm>`** (`~/.env.signal`,
 `~/.env.quant`), not `~/.env` — see `deploy/env.arm.example`. Each cron
@@ -921,6 +921,14 @@ in the shared file; if it is left in both, whichever is sourced last
 wins with no error, which is a silent way to point two arms at the same
 book. `ROBOFOLIO_BOOK`, `ROBOFOLIO_PEER_DB_PATHS` and the sizing knobs
 below live in the per-arm file too, for the same reason.
+
+**`ROBOFOLIO_DRY_RUN` and `ROBOFOLIO_HEALTHCHECK_URL` are per-arm too.**
+Dry-run because a new arm runs in dry-run on a box whose other arm trades
+live (design step 6 requires exactly that for `trend`). The healthcheck
+URL because one dead-man check for two arms masks a silently dead arm
+behind its box-mate's OK ping, and a check's schedule can only match one
+of the two run times — the design pairs `signal` at 10:00 with `trend` at
+10:30.
 
 `ROBOFOLIO_DRY_RUN` is **`false` on both boxes** — the quant box since
 2026-12-01 — so both place real paper orders. Only the exact string

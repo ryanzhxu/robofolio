@@ -109,8 +109,9 @@ ssh ubuntu@<box> 'cd ~/robofolio && set -a && . ~/.env && . ~/.env.<arm> && set 
 
 `Config.dry_run` (`runner/config.py`) defaults to `True`. The **only** way
 to go live is setting `ROBOFOLIO_DRY_RUN` to exactly the string `"false"`
-in `~/.env` on the box. Any other value — unset, misspelled, `"False"`,
-`"0"` — stays in dry-run. This is deliberate: the failure mode of silently
+in `~/.env.<arm>` on the box — per arm, because a new arm runs in dry-run
+on a box whose other arm is already trading live. Any other value — unset,
+misspelled, `"False"`, `"0"` — stays in dry-run. This is deliberate: the failure mode of silently
 staying in dry-run is far safer than the failure mode of silently going
 live, so the check is an exact match on the one string that means "live,"
 not a loose truthy/falsy parse.
