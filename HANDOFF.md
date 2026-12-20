@@ -897,6 +897,12 @@ ssh ubuntu@192.18.155.102 'cd ~/robofolio && set -a && . ~/.env && . ~/.env.quan
 ~/robofolio/{runner,price_probe,latency_probe,digest}.log
 ```
 
+**`tools/` was added to the sync set 2026-12-20.** Before that,
+`install.sh` copied only `runner/`, `research/data/` and `deploy/`, so
+`tools/rebuild_book.py` -- the halted-book recovery tool -- had never
+been deployed. It needs the IBKR gateway, which listens on each box's
+own localhost, so the box is the only place it can run.
+
 **The cron file argument matters.** The two boxes have different marker
 lines, and `install.sh` reads the markers back out of the file it was
 given, so deploying one cannot delete the other's crontab block — and a
@@ -1049,6 +1055,14 @@ deployed three, not the tip. Nothing is mid-flight in the repo. Today is a Satur
    commission on 1 share, which does not match Fixed's $1.00 minimum and
    was never chased down. Resolve the contradiction before acting; it
    affects the real accounts as well as the paper mirrors.
+
+5. **A late recovery reads `fills`, not the broker.** Checked
+   2026-12-20: `broker.trades` returned 0 rows six days after the
+   session being recovered, so IBKR's trade window does not reach back
+   far enough for this halt. `tools/rebuild_book.py` resolves against
+   the local `fills` table instead for exactly that reason -- and, now
+   that `tools/` is deployed (see Operating it), that is the dry-run to
+   read before anyone clears the halt flag.
 
 ### Settled in this pass, so nobody re-opens it
 
