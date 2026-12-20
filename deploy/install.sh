@@ -24,10 +24,11 @@
 #      other existing crontab entry, including the other book's block
 #      and any standalone probe block, is left untouched.
 #   3. Prints a reminder of what to configure on healthchecks.io and in
-#      ~/.env on the box. It never reads, prints, copies, or logs any
-#      secret value -- ROBOFOLIO_* configuration and the IBEAM_* gateway
-#      secrets already live in ~/.env on the box (per the task brief),
-#      and this script does not touch that file at all.
+#      ~/.env and ~/.env.<arm> on the box. It never reads, prints, copies,
+#      or logs any secret value -- ROBOFOLIO_* configuration and the
+#      IBEAM_* gateway secrets live in those files on the box (per the
+#      task brief and deploy/env.arm.example), and this script does not
+#      touch either of them.
 #
 # Usage:
 #   deploy/install.sh user@host [cron-file]
@@ -129,8 +130,11 @@ REMOTE
 echo "==> Done."
 echo
 echo "Remaining manual steps (not done by this script, and no secret is printed above):"
-echo "  1. On ${HOST}, confirm ~/.env sets ROBOFOLIO_DB_PATH and the other"
-echo "     ROBOFOLIO_* variables alongside the existing IBEAM_* secrets."
+echo "  1. On ${HOST}, confirm ~/.env has the shared IBEAM_*/ROBOFOLIO_*"
+echo "     secrets, and that THIS arm has its own ~/.env.<arm> -- copy"
+echo "     deploy/env.arm.example and fill it in. ROBOFOLIO_DB_PATH goes"
+echo "     in ~/.env.<arm>, not ~/.env; leaving it in both lets whichever"
+echo "     is sourced last silently win."
 echo "  2. Create a check at https://healthchecks.io (free tier) and set"
 echo "     ROBOFOLIO_HEALTHCHECK_URL in ~/.env to its ping URL. Give the"
 echo "     check the SAME schedule as this box's runner line above, as a"

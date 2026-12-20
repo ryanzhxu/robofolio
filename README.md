@@ -96,11 +96,13 @@ decision row and logs readably; it never reaches the order endpoint.
 
 After `deploy/install.sh` has put `runner/` on the box and installed the
 cron entry (see `deploy/robofolio.cron`), the box runs the same command
-automatically at 15:00 UTC, with its configuration sourced from `~/.env`.
-To run it by hand for a one-off check:
+automatically at 15:00 UTC, with its configuration sourced from `~/.env`
+(shared across every arm on the box) and `~/.env.<arm>` (this arm's own
+book, allocation and sizing -- see `deploy/env.arm.example`). To run it
+by hand for a one-off check:
 
 ```bash
-ssh ubuntu@<box> 'cd ~/robofolio && set -a && . ~/.env && set +a && python3 -m runner.run --once'
+ssh ubuntu@<box> 'cd ~/robofolio && set -a && . ~/.env && . ~/.env.<arm> && set +a && python3 -m runner.run --once'
 ```
 
 ### Promoting dry-run to live
