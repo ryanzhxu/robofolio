@@ -17,6 +17,13 @@ reconciliation halt and a human reads that line as "fixed".
    replaying every execution into one arm's cash and pricing its
    positions off the box-mate's fills attributes the box-mate's trading
    to this arm.
+
+3. **One execution source instead of both.** The broker's trade list is a
+   short rolling window; the book's own `fills` table is the only
+   complete history. Preferring either one replays a history with a hole
+   in it -- measured on the live quant book, preferring the broker
+   replayed 19 buys of 40 and proposed cash wrong by about the whole
+   allocation.
 """
 
 import contextlib
@@ -45,9 +52,9 @@ def fill(quantity="10", price="100.00", commission="1.00") -> Fill:
     return Fill(Decimal(quantity), Decimal(price), Decimal(commission))
 
 
-def trade(symbol: str, ref: str, quantity="10", price="100.00") -> Trade:
+def trade(symbol: str, ref: str, quantity="10", price="100.00", side="BUY") -> Trade:
     return Trade(
-        symbol=symbol, side="BUY", quantity=Decimal(quantity), price=Decimal(price),
+        symbol=symbol, side=side, quantity=Decimal(quantity), price=Decimal(price),
         time="20261219-15:09:50", exchange="BATS", commission=Decimal("1.00"),
         order_ref=ref,
     )
@@ -388,6 +395,68 @@ class TestStoreExecutions(unittest.TestCase):
         self.assertEqual(local.unresolvable_sells, ("ACN",))
 
 
+class TestMergeExecutions(unittest.TestCase):
+    """The local table is the base, the broker's trade list is the overlay.
+
+    Each source is kept for the one thing it is good at: the local table
+    covers every session the book has traded, the broker knows what was
+    actually paid for the sessions still inside its window.
+    """
+
+    def test_the_broker_reprices_a_ref_both_sources_have(self):
+        """`run.py` can only record the limit and a commission of 0 when the
+        broker reports no execution at confirmation time; the trade list
+        later reports both for real."""
+        merged = rebuild_book.merge_executions(
+            {"2026-12-14-ACN-BUY": fill(price="100.00", commission="0")},
+            {"2026-12-14-ACN-BUY": fill(price="99.14", commission="1.00")},
+        )
+
+        self.assertEqual(merged["2026-12-14-ACN-BUY"].price, Decimal("99.14"))
+        self.assertEqual(merged["2026-12-14-ACN-BUY"].commission, Decimal("1.00"))
+
+    def test_a_ref_outside_the_brokers_window_keeps_its_local_row(self):
+        merged = rebuild_book.merge_executions(
+            {"2026-12-02-ACN-BUY": fill(price="100.00")},
+            {"2026-12-14-SHAK-BUY": fill(price="49.50")},
+        )
+
+        self.assertEqual(sorted(merged), ["2026-12-02-ACN-BUY", "2026-12-14-SHAK-BUY"])
+        self.assertEqual(merged["2026-12-02-ACN-BUY"].price, Decimal("100.00"))
+
+    def test_a_ref_only_the_broker_reports_is_still_replayed(self):
+        """The runner crashing between placing an order and writing its
+        `fills` row leaves the broker as the only source for it."""
+        merged = rebuild_book.merge_executions({}, {"2026-12-14-SHAK-BUY": fill()})
+
+        self.assertEqual(list(merged), ["2026-12-14-SHAK-BUY"])
+
+    def test_an_unknown_quantity_sell_resolves_the_same_whichever_source_prices_it(self):
+        """The live incident's shape: SWKS and PNR closed in full inside the
+        broker's window, so it reprices both; AMAT's sell never filled and
+        is reported by neither, so it stays dropped. Merging must not move
+        any of the three."""
+        conn = sqlite3.connect(":memory:")
+        store.init_schema(conn)
+        for symbol in ("SWKS", "PNR", "AMAT"):
+            store.log_fill(
+                conn, "2026-12-14", symbol, "SELL", f"2026-12-14-{symbol}-SELL",
+                None, None, "100.00", "broker", 0, "1.00",
+            )
+        local = rebuild_book.store_executions(
+            conn, {"SWKS": 63, "PNR": 71, "AMAT": 15}, {"AMAT": 15},
+        )
+
+        merged = rebuild_book.merge_executions(local.executions, {
+            "2026-12-14-SWKS-SELL": fill(quantity="63", price="101.10"),
+            "2026-12-14-PNR-SELL": fill(quantity="71", price="52.40"),
+        })
+
+        self.assertEqual(merged["2026-12-14-SWKS-SELL"].quantity, Decimal("63"))
+        self.assertEqual(merged["2026-12-14-PNR-SELL"].quantity, Decimal("71"))
+        self.assertNotIn("2026-12-14-AMAT-SELL", merged)
+
+
 class TestThisArmsShareOfTheAccount(unittest.TestCase):
     """The broker reports one quantity per symbol for the whole account."""
 
@@ -525,6 +594,67 @@ class TestMainWiring(unittest.TestCase):
         self.assertEqual(Decimal(match.group(1)), Decimal("16299.00"))
 
 
+class TestMainMergesBothSources(unittest.TestCase):
+    """The 2026-12-20 defect: `main` picked one source instead of both.
+
+    The broker's trade list is a short rolling window. Run against the live
+    quant box it returned 44 rows covering only the 2026-12-14 session --
+    not the 2026-12-02 opens, not the 11th -- while the local `fills` table
+    covered all three. Preferring the broker replayed 19 buys and 18 sells
+    instead of 40 and 19, and proposed 100,960.77 of cash against a true
+    -7,136.94: wrong by about the whole allocation, because every
+    2026-12-02 purchase was invisible.
+
+    It exited 1 only by luck. One held position (AMAT) had been opened on
+    the 2nd and so had no BUY inside the window, tripping the "held but no
+    BUY execution found" refusal. Every held position opened *inside* the
+    window and the tool exits 0 on a six-figure error, which `--apply`
+    then writes -- which is the shape this test uses.
+    """
+
+    def test_a_history_longer_than_the_brokers_window_is_replayed_whole(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(
+                db_path,
+                positions=[("ACN", 10, "100.00"), ("AMAT", 5, "200.00")],
+                fills=[
+                    ("ACN", "BUY", "2026-12-02-ACN-BUY", 10, "100.00", "broker"),
+                    ("AMAT", "BUY", "2026-12-02-AMAT-BUY", 5, "200.00", "broker"),
+                    ("ACN", "SELL", "2026-12-14-ACN-SELL", 10, "110.00", "broker"),
+                    ("AMAT", "SELL", "2026-12-14-AMAT-SELL", 5, "210.00", "broker"),
+                    ("SHAK", "BUY", "2026-12-14-SHAK-BUY", 20, "50.00", "broker"),
+                ],
+            )
+            exit_code, printed, err = run_main(
+                config(db_path=db_path),
+                # Only SHAK is still held, and it was opened inside the
+                # window -- so nothing refuses on an unpriceable position.
+                account={"SHAK": 20},
+                # The window reaches the 14th and no further.
+                trades=[
+                    trade("ACN", "2026-12-14-ACN-SELL", "10", "110.50", side="SELL"),
+                    trade("AMAT", "2026-12-14-AMAT-SELL", "5", "210.50", side="SELL"),
+                    trade("SHAK", "2026-12-14-SHAK-BUY", "20", "49.50"),
+                ],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        # The broker alone sees 1 buy: the two 2026-12-02 opens are outside
+        # its window and exist only in the local table.
+        self.assertIn("3 buys, 2 sells", printed)
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        # 10000 -1001 -1001 (the 12-02 opens, local-only) +1104 +1051.50
+        # (the 12-14 closes, repriced by the broker) -991 (the 12-14 open,
+        # likewise). Preferring the broker proposes 11164.50 and exits 0.
+        self.assertEqual(Decimal(match.group(1)), Decimal("9162.50"))
+        # And the broker's prices, not the book's recorded ones, are what
+        # got replayed: at the local 110.00/210.00/50.00 it would be
+        # 9160.00.
+        self.assertNotEqual(Decimal(match.group(1)), Decimal("9160.00"))
+
+
 class TestMainRefusesRatherThanProposing(unittest.TestCase):
     """The failure mode every one of these shares: a plausible-looking
     proposal and exit 0. The tool is read by a human deciding whether to
@@ -652,6 +782,49 @@ class TestMainReportsWhatItReplayed(unittest.TestCase):
         acn = next(line for line in printed.splitlines() if "ACN" in line and "@" in line)
         self.assertIn("limit", shak)
         self.assertNotIn("limit", acn)
+
+    def test_a_limit_priced_row_the_broker_reprices_is_not_marked(self):
+        """`limit_fallback` describes the local row, not the merged one. Once
+        the broker's own execution is overlaid, the price is a fill rather
+        than a worst case and marking it sends the operator chasing a
+        caveat that no longer applies."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("SHAK", "BUY", "2026-12-19-quant-SHAK-BUY", 73, "67.57488", "limit_fallback"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path), account={"SHAK": 73},
+                trades=[trade("SHAK", "2026-12-19-quant-SHAK-BUY", "73", "67.11")],
+            )
+
+        self.assertEqual(exit_code, 0)
+        shak = next(line for line in printed.splitlines() if "SHAK" in line and "@" in line)
+        self.assertIn("67.11", shak)
+        self.assertNotIn("limit", shak)
+
+    def test_each_sources_contribution_is_reported_not_which_one_won(self):
+        """An operator approving `--apply` is approving two claims at once:
+        that the history is complete, and that the prices are real. One
+        line naming a single winning source states neither."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-02-ACN-BUY", 10, "100.00", "limit_fallback"),
+                ("SHAK", "BUY", "2026-12-14-SHAK-BUY", 20, "50.00", "limit_fallback"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path), account={"ACN": 10, "SHAK": 20},
+                trades=[trade("SHAK", "2026-12-14-SHAK-BUY", "20", "49.50")],
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("local fills table", printed)
+        self.assertIn("broker trade list", printed)
+        # One of the two local rows was repriced, so only the other is
+        # still carrying a recorded limit.
+        self.assertRegex(printed, r"1 repriced")
+        self.assertRegex(printed, r"1 priced at a recorded limit")
 
 
 if __name__ == "__main__":

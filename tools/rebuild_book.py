@@ -24,15 +24,31 @@ allocation, and is reproducible from them.
 
 ## Where the executions come from
 
-The broker is tried first -- it is authoritative for price and
-commission -- but its trade list only covers a trailing window, and a
-halt discovered after that window closes leaves it reporting nothing for
-the very session that needs recovering. When it is empty, this falls
-back to the book's own `fills` table, written when each order was
-placed. It is authoritative for nothing but its own record, which is the
-whole reason it exists: `store_executions` resolves what `run.py`
-recorded as an ambiguous zero-quantity SELL against the broker's current
-holdings, rather than trusting either side blindly.
+Both sources, merged, because they are good at different things.
+
+The broker is authoritative for price and commission -- `fills_by_ref`
+documents what trusting the book's own numbers cost on the first live
+day. But its trade list is a short rolling window: run against the live
+quant box on 2026-12-20 it returned 44 rows covering only the 2026-12-14
+session, not the 2026-12-02 opens and not the 11th.
+
+The book's own `fills` table, written when each order was placed, is the
+only record that covers the whole history. It is authoritative for
+nothing but that, which is the whole reason `store_executions` resolves
+what `run.py` recorded as an ambiguous zero-quantity SELL against the
+broker's current holdings rather than trusting either side blindly.
+
+So the local table is the base and the broker is overlaid on it by ref.
+Choosing one fails in both directions. The broker alone replays only the
+sessions still inside its window: on the live book that was 19 buys of
+40, and 100,960.77 of proposed cash against a true -7,136.94 -- wrong by
+roughly the entire allocation, because every 2026-12-02 purchase was
+invisible. The local table alone carries recorded limits in place of
+fills wherever the broker had not reported an execution yet.
+
+`main` reports what each source contributed rather than which one won: an
+operator approving `--apply` is approving two claims at once, that the
+history is complete and that the prices are real.
 
 ## Which trades and which positions are this arm's
 
@@ -148,10 +164,9 @@ class LocalFills:
 def store_executions(
     conn: sqlite3.Connection, held_before: dict[str, int], arm_share: dict[str, int]
 ) -> LocalFills:
-    """This book's own `fills` table as executions, rather than the
-    broker's trade list -- for a session old enough that the broker no
-    longer reports it, but recent enough that this book logged it when
-    each order was placed.
+    """This book's own `fills` table as executions -- the base the broker's
+    trade list is overlaid on, because this is the only record that covers
+    every session the book has traded rather than the last few days of it.
 
     `executions` has the same dict shape as `broker.fills_by_ref`, so
     `arm_executions`, `replay_cash` and `entry_prices` consume it
@@ -216,6 +231,32 @@ def store_executions(
         no_ref=no_ref,
         unresolvable_sells=tuple(unresolvable),
     )
+
+
+def merge_executions(
+    local: dict[str, broker.Fill], reported: dict[str, broker.Fill]
+) -> dict[str, broker.Fill]:
+    """Every ref either source knows about, priced by the broker where it
+    reports one.
+
+    Keyed by ref, so the two line up without matching on symbol, side or
+    time -- the ref is what both sides were written against.
+
+    The overlay is the whole row rather than only the price and the
+    commission. Where the broker reports a ref it is the authority on what
+    filled as much as on what was paid: pairing a locally-resolved quantity
+    with a broker price yields a notional neither source vouches for, and
+    `fills_by_ref` already drops any row without a usable quantity, so a
+    ref present here is one the broker genuinely executed. A ref the local
+    table dropped as unreplayable reappears for the same reason -- the
+    broker saying it executed settles a question the local row could not.
+
+    `local` is the base and not the other way round: it is the only
+    complete history, and overlaying it on the broker would lose nothing
+    but would read as though the broker's coverage were the thing being
+    filled in.
+    """
+    return local | reported
 
 
 # The signals service returns 503 under load often enough that a single
@@ -430,39 +471,49 @@ def main() -> int:
         return 1
 
     broker_fills = broker.fills_by_ref(trades)
-    local = None
-    if broker_fills:
-        source = "broker trade list"
-        reported = len(broker_fills)
-        executions = arm_executions(
-            broker_fills, {t.order_ref: t.symbol for t in trades if t.order_ref}, cfg.book,
-        )
-    else:
-        # The broker's trade list only covers a trailing window; once it
-        # closes on the session under recovery, the broker has nothing to
-        # say about it. This book's own `fills` table still does.
-        local = store_executions(conn, before, positions)
-        source = "local fills table"
-        reported = len(local.executions)
-        symbols = {ref: symbol for ref, symbol in conn.execute("select ref, symbol from fills")}
-        executions = arm_executions(local.executions, symbols, cfg.book)
-    print(f"  source : {source}")
-    if local is not None:
-        print(f"    {len(local.fallback_refs)} priced at the limit, {local.simulated} simulated "
-              f"(excluded), {local.no_ref} with no ref (excluded)")
-        if local.unresolvable_sells:
-            print("    unknown-quantity sell(s) of a symbol this arm now holds more of than "
-                  "the book did, so what filled cannot be derived and the proceeds are "
-                  f"missing from the replay: {', '.join(local.unresolvable_sells)}")
+    local = store_executions(conn, before, positions)
+    merged = merge_executions(local.executions, broker_fills)
+    # The broker's symbol for a ref wins over the book's own for the same
+    # reason its price does, but both maps are needed: `arm_executions`
+    # cross-checks every ref it is given, and the local table is the only
+    # side that has a symbol for a ref outside the broker's window.
+    symbols = {ref: symbol for ref, symbol in conn.execute("select ref, symbol from fills")}
+    symbols.update({t.order_ref: t.symbol for t in trades if t.order_ref})
+    executions = arm_executions(merged, symbols, cfg.book)
+
+    # What each source contributed, not which one won. The two claims an
+    # operator is approving separately: that the history is complete (the
+    # local table's job) and that the prices are real (the broker's).
+    repriced = local.executions.keys() & broker_fills.keys()
+    broker_only = broker_fills.keys() - local.executions.keys()
+    local_only = local.executions.keys() - broker_fills.keys()
+    # `limit_fallback` describes the local row, not the merged one: a ref
+    # the broker repriced is carrying a real fill now, so only the refs it
+    # never reported are still priced at a worst case. This is both the
+    # count printed below and what marks a position `[limit]`.
+    at_limit = local_only & local.fallback_refs
+    print(f"  executions {len(merged)} ref(s), from both sources:")
+    print(f"    local fills table   {len(local.executions):>4}  the only record spanning "
+          "every session")
+    print(f"    broker trade list   {len(repriced):>4} repriced, {len(broker_only)} "
+          "the local table never recorded")
+    print(f"    no broker row       {len(local_only):>4}, of which {len(at_limit)} "
+          "priced at a recorded limit")
+    print(f"    excluded            {local.simulated:>4} simulated, {local.no_ref} with no ref")
+    if local.unresolvable_sells:
+        print("    unknown-quantity sell(s) of a symbol this arm now holds more of than "
+              "the book did, so what filled cannot be derived and the proceeds are "
+              f"missing from the replay: {', '.join(local.unresolvable_sells)}")
 
     if not executions:
-        if reported:
+        if merged:
             # Not the same diagnosis as an empty source, and it sends the
             # operator somewhere else entirely: the box-mate traded, this
             # arm did not.
             print(
-                f"the {source} reports {reported} execution(s), none of them this arm's "
-                f"({cfg.book}); refusing to rebuild from nothing",
+                f"the broker and this book's fills table report {len(merged)} execution(s) "
+                f"between them, none of them this arm's ({cfg.book}); refusing to rebuild "
+                "from nothing",
                 file=sys.stderr,
             )
         else:
@@ -499,7 +550,6 @@ def main() -> int:
         return 1
     print()
     rows = []
-    fallback_refs = local.fallback_refs if local is not None else frozenset()
     marked = 0
     for symbol, quantity in sorted(positions.items()):
         price, opened, entry_ref = prices.get(symbol, (None, None, None))
@@ -516,7 +566,7 @@ def main() -> int:
             print(f"  {symbol}: the signals service has no invalidation level for it; "
                   "this position will be written with no stop and cannot be stopped out")
         mark = ""
-        if entry_ref in fallback_refs:
+        if entry_ref in at_limit:
             mark = "  [limit]"
             marked += 1
         rows.append((symbol, quantity, str(price), None if invalidation is None else str(invalidation), opened))
