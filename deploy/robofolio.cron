@@ -19,8 +19,9 @@
 # ROBOFOLIO_* configuration and the IBEAM_* gateway secrets live in ~/.env,
 # outside this file and outside git, so `crontab -l` never shows a secret.
 # What distinguishes this arm from another sharing the box or account --
-# ROBOFOLIO_BOOK, ROBOFOLIO_DB_PATH, ROBOFOLIO_PEER_DB_PATHS and the
-# sizing knobs -- lives in ~/.env.signal instead; see deploy/env.arm.example.
+# ROBOFOLIO_BOOK, ROBOFOLIO_DB_PATH, ROBOFOLIO_PEER_DB_PATHS,
+# ROBOFOLIO_DRY_RUN, ROBOFOLIO_HEALTHCHECK_URL and the sizing knobs --
+# lives in ~/.env.signal instead; see deploy/env.arm.example.
 
 # --- the strategy: 15:00 UTC = 10:00 ET, every day ---------------------
 #

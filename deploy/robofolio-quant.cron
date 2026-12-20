@@ -22,9 +22,9 @@
 # ROBOFOLIO_* configuration and the IBEAM_* gateway secrets live in
 # ~/.env, outside this file and outside git, so `crontab -l` never shows
 # a secret. What distinguishes this arm from another sharing the box or
-# account -- ROBOFOLIO_BOOK, ROBOFOLIO_DB_PATH, ROBOFOLIO_PEER_DB_PATHS
-# and the sizing knobs -- lives in ~/.env.quant instead; see
-# deploy/env.arm.example.
+# account -- ROBOFOLIO_BOOK, ROBOFOLIO_DB_PATH, ROBOFOLIO_PEER_DB_PATHS,
+# ROBOFOLIO_DRY_RUN, ROBOFOLIO_HEALTHCHECK_URL and the sizing knobs --
+# lives in ~/.env.quant instead; see deploy/env.arm.example.
 
 # --- why 10:20 ET and not 10:00 like the signal box --------------------
 #
@@ -64,7 +64,7 @@
 # the book in the same change that flips the flag:
 #
 #   ssh <quant-box> 'mv ~/robofolio/quant.db ~/robofolio/quant.db.dryrun'
-#   # then set ROBOFOLIO_DRY_RUN=false in ~/.env
+#   # then set ROBOFOLIO_DRY_RUN=false in ~/.env.quant
 #
 # The account was verified flat (zero positions, 2026-11-20), so an
 # empty book reconciles. Check it is still flat before flipping.
