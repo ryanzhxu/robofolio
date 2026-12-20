@@ -21,6 +21,7 @@ only writer of the positions table, so that split cannot be reintroduced
 by calling a lower-level helper.
 """
 
+import os
 import sqlite3
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -279,6 +280,37 @@ def load_positions(conn: sqlite3.Connection) -> tuple[tuple, ...]:
         "SELECT symbol, quantity, entry_price, invalidation_level, opened_at FROM positions"
     ).fetchall()
     return tuple(tuple(row) for row in rows)
+
+
+def peer_positions(paths: Iterable[str]) -> dict[str, int]:
+    """Summed {symbol: quantity} across every box-mate arm's book.
+
+    Opened read-only through sqlite3's `mode=ro` URI -- that is the whole
+    no-write guarantee, not a `connect()` call paired with discipline this
+    function would then have to uphold by never issuing a write.
+
+    A path that has never been written -- the box-mate has never run, as
+    on first deploy -- contributes nothing rather than raising; failing
+    closed on a merely-absent peer would halt both arms before either has
+    traded. A path that exists but cannot be opened (corrupt, wrong
+    permissions) does raise, because `mode=ro` reports both cases as the
+    same `OperationalError` and only the existence check above tells them
+    apart.
+    """
+    totals: dict[str, int] = {}
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                "SELECT symbol, quantity FROM positions WHERE quantity != 0"
+            ).fetchall()
+        finally:
+            conn.close()
+        for symbol, quantity in rows:
+            totals[symbol] = totals.get(symbol, 0) + quantity
+    return totals
 
 
 def save_book(

@@ -61,7 +61,7 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Callable
@@ -151,9 +151,13 @@ class RunOutcome:
     detail: str
 
 
-def order_ref(run_date: datetime.date, symbol: str, side: str) -> str:
-    """The client-side order id. Stable for a (date, symbol, side), so a
-    re-run on the same day cannot place the same order twice."""
+def order_ref(run_date: datetime.date, symbol: str, side: str, book: str) -> str:
+    """The client-side order id. Stable for a (date, symbol, side, book), so a
+    re-run on the same day cannot place the same order twice. When the book is
+    named, it is included to allow multiple arms to trade the same symbol on the
+    same day without collision."""
+    if book:
+        return f"{run_date.isoformat()}-{book}-{symbol}-{side}"
     return f"{run_date.isoformat()}-{symbol}-{side}"
 
 
@@ -468,15 +472,58 @@ def _signal_health(screened: list[str], assessments: list[str]) -> str | None:
     return None
 
 
-def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOutcome | None:
-    """Live-mode account assertion and position reconciliation.
+def _peer_positions(paths: Iterable[str]) -> tuple[dict[str, int], str | None]:
+    """Every box-mate arm's holdings, summed, and the one book that failed.
 
-    Neither condition trips the sticky halt flag, because neither heals on
-    its own: the next run re-reads the same accounts and the same broker
-    positions and halts again. They are logged and reported as `halted`, so
-    the monitor raises them, and a human fixes the cause rather than also
-    having to clear a flag.
+    Read one peer at a time, rather than handing the whole list to
+    `store.peer_positions` in one call, so a failure can name the path
+    that failed -- `sqlite3.Error`'s own message does not carry it, and
+    with several peers a human cannot otherwise tell which book is
+    corrupt.
+
+    The failure is returned rather than raised because the two callers owe
+    it different answers: `_preflight` halts on an unreadable peer, while
+    `_confirm_fills` is already past the orders and can only report it.
     """
+    peers: dict[str, int] = {}
+    for path in paths:
+        try:
+            found = store.peer_positions([path])
+        except sqlite3.Error as exc:
+            return peers, f"could not read peer book at {path!r}: {exc!r}"
+        for symbol, quantity in found.items():
+            peers[symbol] = peers.get(symbol, 0) + quantity
+    return peers, None
+
+
+def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOutcome | None:
+    """Live-mode config assertion, account assertion and reconciliation.
+
+    No condition here trips the sticky halt flag, because none of them heal
+    on their own: the next run re-reads the same config, the same accounts
+    and the same broker positions and halts again. They are logged and
+    reported as `halted`, so the monitor raises them, and a human fixes the
+    cause rather than also having to clear a flag.
+    """
+    # Order refs are derived from the arm's name, so two arms sharing an
+    # empty one emit byte-identical cOIDs and `broker.fills_by_ref`
+    # attributes each arm's executions to the other -- writing one arm's
+    # price, quantity and commission into the other's book, which no later
+    # check can untangle. `supervise.check_config` reports this too, but
+    # the supervisor cannot halt, cannot write, its cron line discards its
+    # exit code, and its first pass is 10:40 -- after both arms have run.
+    # Reporting is not enough for a misconfiguration that corrupts cost
+    # data on the first day.
+    if cfg.peer_db_paths and not cfg.book:
+        return _stop(
+            deps,
+            today,
+            "halted",
+            "ROBOFOLIO_PEER_DB_PATHS is set but ROBOFOLIO_BOOK is empty; arms "
+            "without a name emit byte-identical order refs and cross-attribute "
+            "each other's fills",
+        )
+
     accounts = deps.accounts()
     if accounts != [cfg.account_id]:
         return _stop(
@@ -487,13 +534,27 @@ def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOu
         )
 
     reported = {s: q for s, q in deps.live_positions().items() if q != 0}
-    believed = {p.symbol: p.quantity for p in bk.positions}
+    own = {p.symbol: p.quantity for p in bk.positions}
+    # The broker reports one quantity per symbol for the whole account, so
+    # with more than one arm sharing it the believed side is this arm's book
+    # summed with every peer's. A peer that has never run contributes
+    # nothing (see store.peer_positions); a peer book that cannot be read at
+    # all becomes a halt here rather than an exception escaping -- a
+    # traceback out of preflight kills the run before the kill switch has
+    # marked the book to market, which is strictly worse than halting.
+    peers, unreadable = _peer_positions(cfg.peer_db_paths)
+    if unreadable is not None:
+        return _stop(deps, today, "halted", unreadable)
+    believed = dict(own)
+    for symbol, quantity in peers.items():
+        believed[symbol] = believed.get(symbol, 0) + quantity
     if reported != believed:
         return _stop(
             deps,
             today,
             "halted",
-            f"position reconciliation failed: broker holds {reported}, book believes {believed}",
+            f"position reconciliation failed: broker holds {reported}, "
+            f"this arm believes {own}, its peers believe {peers}",
         )
     return None
 
@@ -721,7 +782,7 @@ def _place_actions(
             break
 
         side = "BUY" if action.kind == "open" else "SELL"
-        ref = order_ref(today, action.symbol, side)
+        ref = order_ref(today, action.symbol, side, cfg.book)
 
         if cfg.dry_run:
             _record_fill(
@@ -768,7 +829,7 @@ def _place_actions(
 
     if submitted:
         bk = _confirm_fills(
-            deps, bk, stops, submitted, held_before, provisional, opened_at, today,
+            deps, cfg, bk, stops, submitted, held_before, provisional, opened_at, today,
             quotes,
         )
 
@@ -823,6 +884,7 @@ def _place_actions(
 
 def _confirm_fills(
     deps: Deps,
+    cfg: Config,
     bk: Book,
     stops: dict[str, Decimal | None],
     submitted: list[tuple[decide.Action, str]],
@@ -844,11 +906,28 @@ def _confirm_fills(
             "quantities instead. An empty read is not proof the account is flat -- "
             "verify the /portfolio positions response fields."
         )
-    executions = _await_executions(deps, [order_ref(today, a.symbol, side) for a, side in submitted])
+    # `reported` is the whole account, so a box-mate's shares of the same
+    # symbol sit inside it and the before-side has to match that scope.
+    # Differencing an account total against this arm's book alone reads a
+    # close of 10 beside a peer's 50 as -40, clamps it to "no fill", and
+    # leaves the book holding stock it has already sold -- after which both
+    # arms halt on the next reconciliation, which is the one thing one book
+    # per arm exists to prevent.
+    peers, unreadable = _peer_positions(cfg.peer_db_paths)
+    if unreadable is not None:
+        # The orders are already placed; there is nothing left to halt. The
+        # uncorrected difference is the pre-peer behaviour, which leans the
+        # safe way on a close -- the position stays and no proceeds are
+        # credited -- and the next run halts on reconciliation.
+        deps.log(f"{unreadable}; fills are attributed without it")
+    account_before = dict(held_before)
+    for symbol, quantity in peers.items():
+        account_before[symbol] = account_before.get(symbol, 0) + quantity
+    executions = _await_executions(deps, [order_ref(today, a.symbol, side, cfg.book) for a, side in submitted])
     for action, side in submitted:
-        fill = executions.get(order_ref(today, action.symbol, side))
+        fill = executions.get(order_ref(today, action.symbol, side, cfg.book))
         quantity = _confirmed_quantity(
-            deps, action, reported, held_before.get(action.symbol, 0),
+            deps, action, reported, account_before.get(action.symbol, 0),
             provisional[action.symbol], fill,
         )
         if fill is None:
@@ -868,7 +947,7 @@ def _confirm_fills(
                 f"(limit was {action.limit_price}, commission {fill.commission})"
             )
         _record_fill(
-            deps, today, action, side, order_ref(today, action.symbol, side),
+            deps, today, action, side, order_ref(today, action.symbol, side, cfg.book),
             quotes.get(action.symbol), action.limit_price,
             "limit_fallback" if fill is None else "broker",
             quantity,
@@ -949,6 +1028,12 @@ def _confirmed_quantity(
     fill: broker.Fill | None = None,
 ) -> int:
     """How many shares actually moved, per the broker where it can say.
+
+    `reported` and `held_before` are both **account-wide**: the broker
+    reports one quantity per symbol for the whole account, so the
+    before-side is this arm's book plus every box-mate arm's, and the
+    caller is responsible for summing them. Differencing an account total
+    against one arm's book attributes a box-mate's shares to this arm.
 
     Sources in order of authority:
 
@@ -1055,7 +1140,7 @@ def _flatten(
         action = decide.Action(
             position.symbol, "close", position.quantity, price, "flattening after halt"
         )
-        ref = order_ref(today, position.symbol, "SELL")
+        ref = order_ref(today, position.symbol, "SELL", cfg.book)
 
         if not cfg.dry_run:
             try:

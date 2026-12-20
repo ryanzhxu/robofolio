@@ -867,8 +867,8 @@ username means a second gateway signs the first out.
 ./deploy/install.sh ubuntu@192.18.155.102 robofolio-quant.cron
 
 # run either by hand
-ssh ubuntu@40.233.110.191  'cd ~/robofolio && set -a && . ~/.env && set +a && python3 -m runner.run --once'
-ssh ubuntu@192.18.155.102 'cd ~/robofolio && set -a && . ~/.env && set +a && python3 -m runner.runquant --once'
+ssh ubuntu@40.233.110.191  'cd ~/robofolio && set -a && . ~/.env && . ~/.env.signal && set +a && python3 -m runner.run --once'
+ssh ubuntu@192.18.155.102 'cd ~/robofolio && set -a && . ~/.env && . ~/.env.quant && set +a && python3 -m runner.runquant --once'
 
 # the logs (same names on both boxes)
 ~/robofolio/{runner,price_probe,latency_probe,digest}.log
@@ -911,8 +911,24 @@ on the next deploy. `python3.12 -m unittest discover -s tests`.
 kill switch has no programmatic un-halt, on purpose.
 
 **Config** lives in `~/.env` on the box, never in git:
-`IBEAM_ACCOUNT/PASSWORD`, `ROBOFOLIO_ACCOUNT_ID/DB_PATH/DRY_RUN/`
-`HEALTHCHECK_URL/FINNHUB_KEY/RESEND_API_KEY/RESEND_FROM/RESEND_TO`.
+`IBEAM_ACCOUNT/PASSWORD`, `ROBOFOLIO_ACCOUNT_ID`,
+`FINNHUB_KEY/RESEND_API_KEY/RESEND_FROM/RESEND_TO`.
+
+**`ROBOFOLIO_DB_PATH` now belongs in `~/.env.<arm>`** (`~/.env.signal`,
+`~/.env.quant`), not `~/.env` — see `deploy/env.arm.example`. Each cron
+line sources both: `. ~/.env && . ~/.env.<arm> && ...`. It used to live
+in the shared file; if it is left in both, whichever is sourced last
+wins with no error, which is a silent way to point two arms at the same
+book. `ROBOFOLIO_BOOK`, `ROBOFOLIO_PEER_DB_PATHS` and the sizing knobs
+below live in the per-arm file too, for the same reason.
+
+**`ROBOFOLIO_DRY_RUN` and `ROBOFOLIO_HEALTHCHECK_URL` are per-arm too.**
+Dry-run because a new arm runs in dry-run on a box whose other arm trades
+live (design step 6 requires exactly that for `trend`). The healthcheck
+URL because one dead-man check for two arms masks a silently dead arm
+behind its box-mate's OK ping, and a check's schedule can only match one
+of the two run times — the design pairs `signal` at 10:00 with `trend` at
+10:30.
 
 `ROBOFOLIO_DRY_RUN` is **`false` on both boxes** — the quant box since
 2026-12-01 — so both place real paper orders. Only the exact string
@@ -921,12 +937,12 @@ dry-run.
 
 The quant box additionally sets `ROBOFOLIO_ALLOCATION_USD=100000`,
 `PER_POSITION_USD=5000`, `MAX_POSITIONS=20` and its own
-`ROBOFOLIO_DB_PATH`. It must never share a DB path with the signal book —
-one book per strategy, or position reconciliation halts both. The
-allocation matches what the backtest measured rather than the signal
-book's $10,000: twenty $500 positions would pay the $1.00 commission
-minimum as 0.2% a side, which is the cost structure the research found
-fatal.
+`ROBOFOLIO_DB_PATH`, now in `~/.env.quant`. It must never share a DB
+path with the signal book — one book per strategy, or position
+reconciliation halts both. The allocation matches what the backtest
+measured rather than the signal book's $10,000: twenty $500 positions
+would pay the $1.00 commission minimum as 0.2% a side, which is the
+cost structure the research found fatal.
 
 **Finnhub licence:** self-serve tiers are personal, non-commercial use.
 Fine for a personal experiment; it does not follow this code if monetised.
@@ -973,7 +989,17 @@ deployed three, not the tip. Nothing is mid-flight in the repo. Today is a Satur
 
 ### Waiting on a human — in order of how soon it bites
 
-1. **healthchecks.io has never delivered an alert, and the cause is
+1. **The next deploy of either box must create `~/.env.<arm>` first.**
+   `ROBOFOLIO_DB_PATH` (and `ROBOFOLIO_BOOK`, `ROBOFOLIO_PEER_DB_PATHS`,
+   the sizing knobs) moved out of the shared `~/.env` into a per-arm
+   file — `~/.env.signal` on the signal box, `~/.env.quant` on the
+   quant box — copied from `deploy/env.arm.example` and filled in with
+   each box's real values before the new cron lines run. Until that
+   file exists, every job's `. ~/.env.<arm>` source fails closed (the
+   `&&` chain stops before `python3` runs) rather than trading with a
+   missing or wrong `ROBOFOLIO_DB_PATH`.
+
+2. **healthchecks.io has never delivered an alert, and the cause is
    still unknown.** Browser only. The channel is attached to both
    checks and reads **Ready to deliver**, the address is deliverable
    (Gmail ignores the dot), and two genuine DOWN transitions still
@@ -987,14 +1013,14 @@ deployed three, not the tip. Nothing is mid-flight in the repo. Today is a Satur
    and the `/fail` trap that voided the first test, under
    "healthchecks.io has never delivered an alert" in Open questions.
 
-2. **Mon 2026-12-14 — all 20 quant positions mature together.** The
+3. **Mon 2026-12-14 — all 20 quant positions mature together.** The
    calendar-day hold means they were all opened 2026-12-02 and all hit
    `quant_hold_days` on the same session. This will be the **first ever
    execution of the max-hold exit on the quant book**, and it is 20
    simultaneous sells through a Finnhub-paced quote loop. Worth watching
    live rather than reading afterwards. A calendar reminder exists.
 
-3. **IBKR Pro Fixed → Tiered: still undecided, and the file contradicts
+4. **IBKR Pro Fixed → Tiered: still undecided, and the file contradicts
    itself.** This document says ~0.3 pp/yr; the design spec says Tiered
    ≈ Fixed for a liquidity taker. A `whatif` returned a $0.23 Tiered
    commission on 1 share, which does not match Fixed's $1.00 minimum and

@@ -8,12 +8,16 @@ account* rather than quoting a log back, so a silent failure here reads as
 two must never look alike, which is what most of this file pins down.
 """
 
+import tempfile
 import unittest
 from pathlib import Path
 from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest import mock
 
 from deploy import daily_digest
+from runner import store
 from runner.broker import Trade
 
 
@@ -635,3 +639,101 @@ class TestAssembledMessageWidth(unittest.TestCase):
         # arithmetic is what has to be redone.
         needed = daily_digest.WIDTH * 15 * 0.60 + 16 + 32
         self.assertLess(needed, 375)
+
+
+class TestGatherReconciliation(unittest.TestCase):
+    """The digest's own book-against-broker comparison, made arm-aware.
+
+    `broker.live_positions` reports one quantity per symbol for the whole
+    account, so comparing one arm's book against it prints
+    `reconciled  NO - will halt` every single day on a healthy two-arm
+    account -- the same one-arm-against-whole-account comparison
+    `runner/supervise.py` was fixed for.
+
+    Every lookup in `gather` is individually guarded, because a digest
+    that raises sends nothing and nothing is strictly worse than a gap. An
+    unreadable peer must therefore degrade to `unknown`, which the mail
+    already renders distinctly from `NO - will halt`.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        # No network: an unquotable position still appears, which is
+        # covered by TestPositionsSection.
+        quote = mock.patch.object(daily_digest.finnhub, "quote", lambda *a, **k: None)
+        quote.start()
+        self.addCleanup(quote.stop)
+
+    def book(self, positions: dict[str, int], name: str = "own.db") -> str:
+        path = str(Path(self.tmp.name) / name)
+        conn = store.connect(path)
+        store.init_schema(conn)
+        conn.executemany(
+            "INSERT INTO positions (symbol, quantity, entry_price, "
+            "invalidation_level, opened_at) VALUES (?, ?, '100', NULL, NULL)",
+            list(positions.items()),
+        )
+        conn.execute("INSERT INTO state (key, value) VALUES ('uninvested', '5000')")
+        conn.commit()
+        conn.close()
+        return path
+
+    def cfg(self, db_path: str, peer_db_paths: tuple[str, ...] = ()):
+        return SimpleNamespace(
+            db_path=db_path,
+            peer_db_paths=peer_db_paths,
+            gateway_base="https://localhost:5000/v1/api",
+            account_id="DUR349510",
+            finnhub_key=None,
+            take_profit=Decimal("0.05"),
+            allocation_usd=Decimal("10000"),
+        )
+
+    def gather(self, cfg, reported: dict[str, int]) -> dict:
+        with mock.patch.object(
+            daily_digest.broker, "live_positions", lambda *a, **k: reported
+        ):
+            return daily_digest.gather(cfg, "2026-12-19")
+
+    def test_a_symbol_split_across_two_arms_reconciles_against_their_sum(self):
+        own = self.book({"AAPL": 10})
+        peer = self.book({"AAPL": 50}, name="peer.db")
+
+        state = self.gather(self.cfg(own, (peer,)), {"AAPL": 60})
+
+        self.assertIs(state["reconciled"], True)
+
+    def test_a_broker_quantity_short_of_the_sum_still_reports_a_mismatch(self):
+        own = self.book({"AAPL": 10})
+        peer = self.book({"AAPL": 50}, name="peer.db")
+
+        state = self.gather(self.cfg(own, (peer,)), {"AAPL": 55})
+
+        self.assertIs(state["reconciled"], False)
+
+    def test_a_single_arm_box_is_unchanged(self):
+        own = self.book({"AAPL": 10})
+
+        self.assertIs(self.gather(self.cfg(own), {"AAPL": 10})["reconciled"], True)
+        self.assertIs(self.gather(self.cfg(own), {"AAPL": 9})["reconciled"], False)
+
+    def test_a_peer_that_has_never_run_contributes_nothing(self):
+        own = self.book({"AAPL": 10})
+        absent = str(Path(self.tmp.name) / "never-ran.db")
+
+        state = self.gather(self.cfg(own, (absent,)), {"AAPL": 10})
+
+        self.assertIs(state["reconciled"], True)
+
+    def test_an_unreadable_peer_degrades_to_unknown_rather_than_raising(self):
+        own = self.book({"AAPL": 10})
+        corrupt = Path(self.tmp.name) / "corrupt.db"
+        corrupt.write_bytes(b"this is not a database")
+
+        state = self.gather(self.cfg(own, (str(corrupt),)), {"AAPL": 10})
+
+        # None, not False: "we could not tell" and "the books disagree"
+        # must not look alike. The rest of the mail still sends.
+        self.assertIsNone(state["reconciled"])
+        self.assertEqual(state["cash"], Decimal("5000"))

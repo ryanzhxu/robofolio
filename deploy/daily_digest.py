@@ -60,7 +60,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from runner import broker, finnhub, notify  # noqa: E402
+from runner import broker, finnhub, notify, store  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 HOME = Path.home() / "robofolio"
@@ -708,7 +708,20 @@ def gather(cfg, date_stamp: str) -> dict:
 
     try:
         reported = broker.live_positions(cfg.gateway_base, cfg.account_id)
-        out["reconciled"] = reported == {s: q for s, q, _e, _i in held}
+        # The broker reports one quantity per symbol for the whole
+        # account, so the believed side is this arm's book plus every
+        # box-mate arm's -- this arm alone against the account prints
+        # "NO - will halt" every day on a healthy two-arm account, which
+        # is the looks-broken-when-it-isn't failure in a costume.
+        #
+        # Inside the same guard as the broker read on purpose: an
+        # unreadable peer book leaves `reconciled` as None, which renders
+        # as "unknown". "We could not tell" and "the books disagree" must
+        # not look alike, and the rest of the mail still has to send.
+        believed = {s: q for s, q, _e, _i in held}
+        for symbol, quantity in store.peer_positions(cfg.peer_db_paths).items():
+            believed[symbol] = believed.get(symbol, 0) + quantity
+        out["reconciled"] = reported == believed
     except Exception:
         pass
 

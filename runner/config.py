@@ -64,6 +64,11 @@ class Config:
     quant_stop: Decimal = Decimal("0.15")
     quant_min_dollar_volume: Decimal = Decimal("5000000")
     quant_liquidity_window: int = 20
+    # Box-mate arms' db paths, so this arm can read their books read-only
+    # and reconciliation can sum this arm's holdings against every arm
+    # sharing the account. Empty by default: a single-arm box sees no
+    # change.
+    peer_db_paths: tuple[str, ...] = ()
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -157,4 +162,11 @@ def load_config(env: Mapping[str, str]) -> Config:
             env.get("ROBOFOLIO_QUANT_MIN_DOLLAR_VOLUME") or "5000000"
         ),
         quant_liquidity_window=int(env.get("ROBOFOLIO_QUANT_LIQUIDITY_WINDOW") or "20"),
+        # Same "or" idiom as signals_base above: an exported-but-empty
+        # variable must still mean "no peers," not one empty path.
+        peer_db_paths=tuple(
+            p.strip()
+            for p in (env.get("ROBOFOLIO_PEER_DB_PATHS") or "").split(",")
+            if p.strip()
+        ),
     )

@@ -1,6 +1,9 @@
+import os
 import sqlite3
+import tempfile
 import unittest
 from decimal import Decimal
+from pathlib import Path
 
 from runner import store
 from tests.support import FailingConnection, fail_on_state_key
@@ -104,6 +107,67 @@ class TestSaveBook(StoreTest):
             (("AAPL", 10, "200", None, "2026-11-10T10:00:00"),),
         )
         self.assertEqual(store.get_state(self.conn, store.UNINVESTED_KEY), "8000")
+
+
+class TestPeerPositions(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp = self._tmpdir.name
+
+    def write_book(self, positions):
+        fd, path = tempfile.mkstemp(dir=self.tmp, suffix=".db")
+        os.close(fd)
+        conn = store.connect(path)
+        store.init_schema(conn)
+        conn.executemany(
+            "INSERT INTO positions (symbol, quantity, entry_price, "
+            "invalidation_level, opened_at) VALUES (?, ?, NULL, NULL, NULL)",
+            list(positions.items()),
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_peer_positions_sums_the_same_symbol_across_books(self):
+        a, b = self.write_book({"AAPL": 5, "MSFT": 3}), self.write_book({"AAPL": 7})
+        self.assertEqual(store.peer_positions([a, b]), {"AAPL": 12, "MSFT": 3})
+
+    def test_a_peer_book_that_does_not_exist_yet_contributes_nothing(self):
+        """First deploy: the box-mate has never run, so its file is absent."""
+        a = self.write_book({"AAPL": 5})
+        self.assertEqual(
+            store.peer_positions([a, str(Path(self.tmp) / "never-ran.db")]),
+            {"AAPL": 5},
+        )
+
+    def test_an_unreadable_peer_book_raises_rather_than_returning_a_partial_sum(self):
+        a = self.write_book({"AAPL": 5})
+        corrupt = Path(self.tmp) / "corrupt.db"
+        corrupt.write_bytes(b"this is not a database")
+        with self.assertRaises(sqlite3.Error):
+            store.peer_positions([a, str(corrupt)])
+
+    def test_peer_positions_cannot_write_to_a_peer_book(self):
+        # Structural, not behavioural: a test that opens its own read-only
+        # connection and asserts a DELETE raises would pass even if
+        # `peer_positions` connected read-write, because the assertion
+        # exercises sqlite3's URI handling, not this function's choice of
+        # it. Reading the source, the same pattern test_supervise.py uses
+        # for "the supervisor writes nothing", is what actually pins that
+        # `peer_positions` itself opens peers through `mode=ro`.
+        import pathlib
+
+        source = pathlib.Path("runner/store.py").read_text()
+        self.assertIn("mode=ro", source)
+        self.assertIn("uri=True", source)
+
+    def test_zero_quantity_rows_are_dropped(self):
+        """`run.py` filters the broker's reported positions on q != 0; the
+        believed side must match or every reconciliation compares different
+        shapes."""
+        a = self.write_book({"AAPL": 5, "DEAD": 0})
+        self.assertEqual(store.peer_positions([a]), {"AAPL": 5})
 
 
 if __name__ == "__main__":
