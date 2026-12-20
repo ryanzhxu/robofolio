@@ -1076,13 +1076,21 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
    was never chased down. Resolve the contradiction before acting; it
    affects the real accounts as well as the paper mirrors.
 
-5. **A late recovery reads `fills`, not the broker.** Checked
-   2026-12-20: `broker.trades` returned 0 rows six days after the
-   session being recovered, so IBKR's trade window does not reach back
-   far enough for this halt. `tools/rebuild_book.py` resolves against
-   the local `fills` table instead for exactly that reason -- and, now
-   that `tools/` is deployed (see Operating it), that is the dry-run to
-   read before anyone clears the halt flag.
+5. **A late recovery reads `fills` for coverage and the broker for
+   prices.** Measured 2026-12-20: `broker.trades` returned 44 rows, and
+   all 44 were the 2026-12-14 session — not the 2026-12-02 opens, not
+   the 11th — while the local `fills` table covered all three (40 buys,
+   19 sells). The trade list is a **short rolling window**, so a
+   recovery spanning more than that window has to read the local table
+   or replay a history with a hole in it. (An earlier reading of *0
+   rows* was taken inside IBKR's nightly maintenance window,
+   23:45–00:45 ET, when the data endpoints return 503; it was not
+   evidence about the window's reach.) `tools/rebuild_book.py` now
+   merges the two — local table as the base, broker overlaid by ref so
+   its price and commission win where it has a row — and prints what
+   each source contributed. Now that `tools/` is deployed (see
+   Operating it), that dry run is what to read before anyone clears the
+   halt flag.
 
 ### Settled in this pass, so nobody re-opens it
 
