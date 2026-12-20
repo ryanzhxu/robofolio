@@ -19,12 +19,20 @@ reconciliation halt and a human reads that line as "fixed".
    to this arm.
 """
 
+import contextlib
 import importlib.util
+import io
+import re
+import sqlite3
+import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
+from runner import quant, store
 from runner.broker import Fill, Trade
+from runner.config import Config, load_config
 
 _spec = importlib.util.spec_from_file_location(
     "rebuild_book", Path(__file__).resolve().parent.parent / "tools" / "rebuild_book.py"
@@ -37,12 +45,75 @@ def fill(quantity="10", price="100.00", commission="1.00") -> Fill:
     return Fill(Decimal(quantity), Decimal(price), Decimal(commission))
 
 
-def trade(symbol: str, ref: str) -> Trade:
+def trade(symbol: str, ref: str, quantity="10", price="100.00") -> Trade:
     return Trade(
-        symbol=symbol, side="BUY", quantity=Decimal("10"), price=Decimal("100.00"),
+        symbol=symbol, side="BUY", quantity=Decimal(quantity), price=Decimal(price),
         time="20261219-15:09:50", exchange="BATS", commission=Decimal("1.00"),
         order_ref=ref,
     )
+
+
+def config(**overrides) -> Config:
+    """A complete `Config`, overridable per test.
+
+    `main` reads a dozen fields off it and now refuses on two of them, so
+    a test that drives `main` needs the whole thing rather than a stub.
+    """
+    fields = {
+        "account_id": "DU000000",
+        "allocation_usd": Decimal("10000"),
+        "per_position_usd": Decimal("2000"),
+        "max_positions": 5,
+        "drawdown_limit": Decimal("0.10"),
+        "gateway_base": "https://localhost:5000/v1/api",
+        "signals_base": "https://signals.invalid",
+        "db_path": "",
+        "dry_run": True,
+        "limit_slippage": Decimal("0.002"),
+        "entry_support_band": Decimal("0.025"),
+        "min_share_price": Decimal("20"),
+        "take_profit": Decimal("0.05"),
+        "max_hold_days": 90,
+        "healthcheck_url": None,
+        "finnhub_key": None,
+        "book": "quant",
+        "peer_db_paths": (),
+    }
+    return Config(**(fields | overrides))
+
+
+def book_db(path: str, positions=(), fills=()) -> None:
+    """A book holding `positions` as its pre-halt state and `fills` as its
+    own record of the session being recovered."""
+    conn = sqlite3.connect(path)
+    store.init_schema(conn)
+    for symbol, quantity, entry_price in positions:
+        conn.execute(
+            "insert into positions(symbol,quantity,entry_price,invalidation_level,opened_at)"
+            " values(?,?,?,NULL,'2026-11-01T00:00:00')",
+            (symbol, quantity, entry_price),
+        )
+    for symbol, side, ref, quantity, fill_price, fill_source in fills:
+        store.log_fill(
+            conn, "2026-12-19", symbol, side, ref, None, None,
+            fill_price, fill_source, quantity, "1.00",
+        )
+    conn.commit()
+    conn.close()
+
+
+def run_main(cfg: Config, *, account=None, trades=(), peers=None, argv=("rebuild_book.py",)):
+    """(exit code, stdout, stderr) from `main`, with only the collaborators
+    that would touch the network or a real broker session mocked."""
+    out, err = io.StringIO(), io.StringIO()
+    with patch.object(rebuild_book, "load_config", return_value=cfg), \
+         patch.object(rebuild_book.broker, "live_positions", return_value=dict(account or {})), \
+         patch.object(rebuild_book.broker, "trades", return_value=list(trades)), \
+         patch.object(rebuild_book.store, "peer_positions", return_value=dict(peers or {})), \
+         patch("sys.argv", list(argv)), \
+         contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        exit_code = rebuild_book.main()
+    return exit_code, out.getvalue(), err.getvalue()
 
 
 class TestParseRef(unittest.TestCase):
@@ -150,14 +221,20 @@ class TestEntryPrices(unittest.TestCase):
 
         prices = rebuild_book.entry_prices(executions, "quant")
 
-        self.assertEqual(prices["ACN"], (Decimal("110.00"), "2026-12-19T00:00:00"))
+        self.assertEqual(
+            prices["ACN"],
+            (Decimal("110.00"), "2026-12-19T00:00:00", "2026-12-19-quant-ACN-BUY"),
+        )
 
     def test_a_hyphenated_symbol_is_priced_under_its_real_name(self):
         executions = {"2026-12-19-quant-BRK-B-BUY": fill(price="410.00")}
 
         prices = rebuild_book.entry_prices(executions, "quant")
 
-        self.assertEqual(prices["BRK-B"], (Decimal("410.00"), "2026-12-19T00:00:00"))
+        self.assertEqual(
+            prices["BRK-B"],
+            (Decimal("410.00"), "2026-12-19T00:00:00", "2026-12-19-quant-BRK-B-BUY"),
+        )
 
     def test_sells_are_not_priced_as_entries(self):
         executions = {"2026-12-19-quant-ACN-SELL": fill()}
@@ -176,6 +253,139 @@ class TestReplayCash(unittest.TestCase):
 
         self.assertEqual((buys, sells), (1, 1))
         self.assertEqual(cash, Decimal("10098"))  # -1001 +1099
+
+
+class TestResolveUnknownSell(unittest.TestCase):
+    def test_a_sell_of_unknown_quantity_resolves_to_the_whole_holding_when_gone(self):
+        """SWKS: book held 63, broker holds none, so it fully sold."""
+        self.assertEqual(rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, {}), 63)
+
+    def test_a_sell_of_unknown_quantity_resolves_to_zero_when_still_held(self):
+        """AMAT: book held 15, broker still holds 15, so the sell never filled."""
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("AMAT", {"AMAT": 15}, {"AMAT": 15}), 0
+        )
+
+    def test_a_partially_filled_unknown_sell_resolves_to_the_difference(self):
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("PNR", {"PNR": 71}, {"PNR": 20}), 51
+        )
+
+    def test_a_peers_shares_must_be_subtracted_before_resolving(self):
+        """Two arms holding the same symbol is routine, not an edge case.
+        quant held SWKS 63 and sold all of it; a peer still holds 10, so
+        the account now reports 10 -- which `arm_positions` strips out
+        before this ever sees it."""
+        account = {"SWKS": 10}
+        peers = {"SWKS": 10}
+        this_arms_share, _overclaimed = rebuild_book.arm_positions(account, peers)
+
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, this_arms_share), 63
+        )
+        # Differencing against the raw account instead under-resolves it
+        # by the peer's holding -- the bug this test pins shut.
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, account), 53
+        )
+
+    def test_a_symbol_rebought_in_the_same_session_is_unresolvable(self):
+        """Sold and re-bought in one rollover -- routine on a book that
+        re-ranks the same universe every 10 days. The book held 50, the
+        sell recorded an unknown quantity, the re-buy leaves this arm
+        holding 60. A negative is not "all of it, none of it, or
+        something in between", and `replay_cash` would read it as a sale
+        that *charged* the book, so it is refused rather than returned."""
+        self.assertIsNone(rebuild_book.resolve_unknown_sell("ACN", {"ACN": 50}, {"ACN": 60}))
+
+    def test_with_no_peers_the_arms_share_is_the_whole_account(self):
+        """`peer_positions(())` is `{}`, so a single-arm box must resolve
+        exactly as it did before peers were subtracted at all."""
+        account = {"SWKS": 10}
+        this_arms_share, _overclaimed = rebuild_book.arm_positions(account, {})
+
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, this_arms_share),
+            rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, account),
+        )
+
+
+class TestStoreExecutions(unittest.TestCase):
+    def conn_with_fills(self, rows: list[tuple]) -> sqlite3.Connection:
+        """An in-memory `fills` table with one row per (symbol, side,
+        quantity, fill_price, fill_source) tuple, each given a distinct
+        ref so it can be keyed into `store_executions`'s returned dict."""
+        conn = sqlite3.connect(":memory:")
+        store.init_schema(conn)
+        for i, (symbol, side, quantity, fill_price, fill_source) in enumerate(rows):
+            store.log_fill(
+                conn, "2026-12-19", symbol, side, f"2026-12-19-{symbol}-{side}-{i}",
+                None, None, fill_price, fill_source, quantity, "1.00",
+            )
+        return conn
+
+    def test_an_unfilled_unknown_sell_is_dropped_from_the_executions(self):
+        """A zero-quantity sell must not reach replay_cash, which would credit
+        nothing and leave the position unpriced."""
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([("AMAT", "SELL", 0, "306.84", "broker")]),
+            {"AMAT": 15}, {"AMAT": 15},
+        )
+        self.assertEqual(local.executions, {})
+
+    def test_limit_fallback_rows_are_attributed_and_still_replayed(self):
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([("SHAK", "BUY", 73, "67.57488", "limit_fallback")]),
+            {}, {"SHAK": 73},
+        )
+        # The ref, not just a total: the operator has to be able to tell
+        # which proposed position carries the worst-case price.
+        self.assertEqual(local.fallback_refs, frozenset({"2026-12-19-SHAK-BUY-0"}))
+        self.assertEqual(len(local.executions), 1)
+
+    def test_a_confirmed_zero_quantity_buy_is_dropped(self):
+        """Unlike a SELL, a BUY has no `resolve_unknown_sell` to resolve it
+        against -- `_confirmed_quantity`'s `settled = max(0, min(...))`
+        branch can in principle confirm a broker execution of 0 shares,
+        never observed on the live book, and it must still be dropped
+        rather than replayed as a free fill. `entry_prices` then finds no
+        price for the symbol and `main` refuses instead of guessing."""
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([("MSFT", "BUY", 0, "410.00", "broker")]), {}, {},
+        )
+        self.assertEqual(local.executions, {})
+
+    def test_no_broker_trades_and_no_local_fills_still_refuses(self):
+        """Both sources empty must exit non-zero, as today."""
+        local = rebuild_book.store_executions(self.conn_with_fills([]), {}, {})
+        self.assertEqual((local.executions, local.fallback_refs), ({}, frozenset()))
+
+    def test_a_dry_runs_simulated_rows_are_never_replayed(self):
+        """`run.py` writes a `fills` row for every dry-run order, at the
+        submitted quantity with the limit as the fill price and commission
+        0. Replaying those spends cash the book never spent and prices
+        positions off an order that never existed -- and for quant the
+        live stop is recomputed from that entry price every run."""
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([
+                ("ACN", "BUY", 10, "100.00", "broker"),
+                ("MSFT", "BUY", 10, "410.00", "simulated"),
+            ]),
+            {}, {},
+        )
+        self.assertEqual(list(local.executions), ["2026-12-19-ACN-BUY-0"])
+        self.assertEqual(local.simulated, 1)
+
+    def test_an_unresolvable_sell_is_dropped_and_named(self):
+        """Dropped rather than replayed as a negative notional, and named
+        rather than dropped in silence: it leaves the replayed cash
+        understated by the sale's proceeds."""
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([("ACN", "SELL", 0, "101.10", "broker")]),
+            {"ACN": 50}, {"ACN": 60},
+        )
+        self.assertEqual(local.executions, {})
+        self.assertEqual(local.unresolvable_sells, ("ACN",))
 
 
 class TestThisArmsShareOfTheAccount(unittest.TestCase):
@@ -206,6 +416,242 @@ class TestThisArmsShareOfTheAccount(unittest.TestCase):
         _share, overclaimed = rebuild_book.arm_positions({"ACN": 10}, {"ACN": 50})
 
         self.assertEqual(overclaimed, {"ACN": -40})
+
+
+class TestInvalidationFor(unittest.TestCase):
+    def test_the_quant_book_derives_its_stop_from_the_entry_price(self):
+        cfg = load_config({"ROBOFOLIO_BOOK": "quant", "ROBOFOLIO_QUANT_STOP": "0.15"})
+        self.assertEqual(
+            rebuild_book.invalidation_for("quant", "AMAT", Decimal("328.87"), cfg),
+            Decimal("328.87") * Decimal("0.85"),
+        )
+
+    def test_the_quant_book_never_calls_the_signals_service(self):
+        """The service fails on ~29% of names; a price-derived stop cannot."""
+        def explode(*_args, **_kwargs):
+            raise AssertionError("the signals service must not be called for quant")
+        cfg = load_config({"ROBOFOLIO_BOOK": "quant"})
+        rebuild_book.invalidation_for(
+            "quant", "AMAT", Decimal("328.87"), cfg, fetcher=explode
+        )
+
+    def test_the_signal_book_still_fetches_from_the_service(self):
+        cfg = load_config({"ROBOFOLIO_BOOK": "signal"})
+        level = rebuild_book.invalidation_for(
+            "signal", "AAPL", Decimal("100"), cfg,
+            fetcher=lambda base, symbol: Decimal("82.50"),
+        )
+        self.assertEqual(level, Decimal("82.50"))
+
+    def test_the_empty_book_name_still_fetches_from_the_service(self):
+        """A pre-arm-scoped box has `book == ""`, not `"signal"`."""
+        cfg = load_config({})
+        level = rebuild_book.invalidation_for(
+            "", "AAPL", Decimal("100"), cfg,
+            fetcher=lambda base, symbol: Decimal("82.50"),
+        )
+        self.assertEqual(level, Decimal("82.50"))
+
+    def test_an_unknown_book_refuses_rather_than_guessing(self):
+        cfg = load_config({"ROBOFOLIO_BOOK": "experiment"})
+        with self.assertRaises(ValueError):
+            rebuild_book.invalidation_for("experiment", "AAPL", Decimal("100"), cfg)
+
+    def test_the_quant_stop_is_runner_quants_own_function(self):
+        """Expressed in two places, the two drift. `runner/quant.py` is
+        the one the live book stops out on."""
+        cfg = load_config({"ROBOFOLIO_BOOK": "quant", "ROBOFOLIO_QUANT_STOP": "0.15"})
+        with patch.object(rebuild_book.quant, "stop_price", return_value=Decimal("7")) as stub:
+            level = rebuild_book.invalidation_for("quant", "AMAT", Decimal("328.87"), cfg)
+        self.assertEqual(level, Decimal("7"))
+        stub.assert_called_once_with(Decimal("328.87"), cfg.quant_stop)
+        self.assertEqual(
+            rebuild_book.invalidation_for("quant", "AMAT", Decimal("328.87"), cfg),
+            quant.stop_price(Decimal("328.87"), cfg.quant_stop),
+        )
+
+    def test_the_default_fetcher_is_resolved_when_called_not_when_defined(self):
+        """Bound as a default argument it is captured at definition time,
+        so patching the module attribute does not intercept it -- which is
+        how a test run reached the real signals service and sat in its
+        retries for four minutes."""
+        cfg = load_config({"ROBOFOLIO_BOOK": "signal"})
+        with patch.object(rebuild_book, "fetch_invalidation", return_value=Decimal("1.23")):
+            level = rebuild_book.invalidation_for("signal", "AAPL", Decimal("100"), cfg)
+        self.assertEqual(level, Decimal("1.23"))
+
+
+class TestMainWiring(unittest.TestCase):
+    """main()'s own wiring, not the pure functions underneath.
+
+    `test_a_peers_shares_must_be_subtracted_before_resolving` (above)
+    pins `arm_positions` and `resolve_unknown_sell` composing correctly,
+    but neither of those is where the bug was: it was in `main()`
+    choosing which argument reaches `store_executions`. A test that only
+    calls the helpers directly stays green even if `main()` goes back to
+    passing the raw account, so this one drives `main()` itself, mocking
+    only its collaborators that would otherwise touch the network or a
+    real broker session.
+    """
+
+    def test_the_local_fallback_resolves_against_this_arms_share_not_the_account(self):
+        # quant held SWKS 63 and sold all of it. A peer also holds SWKS,
+        # so after the sale the account -- whole-account, per the broker
+        # -- reports only the peer's 10. Differencing against the raw
+        # account reads that as a partial sell (63-10=53); differencing
+        # against this arm's share (10 minus the peer's 10 = 0) reads the
+        # true full close (63-0=63) -- the distinction this test pins.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(
+                db_path,
+                positions=[("SWKS", 63, "90.00")],
+                fills=[("SWKS", "SELL", "2026-12-19-SWKS-SELL", 0, "100.00", "broker")],
+            )
+            # `book="quant"` rather than the empty name this test first
+            # used: `main` now refuses an unidentified book outright. The
+            # unnamed ref above is still this book's own pre-2026-12-19
+            # history, so the wiring under test is unchanged.
+            cfg = config(
+                db_path=db_path, book="quant", peer_db_paths=("/tmp/ignored-peer.db",),
+            )
+            exit_code, printed, _ = run_main(
+                cfg, account={"SWKS": 10}, trades=[], peers={"SWKS": 10},
+            )
+
+        self.assertEqual(exit_code, 0)  # dry run; nothing written
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        self.assertEqual(Decimal(match.group(1)), Decimal("16299.00"))
+
+
+class TestMainRefusesRatherThanProposing(unittest.TestCase):
+    """The failure mode every one of these shares: a plausible-looking
+    proposal and exit 0. The tool is read by a human deciding whether to
+    `--apply`, so a wrong number it does not name is worse than a refusal.
+    """
+
+    def test_an_unidentified_book_refuses_before_touching_the_broker(self):
+        """`ROBOFOLIO_BOOK` lives in `~/.env.<arm>`. Sourcing one fewer
+        file leaves it empty, which routes every quant position to the
+        signals service and writes NULL stops -- exactly what deriving the
+        stop from the entry price was meant to prevent."""
+        def explode(*_args, **_kwargs):
+            raise AssertionError("a misconfigured run must not reach the broker")
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(rebuild_book, "load_config",
+                          return_value=config(book="", db_path="/tmp/unused.db")), \
+             patch.object(rebuild_book.broker, "live_positions", side_effect=explode), \
+             patch.object(rebuild_book.broker, "trades", side_effect=explode), \
+             patch("sys.argv", ["rebuild_book.py"]), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            exit_code = rebuild_book.main()
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("ROBOFOLIO_BOOK", err.getvalue())
+
+    def test_an_unset_db_path_refuses(self):
+        """It defaults to `""`, which sqlite would happily take."""
+        exit_code, _out, err = run_main(config(db_path=""))
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("ROBOFOLIO_DB_PATH", err)
+
+    def test_the_inputs_that_determine_the_proposal_are_echoed_first(self):
+        """Replayed cash is `allocation - buys + sells` against one
+        database. Both come from the environment and both have a default
+        that produces a plausible figure, so the proposal is unreadable
+        without them."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("SHAK", "BUY", "2026-12-19-quant-SHAK-BUY", 73, "67.57488", "broker"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path, allocation_usd=Decimal("12000")),
+                account={"SHAK": 73},
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn(db_path, printed)
+        self.assertIn("12000", printed)
+        self.assertIn("quant", printed)
+
+    def test_negative_replayed_cash_refuses(self):
+        """A negative uninvested balance is not a recoverable book. Left
+        at the default allocation against the live quant book's real
+        executions, the proposal was -91,072.41624 and exit 0."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("SHAK", "BUY", "2026-12-19-quant-SHAK-BUY", 1000, "100.00", "broker"),
+            ])
+            exit_code, _printed, err = run_main(config(db_path=db_path), account={})
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("negative", err)
+
+    def test_a_trade_list_holding_only_a_box_mates_trades_says_so(self):
+        """"The broker reports no executions" is a different diagnosis
+        from "the broker reported someone else's", and sends the operator
+        looking in the wrong place."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path)
+            exit_code, _printed, err = run_main(
+                config(db_path=db_path),
+                account={"ACN": 10},
+                trades=[trade("ACN", "2026-12-19-value-ACN-BUY")],
+            )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("none of them this arm's", err)
+        self.assertNotIn("neither the broker nor", err)
+
+
+class TestMainReportsWhatItReplayed(unittest.TestCase):
+    def test_simulated_rows_are_excluded_from_the_replay_and_counted(self):
+        """The two new arms both go through dry run before they trade, so
+        both will carry `simulated` rows before their first real order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("SHAK", "BUY", "2026-12-19-quant-SHAK-BUY", 73, "67.57488", "broker"),
+                ("MSFT", "BUY", "2026-12-19-quant-MSFT-BUY", 10, "410.00", "simulated"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path), account={"SHAK": 73},
+            )
+
+        self.assertEqual(exit_code, 0)
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        # 10000 - 73 x 67.57488 - 1. Replaying the simulated BUY takes a
+        # further 4,100 out of a book that never placed it.
+        self.assertEqual(Decimal(match.group(1)), Decimal("5066.03376"))
+        self.assertIn("1 simulated", printed)
+
+    def test_a_position_priced_from_a_recorded_limit_is_marked(self):
+        """A `limit_fallback` row carries the limit, not a fill, and a
+        commission of 0 -- so it overstates the entry and understates the
+        cost at once, and for quant the stop is derived from that same
+        price."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("SHAK", "BUY", "2026-12-19-quant-SHAK-BUY", 73, "67.57488", "limit_fallback"),
+                ("ACN", "BUY", "2026-12-19-quant-ACN-BUY", 10, "100.00", "broker"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path), account={"SHAK": 73, "ACN": 10},
+            )
+
+        self.assertEqual(exit_code, 0)
+        shak = next(line for line in printed.splitlines() if "SHAK" in line and "@" in line)
+        acn = next(line for line in printed.splitlines() if "ACN" in line and "@" in line)
+        self.assertIn("limit", shak)
+        self.assertNotIn("limit", acn)
 
 
 if __name__ == "__main__":

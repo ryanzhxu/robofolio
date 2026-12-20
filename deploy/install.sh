@@ -13,8 +13,10 @@
 #
 # What it does, in order:
 #   1. rsyncs runner/ to ~/robofolio/runner/ on the target box over ssh,
-#      plus research/data/ -- the sector labels. The project stays
-#      stdlib-only (Python 3.12, no third-party packages, no venv --
+#      plus research/data/ -- the sector labels, and tools/ -- the
+#      broker-reconciliation recovery scripts, which can only run on the
+#      box itself because they need its local IBKR gateway. The project
+#      stays stdlib-only (Python 3.12, no third-party packages, no venv --
 #      the target box does not have python3-venv installed and does not
 #      need it); what is copied from research/ is a JSON file, never any
 #      of its pandas-dependent code.
@@ -103,6 +105,18 @@ ssh "${HOST}" "mkdir -p robofolio/deploy"
 rsync -av --exclude='__pycache__' --exclude='*.pyc' \
   "${SCRIPT_DIR}/" "${HOST}:robofolio/deploy/"
 ssh "${HOST}" "chmod +x robofolio/deploy/*.sh"
+
+echo "==> Copying tools/ to ${HOST}:~/robofolio/tools/"
+# tools/rebuild_book.py reconciles the book against the broker (or, for a
+# recovery too late for the broker's own trade window, against the local
+# fills table) and needs the IBKR gateway on the box's own localhost -- so
+# the box is the only place it can run, and it had never been copied here.
+# It imports runner.broker, runner.signals, runner.store and runner.config,
+# which already arrive via the runner/ sync above, so this is code like
+# runner/ and deploy/, not data like research/data/: same excludes.
+ssh "${HOST}" "mkdir -p robofolio/tools"
+rsync -av --exclude='__pycache__' --exclude='*.pyc' \
+  "${SCRIPT_DIR}/../tools/" "${HOST}:robofolio/tools/"
 
 echo "==> Installing the cron block on ${HOST}"
 # Everything in this remote command runs on the box, not locally: it is
