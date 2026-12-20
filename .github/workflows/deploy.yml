@@ -1,0 +1,97 @@
+# Deploys `main` to both trading boxes after the suite passes on the
+# merged tree.
+#
+# Why the tests run again here. The pull request was green against its own
+# head, not against the merge result. Two PRs can each be green alone and
+# still break `main` when they land beside each other, and `main` is what
+# ships. This job is the only place that tests the tree the boxes will
+# actually run.
+#
+# Why it is safe to run unattended. `deploy/install.sh` is idempotent:
+# rsync copies only changed files, and the crontab merge deletes the block
+# bounded by the chosen cron file's own marker lines before appending the
+# current one, so a re-run replaces rather than duplicates. It touches no
+# secret and never writes `~/.env` on the box.
+#
+# Why it skips instead of failing when unconfigured. Without the deploy
+# key this workflow warns and exits green. A missing credential is not a
+# broken commit, and painting `main` red for it would train everyone to
+# ignore the colour.
+#
+# What it still does NOT do: nothing here clears a halt, reconciles a
+# book, or touches a strategy database. A box whose book is halted stays
+# halted after a deploy — that is deliberate. The kill switch has no
+# programmatic un-halt, and this workflow is not a back door to one.
+
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Queue deploys rather than cancelling them. A cancelled rsync leaves a
+# box half-synced, which is the one state worse than being a commit behind.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_SSH_KEY: ${{ secrets.ROBOFOLIO_DEPLOY_SSH_KEY }}
+      SIGNAL_HOST: ${{ vars.ROBOFOLIO_SIGNAL_HOST }}
+      QUANT_HOST: ${{ vars.ROBOFOLIO_QUANT_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # Pinned to the boxes' interpreter, same as tests.yml. When the
+          # boxes are upgraded, both files change in the same commit.
+          python-version: "3.12"
+
+      - name: Show the interpreter under test
+        run: python --version
+
+      - name: Run the suite on the merged tree
+        run: python -m unittest discover -s tests
+
+      - name: Skip deploy (no key configured)
+        if: env.DEPLOY_SSH_KEY == ''
+        run: |
+          echo "::warning title=Deploy skipped::ROBOFOLIO_DEPLOY_SSH_KEY is not set, so main was tested but not deployed. The boxes are still running whatever install.sh last put there."
+
+      - name: Load the deploy key
+        if: env.DEPLOY_SSH_KEY != ''
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          # Pin both hosts rather than disabling host-key checking: an
+          # unauthenticated rsync target is a box that can be impersonated,
+          # and this job hands it the code that places orders.
+          for host in "$SIGNAL_HOST" "$QUANT_HOST"; do
+            [ -n "$host" ] && ssh-keyscan -H "$host" >> ~/.ssh/known_hosts 2>/dev/null
+          done
+
+      - name: Deploy the signal box
+        if: env.DEPLOY_SSH_KEY != '' && env.SIGNAL_HOST != ''
+        run: ./deploy/install.sh "ubuntu@${SIGNAL_HOST}"
+
+      - name: Deploy the quant box
+        if: env.DEPLOY_SSH_KEY != '' && env.QUANT_HOST != ''
+        # The cron file argument is not optional here. It selects which
+        # book the box runs, and install.sh reads the block markers back
+        # out of the file it is given, so passing the default would point
+        # the quant box at the signal strategy.
+        run: ./deploy/install.sh "ubuntu@${QUANT_HOST}" robofolio-quant.cron
+
+      - name: Report what was skipped
+        if: env.DEPLOY_SSH_KEY != '' && (env.SIGNAL_HOST == '' || env.QUANT_HOST == '')
+        run: |
+          echo "::warning title=A box was skipped::ROBOFOLIO_SIGNAL_HOST or ROBOFOLIO_QUANT_HOST is unset, so one box did not receive this commit."

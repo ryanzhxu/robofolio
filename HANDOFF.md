@@ -830,10 +830,33 @@ fill were only ever text in `runner.log`, the commission was applied to
 cash and forgotten, and a closed position's row is *deleted* — which is
 where realised P&L went. The run already held all of it.
 
-**No auto-deploy.** `git push` and "the box is running that code" are
-unrelated events, and this already caused a scheduled run to use stale
-code. Redeploy is a manual step after every commit — and as of
-2026-11-20 both boxes match `main`.
+**Auto-deploy, as of 2026-12-20.** This entry used to read "no
+auto-deploy", and the reason it existed is the reason it changed: `git
+push` and "the box is running that code" were unrelated events, which
+already caused a scheduled run to use stale code.
+
+`.github/workflows/deploy.yml` now runs `deploy/install.sh` against both
+boxes on every merge to `main`, after re-running the suite on the merged
+tree — a PR is only ever green against its own head, and `main` is what
+ships. Deploying a *branch* is still a manual `deploy/install.sh`.
+
+Three things to know:
+
+- **It is inert until `ROBOFOLIO_DEPLOY_SSH_KEY` is set**, plus the
+  `ROBOFOLIO_SIGNAL_HOST` and `ROBOFOLIO_QUANT_HOST` repository
+  variables. Unconfigured, the job tests the merged tree, warns, and
+  exits green. Check the Actions tab before assuming a merge reached a
+  box.
+- **A deploy does not clear a halt.** The halt flag lives in the
+  strategy's own database and nothing in the workflow touches it. A box
+  with a halted book stays halted after the fix deploys, and clearing it
+  remains a deliberate manual step.
+- **A merge can now land code on a box mid-session.** The runners fire at
+  10:00 and 10:20 ET; nothing staggers a merge away from those windows.
+  rsync replaces files under a process that has already imported them,
+  so the exposure is small but not zero. Merging outside the trading
+  window is the cheap mitigation; a time gate in the workflow is the
+  real one, and is not built.
 
 ### Infrastructure assessed and deliberately not used
 
