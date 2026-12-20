@@ -580,24 +580,34 @@ class TestLivePreflight(RunTest):
             TODAY,
         )
 
-        self.assertIn("this arm", out.detail)
-        self.assertIn("peer", out.detail)
+        # Three distinct figures, each pinned by value rather than by a
+        # word that would still be present if the figures were wrong or
+        # missing: the broker's 9, this arm's 5, its peers' 7.
+        self.assertIn("{'AAPL': 9}", out.detail)
+        self.assertIn("{'AAPL': 5}", out.detail)
+        self.assertIn("{'AAPL': 7}", out.detail)
 
     def test_an_unreadable_peer_book_halts_rather_than_raising(self):
         """Fail closed, but as a halt -- a traceback here kills the run
         before the kill switch has marked the book."""
         self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        good = self.write_peer_book({"AAPL": 7})
         corrupt = pathlib.Path(self._peer_tmpdir.name) / "corrupt.db"
         corrupt.write_bytes(b"this is not a database")
 
         out = run.execute(
             self.deps(place_order=exploding),
-            self.cfg(dry_run=False, peer_db_paths=(str(corrupt),)),
+            self.cfg(dry_run=False, peer_db_paths=(good, str(corrupt))),
             TODAY,
         )
 
         self.assertEqual(out.status, "halted")
         self.assertEqual(self.world.orders_placed, [])
+        # Names the one peer that actually failed, not every configured
+        # peer -- with several peers, naming all of them leaves a human
+        # unable to tell which book is corrupt.
+        self.assertIn(str(corrupt), out.detail)
+        self.assertNotIn(good, out.detail)
 
     def test_reconciliation_still_does_not_trip_the_sticky_halt(self):
         self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
@@ -612,13 +622,20 @@ class TestLivePreflight(RunTest):
 
         self.assertFalse(killswitch.is_halted(self.conn))
 
-    def test_behaviour_is_identical_with_no_peers_configured(self):
-        self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"))
-        self.world.screen.append("AAPL")
+    def test_a_mismatch_with_no_peers_configured_still_names_broker_and_arm(self):
+        """With no peers, `peers` is always `{}`, so the three-part detail
+        collapses to two live figures -- but it must still be those two,
+        not the pre-peer wording this replaced."""
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        self.world.positions["AAPL"] = 9
 
-        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=False), TODAY
+        )
 
-        self.assertEqual(out.status, "ok")
+        self.assertEqual(out.status, "halted")
+        self.assertIn("{'AAPL': 9}", out.detail)
+        self.assertIn("{'AAPL': 5}", out.detail)
 
 
 class TestDryRun(RunTest):

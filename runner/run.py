@@ -499,15 +499,23 @@ def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOu
     # all becomes a halt here rather than an exception escaping -- a
     # traceback out of preflight kills the run before the kill switch has
     # marked the book to market, which is strictly worse than halting.
-    try:
-        peers = store.peer_positions(cfg.peer_db_paths)
-    except sqlite3.Error as exc:
-        return _stop(
-            deps,
-            today,
-            "halted",
-            f"could not read peer book(s) at {cfg.peer_db_paths}: {exc!r}",
-        )
+    # Read one peer at a time, rather than handing the whole list to
+    # `store.peer_positions` in one call, so a failure can name the one
+    # path that failed -- `sqlite3.Error`'s own message does not carry it,
+    # and with several peers a human cannot otherwise tell which is corrupt.
+    peers: dict[str, int] = {}
+    for path in cfg.peer_db_paths:
+        try:
+            peer_positions = store.peer_positions([path])
+        except sqlite3.Error as exc:
+            return _stop(
+                deps,
+                today,
+                "halted",
+                f"could not read peer book at {path!r}: {exc!r}",
+            )
+        for symbol, quantity in peer_positions.items():
+            peers[symbol] = peers.get(symbol, 0) + quantity
     believed = dict(own)
     for symbol, quantity in peers.items():
         believed[symbol] = believed.get(symbol, 0) + quantity
