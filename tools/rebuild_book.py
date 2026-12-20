@@ -458,11 +458,17 @@ def net_shares(executions: dict, book: str) -> dict[str, int]:
     whose net differs from what this arm is recorded as holding is a replay
     that does not add up, and the 2026-12-20 defect had exactly that shape:
     ACN netting -10 shares and AMAT -5 against a held 0, because the opens
-    were outside the broker's window and the closes were inside it. Printed
-    rather than refused on, because a net can also differ for a reason this
-    tool cannot see -- a history beginning before the `fills` table covered
-    it nets negative by construction, and refusing would make such a book
-    unrecoverable.
+    were outside the broker's window and the closes were inside it.
+
+    Printed rather than refused on, because a held position legitimately
+    can have no BUY row at all. `positions` predates `fills` by nineteen
+    days (c840972, 2026-11-11, against 1496b7f, 2026-11-30), the signal
+    book was rebuilt on 2026-11-19 in between, and `run.py` wraps
+    `_record_fill` in `_safely`, which swallows a failed write. So a
+    history beginning before the table covered it nets negative by
+    construction, and refusing on that would brick exactly the books this
+    tool exists to recover. What refuses instead is a row the table *has*
+    and cannot replay -- see `main`.
     """
     out: dict[str, int] = {}
     for ref, fill in executions.items():
@@ -530,9 +536,29 @@ def main() -> int:
 
     broker_fills = broker.fills_by_ref(trades)
     local = store_executions(conn, before, positions)
-    merged = merge_executions(local.executions, broker_fills)
     local_symbols = {ref: symbol for ref, symbol in conn.execute("select ref, symbol from fills")}
     broker_symbols = {t.order_ref: t.symbol for t in trades if t.order_ref}
+
+    # A ref the two sources name different instruments for, after
+    # normalising the gateway's share-class spelling. That is not a
+    # disagreement about one field: it says the ref-to-trade mapping itself
+    # is broken, which makes the price on that broker row exactly as
+    # untrustworthy as the symbol on it. Taking the price while rejecting
+    # the symbol is the one combination that cannot be right -- it would
+    # price an ACN position off MSFT's fill -- so the overlay is skipped
+    # and the local row is kept whole.
+    #
+    # Kept rather than refused on: the row is internally consistent, being
+    # this arm's own record of its own order, and one anomalous broker row
+    # must not block the recovery of an otherwise sound book. It is printed
+    # instead, loudly.
+    contradicted = {
+        ref: (local_symbols[ref], broker_symbols[ref])
+        for ref in sorted(local_symbols.keys() & broker_symbols.keys())
+        if broker.ibkr_symbol(local_symbols[ref]) != broker.ibkr_symbol(broker_symbols[ref])
+    }
+    reported = {ref: f for ref, f in broker_fills.items() if ref not in contradicted}
+    merged = merge_executions(local.executions, reported)
     # This arm's own table wins on *symbol*, unlike on price. The
     # cross-check in `arm_executions` exists to reject a box-mate's ref, and
     # no box-mate's ref is in this book's `fills` -- so for a ref this table
@@ -542,29 +568,17 @@ def main() -> int:
     symbols = broker_symbols | local_symbols
     executions = arm_executions(merged, symbols, cfg.book)
 
-    # Every replayable row of this arm's own must reach the replay. This is
-    # the invariant the 2026-12-20 defect broke -- 21 of 40 buys never
-    # arrived, and nothing said so -- and it refuses rather than reports,
-    # because a replay missing executions is a cash figure wrong by their
-    # notional, not a book with a blemish.
-    dropped = sorted(local.executions.keys() - executions.keys())
-    if dropped:
-        print(
-            f"{len(dropped)} row(s) of this book's own fills table could not be replayed: "
-            f"{', '.join(dropped)}. Every one of them is a ref this arm placed, so the "
-            "replayed cash would be short their notional; refusing rather than proposing "
-            "a figure with a hole in it",
-            file=sys.stderr,
-        )
-        return 1
-
     # What each source contributed, not which one won. The two claims an
     # operator is approving separately: that the history is complete (the
     # local table's job) and that the prices are real (the broker's).
     # Counted against `executions` rather than the raw trade list, which is
     # account-wide: a box-mate's refs are not a hole in this arm's table.
+    #
+    # Printed before any refusal below, not after: a refusal that does not
+    # show its working sends an operator to the database by hand, which is
+    # the thing this tool exists to avoid.
     local_arm = local.executions.keys() & executions.keys()
-    broker_arm = broker_fills.keys() & executions.keys()
+    broker_arm = reported.keys() & executions.keys()
     repriced = local_arm & broker_arm
     broker_only = broker_arm - local_arm
     local_only = local_arm - broker_arm
@@ -589,27 +603,59 @@ def main() -> int:
     # difference, and an operator should not have to derive that from the
     # cash figure.
     for ref in sorted(repriced):
-        if local.executions[ref].quantity != broker_fills[ref].quantity:
+        if local.executions[ref].quantity != reported[ref].quantity:
             print(f"    {ref}: the book recorded {local.executions[ref].quantity} shares, the "
-                  f"broker {broker_fills[ref].quantity}; replayed at the broker's")
+                  f"broker {reported[ref].quantity}; replayed at the broker's")
 
-    # A symbol the two sources disagree on, after normalising the gateway's
-    # share-class spelling. Not a reason to drop the row -- this arm's table
-    # is what says the ref is this arm's -- but a contradiction a recovery
-    # proposal must not hide.
-    for ref in sorted(local_symbols.keys() & broker_symbols.keys() & executions.keys()):
-        if broker.ibkr_symbol(local_symbols[ref]) != broker.ibkr_symbol(broker_symbols[ref]):
-            print(f"    {ref}: the book recorded it against {local_symbols[ref]}, the broker "
-                  f"reports {broker_symbols[ref]}; replayed against the book's")
+    for ref, (ours, theirs) in contradicted.items():
+        if ref in executions:
+            print(f"    {ref}: the book recorded it against {ours}, the broker reports "
+                  f"{theirs}; a ref naming two instruments cannot price either, so this "
+                  "row is replayed entirely from the book's own record -- quantity, price "
+                  "and commission")
 
-    # Suppressed where the broker supplied that very ref: the sale is then
-    # in the replay and the warning would be false, in exactly the case
-    # merging the two sources was written to fix.
-    unresolved = tuple(s for ref, s in local.unresolvable_sells if ref not in broker_fills)
+    # Suppressed where that very ref reached the replay anyway: the sale is
+    # then accounted for and the warning would be false, in exactly the case
+    # merging the two sources was written to fix. Keyed on `executions`
+    # rather than on the trade list, because a ref the broker supplied can
+    # still have been dropped as a box-mate's.
+    unresolved = tuple(s for ref, s in local.unresolvable_sells if ref not in executions)
     if unresolved:
         print("    unknown-quantity sell(s) of a symbol this arm now holds more of than "
               "the book did, so what filled cannot be derived and the proceeds are "
               f"missing from the replay: {', '.join(unresolved)}")
+
+    # Two halves of one invariant: history this book knows it has and knows
+    # it cannot replay. The 2026-12-20 defect was the first half -- 21 of 40
+    # buys never arrived, and nothing said so. The second is a row the table
+    # holds but cannot key, which is just as missing: measured, a BUY with
+    # no ref whose position was later closed replays the sale and never the
+    # purchase, for 11099.00 against a true 10098.00 and exit 0.
+    #
+    # Both refuse rather than report. A replay missing executions is a cash
+    # figure wrong by their notional, not a book with a blemish. Neither can
+    # fire on a history predating the `fills` table itself -- a row has to
+    # exist to be counted here -- which is what keeps a book like the one
+    # rebuilt on 2026-11-19 recoverable.
+    dropped = sorted(local.executions.keys() - executions.keys())
+    if dropped:
+        print(
+            f"{len(dropped)} row(s) of this book's own fills table could not be replayed: "
+            f"{', '.join(dropped)}. Every one of them is a ref this arm placed, so the "
+            "replayed cash would be short their notional; refusing rather than proposing "
+            "a figure with a hole in it",
+            file=sys.stderr,
+        )
+        return 1
+    if local.no_ref:
+        print(
+            f"{local.no_ref} row(s) of this book's own fills table have no ref, so they "
+            "cannot be keyed into the replay. They are executions this book recorded and "
+            "cannot replay, which leaves the cash short their notional; refusing rather "
+            "than proposing a figure with a hole in it",
+            file=sys.stderr,
+        )
+        return 1
 
     if not executions:
         if merged:

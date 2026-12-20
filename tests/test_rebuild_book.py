@@ -431,6 +431,22 @@ class TestStoreExecutions(unittest.TestCase):
         self.assertEqual(list(local.executions), ["2026-12-19-ACN-BUY-0"])
         self.assertEqual(local.simulated, 1)
 
+    def test_a_simulated_row_is_counted_as_simulated_before_its_ref_is_read(self):
+        """Check order, pinned because `main` now *refuses* on `no_ref`. A
+        dry-run row counted there instead would make a book unrecoverable
+        for having gone through dry run, which both new arms do before they
+        trade."""
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([("MSFT", "BUY", 10, "410.00", "simulated")]), {}, {},
+        )
+        conn = self.conn_with_fills([])
+        store.log_fill(conn, "2026-12-19", "MSFT", "BUY", "", None, None,
+                       "410.00", "simulated", 10, "1.00")
+
+        self.assertEqual((local.simulated, local.no_ref), (1, 0))
+        unkeyable = rebuild_book.store_executions(conn, {}, {})
+        self.assertEqual((unkeyable.simulated, unkeyable.no_ref), (1, 0))
+
     def test_an_unresolvable_sell_is_dropped_and_named(self):
         """Dropped rather than replayed as a negative notional, and named
         rather than dropped in silence: it leaves the replayed cash
@@ -810,8 +826,36 @@ class TestMainKeepsThisArmsOwnRows(unittest.TestCase):
 
         self.assertEqual(exit_code, 0, err)
         self.assertIn("MSFT", printed)
+
+    def test_a_contradicted_ref_is_not_priced_from_the_row_that_contradicts_it(self):
+        """A ref the broker maps to a different instrument is a broken
+        ref-to-trade mapping, which makes the price on that same row as
+        untrustworthy as the symbol on it. Inheriting the price while
+        rejecting the symbol is the one combination that cannot be right --
+        and would price an ACN position off MSFT's fill.
+
+        So the overlay is skipped entirely and the local row is kept whole,
+        price and commission included."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-14-ACN-BUY", 10, "100.00", "broker"),
+            ])
+            exit_code, printed, err = run_main(
+                config(db_path=db_path), account={"ACN": 10},
+                trades=[trade("MSFT", "2026-12-14-ACN-BUY", "10", "99.00")],
+            )
+
+        self.assertEqual(exit_code, 0, err)
         match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
-        self.assertEqual(Decimal(match.group(1)), Decimal("9009.00"))
+        self.assertIsNotNone(match, printed)
+        # The book's own 100.00, not the broker's 99.00 (which would give
+        # 9009.00 -- a price taken from the MSFT row).
+        self.assertEqual(Decimal(match.group(1)), Decimal("8999.00"))
+        acn = next(line for line in printed.splitlines() if "ACN" in line and "@" in line)
+        self.assertIn("100.00", acn)
+        # And the report must not count it as repriced, because it was not.
+        self.assertIn("0 repriced", printed)
 
 
 class TestMainRefusesRatherThanProposing(unittest.TestCase):
@@ -919,6 +963,41 @@ class TestMainRefusesRatherThanProposing(unittest.TestCase):
 
         self.assertEqual(exit_code, 1)
         self.assertIn("2026-12-19-BUY", err)
+
+    def test_a_row_this_arms_own_table_cannot_key_refuses(self):
+        """The other half of the same invariant. A `fills` row with an empty
+        `ref` cannot be keyed into the dict every consumer expects, so it is
+        history this book knows it has and knows it cannot replay.
+
+        Measured: a BUY with no ref whose position was later fully closed
+        leaves the replay crediting the sale and never charging the
+        purchase -- 11099.00 against a true 10098.00, exit 0, hinted at
+        only by '1 with no ref' and the advisory drift line."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "", 10, "100.00", "broker"),
+                ("ACN", "SELL", "2026-12-14-ACN-SELL", 10, "110.00", "broker"),
+            ])
+            exit_code, _printed, err = run_main(config(db_path=db_path), account={})
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("no ref", err)
+
+    def test_a_refusal_still_shows_what_each_source_contributed(self):
+        """A refusal that does not show its working sends an operator to the
+        database by hand, which is the thing this tool exists to avoid."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "", 10, "100.00", "broker"),
+                ("ACN", "SELL", "2026-12-14-ACN-SELL", 10, "110.00", "broker"),
+            ])
+            exit_code, printed, _err = run_main(config(db_path=db_path), account={})
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("local fills table", printed)
+        self.assertIn("broker trade list", printed)
 
 
 class TestMainReportsWhatItReplayed(unittest.TestCase):
