@@ -1,0 +1,212 @@
+"""The recovery tool, focused on the two ways it can write stale data.
+
+Both are silent, and both end with `reconciles: True` and exit 0 -- which
+is the whole problem, because this is the designated recovery path for a
+reconciliation halt and a human reads that line as "fixed".
+
+1. **Mixed ref history.** Task 1 changed the ref to
+   `{date}-{book}-{symbol}-{side}`. The live quant book has traded since
+   2026-12-02 under the old `{date}-{symbol}-{side}`, so its trade list
+   carries both. A parser that understands one format keeps the newest ref
+   of that format and ignores every ref of the other, writing a stale
+   entry price and a stale `opened_at`. `decide.held_days` is
+   `(today - opened).days`, so a stale `opened_at` is instantly past
+   `quant_hold_days` and the position is sold on the very next run.
+
+2. **The whole account's trade list.** With two arms sharing an account,
+   replaying every execution into one arm's cash and pricing its
+   positions off the box-mate's fills attributes the box-mate's trading
+   to this arm.
+"""
+
+import importlib.util
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+from runner.broker import Fill, Trade
+
+_spec = importlib.util.spec_from_file_location(
+    "rebuild_book", Path(__file__).resolve().parent.parent / "tools" / "rebuild_book.py"
+)
+rebuild_book = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rebuild_book)
+
+
+def fill(quantity="10", price="100.00", commission="1.00") -> Fill:
+    return Fill(Decimal(quantity), Decimal(price), Decimal(commission))
+
+
+def trade(symbol: str, ref: str) -> Trade:
+    return Trade(
+        symbol=symbol, side="BUY", quantity=Decimal("10"), price=Decimal("100.00"),
+        time="20261219-15:09:50", exchange="BATS", commission=Decimal("1.00"),
+        order_ref=ref,
+    )
+
+
+class TestParseRef(unittest.TestCase):
+    def test_the_old_format_still_parses(self):
+        self.assertEqual(
+            rebuild_book.parse_ref("2026-11-19-ACN-BUY", ""),
+            ("2026-11-19", "ACN", "BUY"),
+        )
+
+    def test_the_arm_scoped_format_parses_and_drops_the_arm(self):
+        self.assertEqual(
+            rebuild_book.parse_ref("2026-12-19-quant-ACN-BUY", "quant"),
+            ("2026-12-19", "ACN", "BUY"),
+        )
+
+    def test_a_hyphenated_symbol_survives_the_old_format(self):
+        # BRK-B is why the parts are joined rather than indexed.
+        self.assertEqual(
+            rebuild_book.parse_ref("2026-11-19-BRK-B-BUY", ""),
+            ("2026-11-19", "BRK-B", "BUY"),
+        )
+
+    def test_a_hyphenated_symbol_survives_the_arm_scoped_format(self):
+        self.assertEqual(
+            rebuild_book.parse_ref("2026-12-19-quant-BRK-B-BUY", "quant"),
+            ("2026-12-19", "BRK-B", "BUY"),
+        )
+
+    def test_an_unnamed_arm_reads_an_arm_scoped_ref_as_a_bare_symbol(self):
+        # Honest about the ambiguity: with no book configured there is
+        # nothing to strip, so the symbol cross-check in `arm_executions`
+        # is what rejects this, not the parser.
+        self.assertEqual(
+            rebuild_book.parse_ref("2026-12-19-quant-ACN-BUY", ""),
+            ("2026-12-19", "quant-ACN", "BUY"),
+        )
+
+    def test_a_ref_too_short_to_carry_a_symbol_is_rejected(self):
+        self.assertIsNone(rebuild_book.parse_ref("2026-11-19-BUY", ""))
+
+
+class TestArmExecutions(unittest.TestCase):
+    def test_a_box_mates_ref_is_dropped(self):
+        """`value`'s fills must not be replayed into `quant`'s cash."""
+        executions = {
+            "2026-12-19-quant-ACN-BUY": fill(),
+            "2026-12-19-value-ACN-BUY": fill(),
+        }
+        symbols = {ref: "ACN" for ref in executions}
+
+        kept = rebuild_book.arm_executions(executions, symbols, "quant")
+
+        self.assertEqual(list(kept), ["2026-12-19-quant-ACN-BUY"])
+
+    def test_this_books_own_pre_cutover_refs_are_kept(self):
+        """A mixed history is the live quant book's actual state."""
+        executions = {
+            "2026-12-02-ACN-BUY": fill(),
+            "2026-12-19-quant-ACN-BUY": fill(),
+        }
+        symbols = {ref: "ACN" for ref in executions}
+
+        kept = rebuild_book.arm_executions(executions, symbols, "quant")
+
+        self.assertEqual(sorted(kept), sorted(executions))
+
+    def test_a_hyphenated_symbol_is_kept_in_both_formats(self):
+        executions = {
+            "2026-12-02-BRK-B-BUY": fill(),
+            "2026-12-19-quant-BRK-B-BUY": fill(),
+        }
+        symbols = {ref: "BRK-B" for ref in executions}
+
+        kept = rebuild_book.arm_executions(executions, symbols, "quant")
+
+        self.assertEqual(sorted(kept), sorted(executions))
+
+    def test_nothing_is_dropped_on_a_single_arm_box(self):
+        executions = {"2026-12-02-ACN-BUY": fill(), "2026-12-02-BRK-B-SELL": fill()}
+        symbols = {"2026-12-02-ACN-BUY": "ACN", "2026-12-02-BRK-B-SELL": "BRK-B"}
+
+        kept = rebuild_book.arm_executions(executions, symbols, "")
+
+        self.assertEqual(sorted(kept), sorted(executions))
+
+    def test_a_ref_the_broker_reports_a_different_symbol_for_is_dropped(self):
+        # The only discriminator between a box-mate's ref and a bare
+        # hyphenated symbol: no broker row ever reports `value-ACN`.
+        executions = {"2026-12-19-value-ACN-BUY": fill()}
+
+        kept = rebuild_book.arm_executions(executions, {"2026-12-19-value-ACN-BUY": "ACN"}, "")
+
+        self.assertEqual(kept, {})
+
+
+class TestEntryPrices(unittest.TestCase):
+    def test_the_newest_buy_wins_across_a_mixed_history(self):
+        """The bug this file exists for: the old-format BUY is older, and
+        keeping it writes a December 2nd entry price and `opened_at` for a
+        position opened on the 19th."""
+        executions = {
+            "2026-12-02-ACN-BUY": fill(price="90.00"),
+            "2026-12-19-quant-ACN-BUY": fill(price="110.00"),
+        }
+
+        prices = rebuild_book.entry_prices(executions, "quant")
+
+        self.assertEqual(prices["ACN"], (Decimal("110.00"), "2026-12-19T00:00:00"))
+
+    def test_a_hyphenated_symbol_is_priced_under_its_real_name(self):
+        executions = {"2026-12-19-quant-BRK-B-BUY": fill(price="410.00")}
+
+        prices = rebuild_book.entry_prices(executions, "quant")
+
+        self.assertEqual(prices["BRK-B"], (Decimal("410.00"), "2026-12-19T00:00:00"))
+
+    def test_sells_are_not_priced_as_entries(self):
+        executions = {"2026-12-19-quant-ACN-SELL": fill()}
+
+        self.assertEqual(rebuild_book.entry_prices(executions, "quant"), {})
+
+
+class TestReplayCash(unittest.TestCase):
+    def test_both_ref_formats_are_replayed(self):
+        executions = {
+            "2026-12-02-ACN-BUY": fill(quantity="10", price="100.00"),
+            "2026-12-19-quant-ACN-SELL": fill(quantity="10", price="110.00"),
+        }
+
+        cash, buys, sells = rebuild_book.replay_cash(Decimal("10000"), executions)
+
+        self.assertEqual((buys, sells), (1, 1))
+        self.assertEqual(cash, Decimal("10098"))  # -1001 +1099
+
+
+class TestThisArmsShareOfTheAccount(unittest.TestCase):
+    """The broker reports one quantity per symbol for the whole account."""
+
+    def test_a_peers_shares_are_not_this_arms(self):
+        self.assertEqual(
+            rebuild_book.arm_positions({"ACN": 60}, {"ACN": 50}),
+            ({"ACN": 10}, {}),
+        )
+
+    def test_a_symbol_held_entirely_by_a_peer_is_not_this_arms(self):
+        self.assertEqual(
+            rebuild_book.arm_positions({"ACN": 50}, {"ACN": 50}),
+            ({}, {}),
+        )
+
+    def test_a_single_arm_box_keeps_the_account_verbatim(self):
+        self.assertEqual(
+            rebuild_book.arm_positions({"ACN": 10, "BRK-B": 2}, {}),
+            ({"ACN": 10, "BRK-B": 2}, {}),
+        )
+
+    def test_a_peer_claiming_more_than_the_account_holds_is_reported(self):
+        """Refusing is the point: the alternative is writing a negative
+        position, and the peer book being wrong is itself the thing a
+        human has to fix."""
+        _share, overclaimed = rebuild_book.arm_positions({"ACN": 10}, {"ACN": 50})
+
+        self.assertEqual(overclaimed, {"ACN": -40})
+
+
+if __name__ == "__main__":
+    unittest.main()
