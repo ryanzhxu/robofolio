@@ -554,7 +554,7 @@ class TestLivePreflight(RunTest):
         self.world.screen.append("AAPL")
 
         out = run.execute(
-            self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,)), TODAY
+            self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"), TODAY
         )
 
         self.assertEqual(out.status, "ok")
@@ -566,7 +566,7 @@ class TestLivePreflight(RunTest):
 
         out = run.execute(
             self.deps(place_order=exploding),
-            self.cfg(dry_run=False, peer_db_paths=(peer,)),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"),
             TODAY,
         )
 
@@ -580,7 +580,7 @@ class TestLivePreflight(RunTest):
 
         out = run.execute(
             self.deps(place_order=exploding),
-            self.cfg(dry_run=False, peer_db_paths=(peer,)),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"),
             TODAY,
         )
 
@@ -600,7 +600,7 @@ class TestLivePreflight(RunTest):
 
         out = run.execute(
             self.deps(place_order=exploding),
-            self.cfg(dry_run=False, peer_db_paths=(good, corrupt)),
+            self.cfg(dry_run=False, peer_db_paths=(good, corrupt), book="signal"),
             TODAY,
         )
 
@@ -619,11 +619,61 @@ class TestLivePreflight(RunTest):
 
         run.execute(
             self.deps(place_order=exploding),
-            self.cfg(dry_run=False, peer_db_paths=(peer,)),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"),
             TODAY,
         )
 
         self.assertFalse(killswitch.is_halted(self.conn))
+
+    def test_peers_configured_without_an_arm_name_halt_before_any_order(self):
+        """The supervisor reports this but cannot stop it: it cannot halt,
+        cannot write, its cron line discards its exit code, and its first
+        pass is 10:40 -- after both arms have run. By then two arms with an
+        empty `book` have emitted byte-identical refs and `_confirm_fills`
+        has recorded one arm's price, quantity and commission into the
+        other's book."""
+        peer = self.write_peer_book({})
+
+        out = run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book=""),
+            TODAY,
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.orders_placed, [])
+        self.assertIn("ROBOFOLIO_BOOK", out.detail)
+
+    def test_a_named_arm_with_peers_proceeds(self):
+        peer = self.write_peer_book({})
+        self.world.screen.append("AAPL")
+
+        out = run.execute(
+            self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+
+    def test_a_config_halt_does_not_trip_the_sticky_flag(self):
+        """A human fixes the config; they should not also have to clear a
+        flag only a human can clear."""
+        peer = self.write_peer_book({})
+
+        run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book=""),
+            TODAY,
+        )
+
+        self.assertFalse(killswitch.is_halted(self.conn))
+
+    def test_an_unnamed_arm_with_no_peers_is_unaffected(self):
+        """Every box ran with an empty ROBOFOLIO_BOOK until this branch."""
+        self.world.screen.append("AAPL")
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False, book=""), TODAY)
+
+        self.assertEqual(out.status, "ok")
 
     def test_a_mismatch_with_no_peers_configured_still_names_broker_and_arm(self):
         """With no peers, `peers` is always `{}`, so the three-part detail
@@ -1791,7 +1841,7 @@ class TestTwoArmsShareOneAccount(RunTest):
         self.world.executions = []
         self.world.order_hook = lambda: self.world.positions.update({"AAPL": 50})
 
-        run.execute(self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,)), TODAY)
+        run.execute(self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"), TODAY)
 
         self.assertNotIn("AAPL", self.held_symbols_in_db())
 
@@ -1802,7 +1852,7 @@ class TestTwoArmsShareOneAccount(RunTest):
         self.world.live_quotes["AAPL"] = Decimal("100")
         self.world.order_hook = lambda: self.world.positions.update({"AAPL": 70})
 
-        run.execute(self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,)), TODAY)
+        run.execute(self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"), TODAY)
 
         self.assertEqual(self.position_quantity_in_db("AAPL"), 20)  # 2000 // 100
 
@@ -1831,7 +1881,7 @@ class TestTwoArmsShareOneAccount(RunTest):
         action = decide.Action("AAPL", "close", 10, Decimal("100"), "test")
 
         out = run._confirm_fills(
-            self.deps(), self.cfg(dry_run=False, peer_db_paths=(corrupt,)), bk,
+            self.deps(), self.cfg(dry_run=False, peer_db_paths=(corrupt,), book="signal"), bk,
             {}, [(action, "SELL")], {"AAPL": 10}, {"AAPL": 10},
             "2026-11-12T10:00:00", TODAY,
         )

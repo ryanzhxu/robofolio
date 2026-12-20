@@ -497,14 +497,33 @@ def _peer_positions(paths: Iterable[str]) -> tuple[dict[str, int], str | None]:
 
 
 def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOutcome | None:
-    """Live-mode account assertion and position reconciliation.
+    """Live-mode config assertion, account assertion and reconciliation.
 
-    Neither condition trips the sticky halt flag, because neither heals on
-    its own: the next run re-reads the same accounts and the same broker
-    positions and halts again. They are logged and reported as `halted`, so
-    the monitor raises them, and a human fixes the cause rather than also
-    having to clear a flag.
+    No condition here trips the sticky halt flag, because none of them heal
+    on their own: the next run re-reads the same config, the same accounts
+    and the same broker positions and halts again. They are logged and
+    reported as `halted`, so the monitor raises them, and a human fixes the
+    cause rather than also having to clear a flag.
     """
+    # Order refs are derived from the arm's name, so two arms sharing an
+    # empty one emit byte-identical cOIDs and `broker.fills_by_ref`
+    # attributes each arm's executions to the other -- writing one arm's
+    # price, quantity and commission into the other's book, which no later
+    # check can untangle. `supervise.check_config` reports this too, but
+    # the supervisor cannot halt, cannot write, its cron line discards its
+    # exit code, and its first pass is 10:40 -- after both arms have run.
+    # Reporting is not enough for a misconfiguration that corrupts cost
+    # data on the first day.
+    if cfg.peer_db_paths and not cfg.book:
+        return _stop(
+            deps,
+            today,
+            "halted",
+            "ROBOFOLIO_PEER_DB_PATHS is set but ROBOFOLIO_BOOK is empty; arms "
+            "without a name emit byte-identical order refs and cross-attribute "
+            "each other's fills",
+        )
+
     accounts = deps.accounts()
     if accounts != [cfg.account_id]:
         return _stop(
