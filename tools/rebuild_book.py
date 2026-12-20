@@ -22,6 +22,18 @@ Replayed from the allocation through every execution the broker reports:
 So the result depends only on the broker's record and the configured
 allocation, and is reproducible from them.
 
+## Where the executions come from
+
+The broker is tried first -- it is authoritative for price and
+commission -- but its trade list only covers a trailing window, and a
+halt discovered after that window closes leaves it reporting nothing for
+the very session that needs recovering. When it is empty, this falls
+back to the book's own `fills` table, written when each order was
+placed. It is authoritative for nothing but its own record, which is the
+whole reason it exists: `store_executions` resolves what `run.py`
+recorded as an ambiguous zero-quantity SELL against the broker's current
+holdings, rather than trusting either side blindly.
+
 ## Which trades and which positions are this arm's
 
 The trade list and the positions snapshot are both the whole *account's*,
@@ -72,6 +84,65 @@ def replay_cash(allocation: Decimal, executions: dict) -> tuple[Decimal, int, in
             cash += notional - commission
             sells += 1
     return cash, buys, sells
+
+
+def resolve_unknown_sell(symbol: str, held_before: dict[str, int], account: dict[str, int]) -> int:
+    """How many shares a SELL of unknown quantity actually filled.
+
+    `run.py`'s `_confirmed_quantity` writes a SELL's quantity as 0 whenever
+    the positions snapshot had not yet caught up with the order at
+    confirmation time -- an unconfirmed zero, not an observed one, because
+    overstating a close's proceeds is the one direction that number must
+    never err. By the time this tool runs, the broker's own current
+    holding has caught up and is the one place left to settle it: whatever
+    `held_before` no longer accounts for is what actually sold, whether
+    that is all of it, none of it, or something in between.
+    """
+    return held_before.get(symbol, 0) - account.get(symbol, 0)
+
+
+def store_executions(
+    conn: sqlite3.Connection, held_before: dict[str, int], account: dict[str, int]
+) -> tuple[dict[str, broker.Fill], int]:
+    """(executions keyed by ref, count of limit_fallback rows), read from
+    this book's own `fills` table rather than the broker's trade list --
+    for a session old enough that the broker no longer reports it, but
+    recent enough that this book logged it when each order was placed.
+
+    Same dict shape as `broker.fills_by_ref`, so `arm_executions`,
+    `replay_cash` and `entry_prices` consume it unchanged. Unlike the
+    broker's trade list, a BUY's quantity here is never ambiguous -- an
+    unconfirmed open is recorded at the submitted quantity, never zero --
+    so only a SELL of quantity 0 or NULL goes through `resolve_unknown_sell`.
+    A side whose resolved or recorded quantity is still falsy, or whose
+    price is missing, cannot be replayed and is dropped.
+    """
+    rows = conn.execute(
+        "select symbol, side, ref, fill_price, fill_source, quantity, commission from fills"
+    ).fetchall()
+    executions: dict[str, broker.Fill] = {}
+    fallbacks = 0
+    skipped = 0
+    for symbol, side, ref, fill_price, fill_source, quantity, commission in rows:
+        if not ref:
+            # Cannot be keyed into the dict every consumer expects. Counted
+            # and printed rather than dropped in silence, which is the
+            # exact failure this tool exists to undo.
+            skipped += 1
+            continue
+        if fill_source == "limit_fallback":
+            fallbacks += 1
+        if side == "SELL" and not quantity:
+            quantity = resolve_unknown_sell(symbol, held_before, account)
+        if not quantity or fill_price is None:
+            continue
+        executions[ref] = broker.Fill(
+            quantity=Decimal(quantity),
+            price=Decimal(fill_price),
+            commission=Decimal(commission) if commission is not None else Decimal(0),
+        )
+    print(f"  local fills: {skipped} row(s) skipped (no ref)")
+    return executions, fallbacks
 
 
 # The signals service returns 503 under load often enough that a single
@@ -200,13 +271,33 @@ def main() -> int:
     cfg = load_config(os.environ)
     account = broker.live_positions(cfg.gateway_base, cfg.account_id)
     trades = broker.trades(cfg.gateway_base, cfg.account_id)
-    executions = arm_executions(
-        broker.fills_by_ref(trades),
-        {t.order_ref: t.symbol for t in trades if t.order_ref},
-        cfg.book,
-    )
+    conn = sqlite3.connect(cfg.db_path)
+    # The book's current positions -- not yet overwritten, since --apply
+    # hasn't run -- which is exactly the pre-halt state a locally-sourced
+    # unknown-quantity SELL has to be differenced against.
+    before = {s: q for s, q in conn.execute("select symbol,quantity from positions")}
+
+    broker_fills = broker.fills_by_ref(trades)
+    if broker_fills:
+        print("  source : broker trade list")
+        executions = arm_executions(
+            broker_fills, {t.order_ref: t.symbol for t in trades if t.order_ref}, cfg.book,
+        )
+    else:
+        # The broker's trade list only covers a trailing window; once it
+        # closes on the session under recovery, the broker has nothing to
+        # say about it. This book's own `fills` table still does.
+        local_fills, fallbacks = store_executions(conn, before, account)
+        symbols = {ref: symbol for ref, symbol in conn.execute("select ref, symbol from fills")}
+        executions = arm_executions(local_fills, symbols, cfg.book)
+        print(f"  source : local fills table ({fallbacks} limit_fallback)")
+
     if not executions:
-        print("the broker reports no executions; refusing to rebuild from nothing", file=sys.stderr)
+        print(
+            "neither the broker nor the local fills table reports any executions; "
+            "refusing to rebuild from nothing",
+            file=sys.stderr,
+        )
         return 1
 
     # A peer book that has never been written contributes nothing; one
@@ -229,8 +320,6 @@ def main() -> int:
     cash, buys, sells = replay_cash(cfg.allocation_usd, executions)
     prices = entry_prices(executions, cfg.book)
 
-    conn = sqlite3.connect(cfg.db_path)
-    before = {s: q for s, q in conn.execute("select symbol,quantity from positions")}
     before_cash = conn.execute("select value from state where key='uninvested'").fetchone()
 
     print(f"  executions replayed : {buys} buys, {sells} sells ({cfg.book or 'this book'})")

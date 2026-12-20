@@ -20,10 +20,12 @@ reconciliation halt and a human reads that line as "fixed".
 """
 
 import importlib.util
+import sqlite3
 import unittest
 from decimal import Decimal
 from pathlib import Path
 
+from runner import store
 from runner.broker import Fill, Trade
 
 _spec = importlib.util.spec_from_file_location(
@@ -176,6 +178,62 @@ class TestReplayCash(unittest.TestCase):
 
         self.assertEqual((buys, sells), (1, 1))
         self.assertEqual(cash, Decimal("10098"))  # -1001 +1099
+
+
+class TestResolveUnknownSell(unittest.TestCase):
+    def test_a_sell_of_unknown_quantity_resolves_to_the_whole_holding_when_gone(self):
+        """SWKS: book held 63, broker holds none, so it fully sold."""
+        self.assertEqual(rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, {}), 63)
+
+    def test_a_sell_of_unknown_quantity_resolves_to_zero_when_still_held(self):
+        """AMAT: book held 15, broker still holds 15, so the sell never filled."""
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("AMAT", {"AMAT": 15}, {"AMAT": 15}), 0
+        )
+
+    def test_a_partially_filled_unknown_sell_resolves_to_the_difference(self):
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("PNR", {"PNR": 71}, {"PNR": 20}), 51
+        )
+
+
+class TestStoreExecutions(unittest.TestCase):
+    def conn_with_fills(self, rows: list[tuple]) -> sqlite3.Connection:
+        """An in-memory `fills` table with one row per (symbol, side,
+        quantity, fill_price, fill_source) tuple, each given a distinct
+        ref so it can be keyed into `store_executions`'s returned dict."""
+        conn = sqlite3.connect(":memory:")
+        store.init_schema(conn)
+        for i, (symbol, side, quantity, fill_price, fill_source) in enumerate(rows):
+            store.log_fill(
+                conn, "2026-12-19", symbol, side, f"2026-12-19-{symbol}-{side}-{i}",
+                None, None, fill_price, fill_source, quantity, "1.00",
+            )
+        return conn
+
+    def test_an_unfilled_unknown_sell_is_dropped_from_the_executions(self):
+        """A zero-quantity sell must not reach replay_cash, which would credit
+        nothing and leave the position unpriced."""
+        execs, _ = rebuild_book.store_executions(
+            self.conn_with_fills([("AMAT", "SELL", 0, "306.84", "broker")]),
+            {"AMAT": 15}, {"AMAT": 15},
+        )
+        self.assertEqual(execs, {})
+
+    def test_limit_fallback_rows_are_counted_and_still_replayed(self):
+        execs, fallbacks = rebuild_book.store_executions(
+            self.conn_with_fills([("SHAK", "BUY", 73, "67.57488", "limit_fallback")]),
+            {}, {"SHAK": 73},
+        )
+        self.assertEqual(fallbacks, 1)
+        self.assertEqual(len(execs), 1)
+
+    def test_no_broker_trades_and_no_local_fills_still_refuses(self):
+        """Both sources empty must exit non-zero, as today."""
+        execs, fallbacks = rebuild_book.store_executions(
+            self.conn_with_fills([]), {}, {}
+        )
+        self.assertEqual((execs, fallbacks), ({}, 0))
 
 
 class TestThisArmsShareOfTheAccount(unittest.TestCase):
