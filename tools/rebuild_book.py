@@ -607,12 +607,24 @@ def main() -> int:
             print(f"    {ref}: the book recorded {local.executions[ref].quantity} shares, the "
                   f"broker {reported[ref].quantity}; replayed at the broker's")
 
+    # Announced whether or not the local row survived. Gating this on
+    # `ref in executions` left the conjunction silent: a row excluded from
+    # `local.executions` -- simulated, a zero-quantity BUY, a NULL
+    # fill_price -- whose ref the broker also contradicts is dropped from
+    # the overlay here and was never in the local executions to begin with,
+    # so nothing else mentions it. `dropped` cannot: it only inspects rows
+    # that reached `local.executions`, which by construction this one never
+    # did. A broker-reported execution leaving the replay in silence is the
+    # failure class this tool exists to undo.
     for ref, (ours, theirs) in contradicted.items():
+        disagreement = (f"    {ref}: the book recorded it against {ours}, the broker reports "
+                        f"{theirs}; a ref naming two instruments cannot price either")
         if ref in executions:
-            print(f"    {ref}: the book recorded it against {ours}, the broker reports "
-                  f"{theirs}; a ref naming two instruments cannot price either, so this "
-                  "row is replayed entirely from the book's own record -- quantity, price "
-                  "and commission")
+            print(f"{disagreement}, so this row is replayed entirely from the book's own "
+                  "record -- quantity, price and commission")
+        else:
+            print(f"{disagreement}, and this book's own row for it is not replayable, so "
+                  "the execution is in neither source's reckoning")
 
     # Suppressed where that very ref reached the replay anyway: the sale is
     # then accounted for and the warning would be false, in exactly the case

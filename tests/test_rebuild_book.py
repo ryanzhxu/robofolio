@@ -857,6 +857,37 @@ class TestMainKeepsThisArmsOwnRows(unittest.TestCase):
         # And the report must not count it as repriced, because it was not.
         self.assertIn("0 repriced", printed)
 
+    def test_a_contradiction_is_announced_even_when_the_local_row_was_excluded(self):
+        """The blind spot in skipping the overlay. Dropping the broker row
+        and announcing the contradiction only for refs that reached the
+        replay means a ref excluded from *both* -- excluded locally as
+        simulated, dropped from the overlay as contradicted -- leaves the
+        replay with no print, no warning and no refusal.
+
+        It takes two anomalies at once, but a silently dropped
+        broker-reported execution is the exact failure class this tool
+        exists to undo."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-14-ACN-BUY", 10, "100.00", "broker"),
+                ("MSFT", "BUY", "2026-12-14-MSFT-BUY", 10, "410.00", "simulated"),
+            ])
+            exit_code, printed, err = run_main(
+                config(db_path=db_path), account={"ACN": 10},
+                trades=[
+                    trade("ACN", "2026-12-14-ACN-BUY", "10", "99.00"),
+                    trade("AAPL", "2026-12-14-MSFT-BUY", "10", "400.00"),
+                ],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        contradiction = next(
+            (line for line in printed.splitlines() if "2026-12-14-MSFT-BUY" in line), "",
+        )
+        self.assertIn("MSFT", contradiction)
+        self.assertIn("AAPL", contradiction)
+
 
 class TestMainRefusesRatherThanProposing(unittest.TestCase):
     """The failure mode every one of these shares: a plausible-looking
