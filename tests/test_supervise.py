@@ -57,27 +57,54 @@ class TestConfigInvariants(unittest.TestCase):
         # which is the whole point of the dead-man's switch.
         self.assertEqual(supervise.check_config(cfg(healthcheck_url=None)).status, "warn")
 
+    def test_config_rejects_an_arm_listing_its_own_database_as_a_peer(self):
+        # Doing so sums this arm's own positions into themselves, failing
+        # reconciliation every run with a message that looks like a
+        # broker disagreement rather than the typo it is.
+        check = supervise.check_config(
+            cfg(db_path="/x/quant.db", peer_db_paths=("/x/quant.db",), book="quant")
+        )
+        self.assertEqual(check.status, "fail")
+        self.assertIn("its own", check.detail)
+
+    def test_config_rejects_peers_configured_without_an_arm_name(self):
+        """Two arms with an empty ROBOFOLIO_BOOK emit identical order refs and
+        cross-attribute each other's fills."""
+        check = supervise.check_config(
+            cfg(db_path="/x/a.db", peer_db_paths=("/x/b.db",), book="")
+        )
+        self.assertEqual(check.status, "fail")
+        self.assertIn("ROBOFOLIO_BOOK", check.detail)
+
 
 class TestReconciliation(unittest.TestCase):
     def test_agreement_passes(self):
-        check = supervise.check_reconciliation({"AAPL": 10}, {"AAPL": 10})
+        check = supervise.check_reconciliation({"AAPL": 10}, {"AAPL": 10}, {})
         self.assertEqual(check.status, "ok")
 
     def test_a_quantity_mismatch_fails_and_names_the_symbol(self):
-        check = supervise.check_reconciliation({"AAPL": 10}, {"AAPL": 9})
+        check = supervise.check_reconciliation({"AAPL": 10}, {"AAPL": 9}, {})
         self.assertEqual(check.status, "fail")
         self.assertIn("AAPL", check.detail)
 
     def test_a_position_the_broker_does_not_have_fails(self):
-        check = supervise.check_reconciliation({"AAPL": 10}, {})
+        check = supervise.check_reconciliation({"AAPL": 10}, {}, {})
         self.assertEqual(check.status, "fail")
 
     def test_a_position_only_the_broker_has_fails(self):
         # The direction that matters most: something was bought that the
         # book does not know about.
-        check = supervise.check_reconciliation({}, {"AAPL": 10})
+        check = supervise.check_reconciliation({}, {"AAPL": 10}, {})
         self.assertEqual(check.status, "fail")
         self.assertIn("AAPL", check.detail)
+
+    def test_reconciliation_passes_when_the_arms_sum_to_the_broker(self):
+        check = supervise.check_reconciliation({"AAPL": 5}, {"AAPL": 12}, {"AAPL": 7})
+        self.assertEqual(check.status, "ok")
+
+    def test_reconciliation_fails_when_the_sum_is_short(self):
+        check = supervise.check_reconciliation({"AAPL": 5}, {"AAPL": 9}, {"AAPL": 7})
+        self.assertEqual(check.status, "fail")
 
 
 class TestDrawdown(unittest.TestCase):

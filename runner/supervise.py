@@ -110,6 +110,25 @@ def check_config(cfg: Config) -> Check:
             f"per-position {cfg.per_position_usd} x cap {cfg.max_positions} = "
             f"{exposure} exceeds the {cfg.allocation_usd} allocation",
         )
+    # A peer list that includes this arm's own database sums its positions
+    # into themselves: the reconciliation check would then compare the
+    # book against double its real size, fail every run forever, and read
+    # exactly like a broker disagreement rather than the typo it is.
+    if cfg.db_path in cfg.peer_db_paths:
+        return Check(
+            "config", "fail",
+            f"ROBOFOLIO_PEER_DB_PATHS lists {cfg.db_path!r}, its own "
+            "database, as a peer",
+        )
+    # Order refs are derived from the book name; two arms sharing an empty
+    # one emit byte-identical refs, and `broker.fills_by_ref` then
+    # attributes each arm's fills to the other.
+    if cfg.peer_db_paths and not cfg.book:
+        return Check(
+            "config", "fail",
+            "ROBOFOLIO_PEER_DB_PATHS is set but ROBOFOLIO_BOOK is empty; "
+            "arms without a name produce order refs peers cannot be told apart from",
+        )
     if not cfg.healthcheck_url:
         return Check(
             "config", "warn",
@@ -151,16 +170,24 @@ def check_auth(authenticated: Callable[[], bool]) -> Check:
 
 
 def check_reconciliation(
-    book: Mapping[str, int], live: Mapping[str, int]
+    book: Mapping[str, int], live: Mapping[str, int], peers: Mapping[str, int]
 ) -> Check:
-    """Book against broker, in both directions.
+    """This arm's book plus every peer's, against the broker's account total.
 
-    The broker-only direction matters most: a position the book does not
-    know about is one the strategy will never exit.
+    The broker reports one quantity per symbol for the whole account, so
+    with more than one arm sharing it the believed side is this arm's book
+    summed with every peer's -- comparing this book alone against the
+    account would fail every run on a healthy two-arm account.
+
+    The broker-only direction matters most: a position nothing believes
+    in is one the strategy will never exit.
     """
+    believed = dict(book)
+    for symbol, quantity in peers.items():
+        believed[symbol] = believed.get(symbol, 0) + quantity
     mismatches = []
-    for symbol in sorted(set(book) | set(live)):
-        held, actual = book.get(symbol), live.get(symbol)
+    for symbol in sorted(set(believed) | set(live)):
+        held, actual = believed.get(symbol), live.get(symbol)
         if held != actual:
             mismatches.append(f"{symbol} book={held} broker={actual}")
     if mismatches:
@@ -168,7 +195,7 @@ def check_reconciliation(
             "reconciliation", "fail",
             f"{len(mismatches)} mismatch(es): {', '.join(mismatches)}",
         )
-    return Check("reconciliation", "ok", f"{len(book)} position(s) agree")
+    return Check("reconciliation", "ok", f"{len(believed)} position(s) agree")
 
 
 def check_drawdown(
@@ -318,7 +345,27 @@ def run_checks(
             checks.append(Check("reconciliation", "fail", f"broker unreadable: {exc!r}"))
             live = None
         if live is not None:
-            checks.append(check_reconciliation(book, live))
+            # Read one peer at a time, rather than handing the whole list to
+            # `store.peer_positions` in one call, so an unreadable one can
+            # be named -- `sqlite3.Error`'s own message does not carry the
+            # path, and with several peers a human cannot otherwise tell
+            # which is corrupt. Unlike `run.py`'s `_preflight`, this never
+            # halts: an unreadable peer becomes a failing check, reported
+            # alongside everything else this run found.
+            peers: dict[str, int] = {}
+            peer_check: Check | None = None
+            for path in cfg.peer_db_paths:
+                try:
+                    peer_positions = store.peer_positions([path])
+                except sqlite3.Error as exc:
+                    peer_check = Check(
+                        "reconciliation", "fail",
+                        f"could not read peer book at {path!r}: {exc!r}",
+                    )
+                    break
+                for symbol, quantity in peer_positions.items():
+                    peers[symbol] = peers.get(symbol, 0) + quantity
+            checks.append(peer_check or check_reconciliation(book, live, peers))
 
     marks = _latest_run(conn)
     if marks is None:
