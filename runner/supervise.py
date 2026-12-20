@@ -114,7 +114,15 @@ def check_config(cfg: Config) -> Check:
     # into themselves: the reconciliation check would then compare the
     # book against double its real size, fail every run forever, and read
     # exactly like a broker disagreement rather than the typo it is.
-    if cfg.db_path in cfg.peer_db_paths:
+    #
+    # Compared by real path, not as strings: `~/robofolio/quant.db`,
+    # `/home/ubuntu/robofolio/quant.db` and a relative path are one file,
+    # and an exact compare lets every spelling but one through. The run
+    # still fails safe -- `_preflight` halts on the doubled sum -- but the
+    # point of this guard is to name the typo instead of showing a broker
+    # disagreement that does not exist.
+    own = os.path.realpath(cfg.db_path)
+    if any(os.path.realpath(path) == own for path in cfg.peer_db_paths):
         return Check(
             "config", "fail",
             f"ROBOFOLIO_PEER_DB_PATHS lists {cfg.db_path!r}, its own "
@@ -189,7 +197,16 @@ def check_reconciliation(
     for symbol in sorted(set(believed) | set(live)):
         held, actual = believed.get(symbol), live.get(symbol)
         if held != actual:
-            mismatches.append(f"{symbol} book={held} broker={actual}")
+            # Reported in parts -- this arm, its peers, the account --
+            # never as the believed total. `book=12` for an arm holding 5
+            # beside a peer holding 7 is a number matching no database on
+            # the box, and this line lands in the daily digest, which is
+            # read more often than a halt log. The peers term is omitted
+            # on a single-arm box, where it is always zero.
+            mismatch = f"{symbol} book={book.get(symbol)} broker={actual}"
+            if peers:
+                mismatch += f" peers={peers.get(symbol, 0)}"
+            mismatches.append(mismatch)
     if mismatches:
         return Check(
             "reconciliation", "fail",

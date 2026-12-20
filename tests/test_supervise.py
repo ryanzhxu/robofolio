@@ -10,6 +10,9 @@ config. It observes and reports.
 """
 
 import datetime
+import os
+import pathlib
+import tempfile
 import unittest
 from decimal import Decimal
 
@@ -76,6 +79,23 @@ class TestConfigInvariants(unittest.TestCase):
         self.assertEqual(check.status, "fail")
         self.assertIn("ROBOFOLIO_BOOK", check.detail)
 
+    def test_the_own_database_guard_is_not_fooled_by_a_different_spelling(self):
+        """`~/robofolio/quant.db`, `/home/ubuntu/robofolio/quant.db` and a
+        relative path are the same file. An exact string compare lets the
+        typo through, and the run then shows a fake broker disagreement
+        rather than naming the mistake."""
+        with tempfile.TemporaryDirectory() as tmp:
+            own = os.path.join(tmp, "quant.db")
+            pathlib.Path(own).touch()
+            spelt_differently = os.path.join(tmp, ".", "quant.db")
+
+            check = supervise.check_config(
+                cfg(db_path=own, peer_db_paths=(spelt_differently,), book="quant")
+            )
+
+            self.assertEqual(check.status, "fail")
+            self.assertIn("its own", check.detail)
+
 
 class TestReconciliation(unittest.TestCase):
     def test_agreement_passes(self):
@@ -105,6 +125,19 @@ class TestReconciliation(unittest.TestCase):
     def test_reconciliation_fails_when_the_sum_is_short(self):
         check = supervise.check_reconciliation({"AAPL": 5}, {"AAPL": 9}, {"AAPL": 7})
         self.assertEqual(check.status, "fail")
+
+    def test_a_mismatch_names_this_arm_and_its_peers_separately(self):
+        """`book=12` for an arm holding 5 beside a peer holding 7 is a
+        number matching no database on the box. Task 3 split the halt
+        detail into broker / this arm / its peers for exactly this reason,
+        and this output lands in the daily digest, which is read more
+        often than a halt log."""
+        check = supervise.check_reconciliation({"AAPL": 5}, {"AAPL": 9}, {"AAPL": 7})
+
+        self.assertIn("broker=9", check.detail)
+        self.assertIn("5", check.detail)
+        self.assertIn("7", check.detail)
+        self.assertNotIn("12", check.detail)
 
 
 class TestDrawdown(unittest.TestCase):
