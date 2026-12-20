@@ -17,6 +17,13 @@ reconciliation halt and a human reads that line as "fixed".
    replaying every execution into one arm's cash and pricing its
    positions off the box-mate's fills attributes the box-mate's trading
    to this arm.
+
+3. **One execution source instead of both.** The broker's trade list does
+   not reach back far; the book's own `fills` table is the only
+   complete history. Preferring either one replays a history with a hole
+   in it -- measured on the live quant book, preferring the broker
+   replayed 19 buys of 40 and proposed cash wrong by about the whole
+   allocation.
 """
 
 import contextlib
@@ -45,9 +52,9 @@ def fill(quantity="10", price="100.00", commission="1.00") -> Fill:
     return Fill(Decimal(quantity), Decimal(price), Decimal(commission))
 
 
-def trade(symbol: str, ref: str, quantity="10", price="100.00") -> Trade:
+def trade(symbol: str, ref: str, quantity="10", price="100.00", side="BUY") -> Trade:
     return Trade(
-        symbol=symbol, side="BUY", quantity=Decimal(quantity), price=Decimal(price),
+        symbol=symbol, side=side, quantity=Decimal(quantity), price=Decimal(price),
         time="20261219-15:09:50", exchange="BATS", commission=Decimal("1.00"),
         order_ref=ref,
     )
@@ -199,6 +206,26 @@ class TestArmExecutions(unittest.TestCase):
 
         self.assertEqual(sorted(kept), sorted(executions))
 
+    def test_the_gateways_share_class_spelling_is_not_a_different_symbol(self):
+        """IBKR spells BRK-B as BRK B (`broker.ibkr_symbol`, verified against
+        the live gateway) and nothing translates back, so compared literally
+        every BRK-B ref the broker reports leaves the replay."""
+        executions = {"2026-12-02-BRK-B-BUY": fill()}
+
+        kept = rebuild_book.arm_executions(
+            executions, {"2026-12-02-BRK-B-BUY": "BRK B"}, "quant",
+        )
+
+        self.assertEqual(list(kept), ["2026-12-02-BRK-B-BUY"])
+
+    def test_normalising_the_spelling_still_rejects_a_box_mates_ref(self):
+        """`value-ACN` normalises to `value ACN`, which is still not `ACN`."""
+        kept = rebuild_book.arm_executions(
+            {"2026-12-19-value-ACN-BUY": fill()}, {"2026-12-19-value-ACN-BUY": "ACN"}, "",
+        )
+
+        self.assertEqual(kept, {})
+
     def test_a_ref_the_broker_reports_a_different_symbol_for_is_dropped(self):
         # The only discriminator between a box-mate's ref and a bare
         # hyphenated symbol: no broker row ever reports `value-ACN`.
@@ -253,6 +280,34 @@ class TestReplayCash(unittest.TestCase):
 
         self.assertEqual((buys, sells), (1, 1))
         self.assertEqual(cash, Decimal("10098"))  # -1001 +1099
+
+
+class TestNetShares(unittest.TestCase):
+    """The quantity half of the replay, which `replay_cash` does not track."""
+
+    def test_a_symbol_bought_and_fully_sold_nets_to_zero(self):
+        executions = {
+            "2026-12-02-ACN-BUY": fill(quantity="10"),
+            "2026-12-14-ACN-SELL": fill(quantity="10"),
+        }
+
+        self.assertEqual(rebuild_book.net_shares(executions, "quant"), {"ACN": 0})
+
+    def test_a_sell_whose_open_was_never_replayed_nets_negative(self):
+        """The 2026-12-20 defect's shape: the close was inside the broker's
+        window and the open was not, so the replay sold shares it never
+        bought -- a plausible cash figure and an impossible share count."""
+        executions = {"2026-12-14-ACN-SELL": fill(quantity="10")}
+
+        self.assertEqual(rebuild_book.net_shares(executions, "quant"), {"ACN": -10})
+
+    def test_both_ref_formats_net_into_the_same_symbol(self):
+        executions = {
+            "2026-12-02-ACN-BUY": fill(quantity="10"),
+            "2026-12-19-quant-ACN-SELL": fill(quantity="4"),
+        }
+
+        self.assertEqual(rebuild_book.net_shares(executions, "quant"), {"ACN": 6})
 
 
 class TestResolveUnknownSell(unittest.TestCase):
@@ -376,16 +431,111 @@ class TestStoreExecutions(unittest.TestCase):
         self.assertEqual(list(local.executions), ["2026-12-19-ACN-BUY-0"])
         self.assertEqual(local.simulated, 1)
 
+    def test_a_simulated_row_is_counted_as_simulated_before_its_ref_is_read(self):
+        """Check order, pinned because `main` now *refuses* on `no_ref`. A
+        dry-run row counted there instead would make a book unrecoverable
+        for having gone through dry run, which both new arms do before they
+        trade."""
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([("MSFT", "BUY", 10, "410.00", "simulated")]), {}, {},
+        )
+        conn = self.conn_with_fills([])
+        store.log_fill(conn, "2026-12-19", "MSFT", "BUY", "", None, None,
+                       "410.00", "simulated", 10, "1.00")
+
+        self.assertEqual((local.simulated, local.no_ref), (1, 0))
+        unkeyable = rebuild_book.store_executions(conn, {}, {})
+        self.assertEqual((unkeyable.simulated, unkeyable.no_ref), (1, 0))
+
     def test_an_unresolvable_sell_is_dropped_and_named(self):
         """Dropped rather than replayed as a negative notional, and named
         rather than dropped in silence: it leaves the replayed cash
-        understated by the sale's proceeds."""
+        understated by the sale's proceeds.
+
+        Carried as (ref, symbol) rather than the symbol alone, because
+        whether the proceeds are *really* missing depends on whether the
+        broker reported that ref -- and only the ref can ask."""
         local = rebuild_book.store_executions(
             self.conn_with_fills([("ACN", "SELL", 0, "101.10", "broker")]),
             {"ACN": 50}, {"ACN": 60},
         )
         self.assertEqual(local.executions, {})
-        self.assertEqual(local.unresolvable_sells, ("ACN",))
+        self.assertEqual(local.unresolvable_sells, (("2026-12-19-ACN-SELL-0", "ACN"),))
+
+
+class TestMergeExecutions(unittest.TestCase):
+    """The local table is the base, the broker's trade list is the overlay.
+
+    Each source is kept for the one thing it is good at: the local table
+    covers every session the book has traded, the broker knows what was
+    actually paid for the sessions still inside its window.
+    """
+
+    def test_the_broker_reprices_a_ref_both_sources_have(self):
+        """`run.py` can only record the limit and a commission of 0 when the
+        broker reports no execution at confirmation time; the trade list
+        later reports both for real."""
+        merged = rebuild_book.merge_executions(
+            {"2026-12-14-ACN-BUY": fill(price="100.00", commission="0")},
+            {"2026-12-14-ACN-BUY": fill(price="99.14", commission="1.00")},
+        )
+
+        self.assertEqual(merged["2026-12-14-ACN-BUY"].price, Decimal("99.14"))
+        self.assertEqual(merged["2026-12-14-ACN-BUY"].commission, Decimal("1.00"))
+
+    def test_a_ref_outside_the_brokers_window_keeps_its_local_row(self):
+        merged = rebuild_book.merge_executions(
+            {"2026-12-02-ACN-BUY": fill(price="100.00")},
+            {"2026-12-14-SHAK-BUY": fill(price="49.50")},
+        )
+
+        self.assertEqual(sorted(merged), ["2026-12-02-ACN-BUY", "2026-12-14-SHAK-BUY"])
+        self.assertEqual(merged["2026-12-02-ACN-BUY"].price, Decimal("100.00"))
+
+    def test_a_known_commission_survives_a_broker_row_that_reports_none(self):
+        """`fills_by_ref` folds an absent or unparseable commission to 0 by
+        design, so a 0 there means *unreported* as often as it means free.
+        Taking it over a recorded one understates the cost in the single
+        number the drawdown kill switch reads."""
+        merged = rebuild_book.merge_executions(
+            {"2026-12-14-ACN-BUY": fill(price="100.00", commission="1.00")},
+            {"2026-12-14-ACN-BUY": fill(price="99.14", commission="0")},
+        )
+
+        self.assertEqual(merged["2026-12-14-ACN-BUY"].price, Decimal("99.14"))
+        self.assertEqual(merged["2026-12-14-ACN-BUY"].commission, Decimal("1.00"))
+
+    def test_a_ref_only_the_broker_reports_is_still_replayed(self):
+        """The runner crashing between placing an order and writing its
+        `fills` row leaves the broker as the only source for it."""
+        merged = rebuild_book.merge_executions({}, {"2026-12-14-SHAK-BUY": fill()})
+
+        self.assertEqual(list(merged), ["2026-12-14-SHAK-BUY"])
+
+    def test_an_unknown_quantity_sell_resolves_the_same_whichever_source_prices_it(self):
+        """The live incident's shape: SWKS and PNR closed in full inside the
+        broker's window, so it reprices both; AMAT's sell never filled and
+        is reported by neither, so it stays dropped. Merging must not move
+        any of the three."""
+        conn = sqlite3.connect(":memory:")
+        store.init_schema(conn)
+        for symbol in ("SWKS", "PNR", "AMAT"):
+            store.log_fill(
+                conn, "2026-12-14", symbol, "SELL", f"2026-12-14-{symbol}-SELL",
+                None, None, "100.00", "broker", 0, "1.00",
+            )
+        local = rebuild_book.store_executions(
+            conn, {"SWKS": 63, "PNR": 71, "AMAT": 15}, {"AMAT": 15},
+        )
+
+        merged = rebuild_book.merge_executions(local.executions, {
+            "2026-12-14-SWKS-SELL": fill(quantity="63", price="101.10"),
+            "2026-12-14-PNR-SELL": fill(quantity="71", price="52.40"),
+        })
+
+        self.assertEqual(merged["2026-12-14-SWKS-SELL"].quantity, Decimal("63"))
+        self.assertEqual(merged["2026-12-14-PNR-SELL"].quantity, Decimal("71"))
+        self.assertNotIn("2026-12-14-AMAT-SELL", merged)
 
 
 class TestThisArmsShareOfTheAccount(unittest.TestCase):
@@ -525,6 +675,220 @@ class TestMainWiring(unittest.TestCase):
         self.assertEqual(Decimal(match.group(1)), Decimal("16299.00"))
 
 
+class TestMainMergesBothSources(unittest.TestCase):
+    """The 2026-12-20 defect: `main` picked one source instead of both.
+
+    The broker's trade list does not reach back far. Run against the live
+    quant box it returned 44 rows covering only the 2026-12-14 session --
+    not the 2026-12-02 opens, not the 11th -- while the local `fills` table
+    covered all three. Preferring the broker replayed 19 buys and 18 sells
+    instead of 40 and 19, and proposed 100,960.77 of cash against a true
+    -7,136.94: wrong by about the whole allocation, because every
+    2026-12-02 purchase was invisible.
+
+    It exited 1 only by luck. One held position (AMAT) had been opened on
+    the 2nd and so had no BUY inside the window, tripping the "held but no
+    BUY execution found" refusal. Every held position opened *inside* the
+    window and the tool exits 0 on a six-figure error, which `--apply`
+    then writes -- which is the shape this test uses.
+    """
+
+    def test_a_history_longer_than_the_brokers_window_is_replayed_whole(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(
+                db_path,
+                positions=[("ACN", 10, "100.00"), ("AMAT", 5, "200.00")],
+                fills=[
+                    ("ACN", "BUY", "2026-12-02-ACN-BUY", 10, "100.00", "broker"),
+                    ("AMAT", "BUY", "2026-12-02-AMAT-BUY", 5, "200.00", "broker"),
+                    ("ACN", "SELL", "2026-12-14-ACN-SELL", 10, "110.00", "broker"),
+                    ("AMAT", "SELL", "2026-12-14-AMAT-SELL", 5, "210.00", "broker"),
+                    ("SHAK", "BUY", "2026-12-14-SHAK-BUY", 20, "50.00", "broker"),
+                ],
+            )
+            exit_code, printed, err = run_main(
+                config(db_path=db_path),
+                # Only SHAK is still held, and it was opened inside the
+                # window -- so nothing refuses on an unpriceable position.
+                account={"SHAK": 20},
+                # The window reaches the 14th and no further.
+                trades=[
+                    trade("ACN", "2026-12-14-ACN-SELL", "10", "110.50", side="SELL"),
+                    trade("AMAT", "2026-12-14-AMAT-SELL", "5", "210.50", side="SELL"),
+                    trade("SHAK", "2026-12-14-SHAK-BUY", "20", "49.50"),
+                ],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        # The broker alone sees 1 buy: the two 2026-12-02 opens are outside
+        # its window and exist only in the local table.
+        self.assertIn("3 buys, 2 sells", printed)
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        # 10000 -1001 -1001 (the 12-02 opens, local-only) +1104 +1051.50
+        # (the 12-14 closes, repriced by the broker) -991 (the 12-14 open,
+        # likewise). Preferring the broker proposes 11164.50 and exits 0.
+        self.assertEqual(Decimal(match.group(1)), Decimal("9162.50"))
+        # And the broker's prices, not the book's recorded ones, are what
+        # got replayed: at the local 110.00/210.00/50.00 it would be
+        # 9160.00.
+        self.assertNotEqual(Decimal(match.group(1)), Decimal("9160.00"))
+
+
+class TestMainKeepsThisArmsOwnRows(unittest.TestCase):
+    """A ref in this book's own `fills` table is this arm's, whatever the
+    broker calls the symbol.
+
+    `arm_executions`'s symbol cross-check exists to reject a *box-mate's*
+    ref. IBKR spells a share class with a space where the universe uses a
+    hyphen (`runner/broker.py:ibkr_symbol`: BRK-B is BRK B, verified
+    against the live gateway) and nothing translates back, so applying that
+    check to this arm's own rows drops them -- and the merge made it worse,
+    because the broker's symbol was written over the book's own.
+
+    The trigger correlates with the tool's own use: a held BRK-B makes
+    `run.py`'s reconciliation compare {BRK-B: 10} against {BRK B: 10} and
+    halt, which is exactly when someone reaches for this tool.
+    """
+
+    def test_the_brokers_share_class_spelling_does_not_drop_the_local_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(
+                db_path,
+                positions=[("BRK-B", 10, "100.00"), ("ACN", 10, "50.00")],
+                fills=[
+                    ("BRK-B", "BUY", "2026-12-02-BRK-B-BUY", 10, "100.00", "broker"),
+                    ("BRK-B", "SELL", "2026-12-14-BRK-B-SELL", 10, "110.00", "broker"),
+                    ("ACN", "BUY", "2026-12-14-ACN-BUY", 10, "50.00", "broker"),
+                ],
+            )
+            exit_code, printed, err = run_main(
+                config(db_path=db_path),
+                account={"ACN": 10},
+                trades=[
+                    # The gateway's own spelling, which is what `trades`
+                    # reports and what the overlay writes over the book's.
+                    trade("BRK B", "2026-12-14-BRK-B-SELL", "10", "110.00", side="SELL"),
+                    trade("ACN", "2026-12-14-ACN-BUY", "10", "50.00"),
+                ],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        # 10000 -1001 (the BRK-B open) +1099 (its close) -501 (the ACN
+        # open). Dropping the close on the spelling gives 8498.00.
+        self.assertEqual(Decimal(match.group(1)), Decimal("9597.00"))
+        self.assertIn("2 buys, 1 sells", printed)
+
+    def test_a_spelling_mismatch_does_not_turn_a_refusal_into_a_proposal(self):
+        """The worse half. With BRK-B the only symbol traded, dropping the
+        ref the broker reports used to leave nothing and refuse; carrying
+        the local-only rows forward turns that refusal into exit 0 on a
+        number missing a whole close."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(
+                db_path,
+                positions=[("BRK-B", 10, "100.00")],
+                fills=[
+                    ("BRK-B", "BUY", "2026-12-02-BRK-B-BUY", 10, "100.00", "broker"),
+                    ("BRK-B", "SELL", "2026-12-14-BRK-B-SELL", 10, "110.00", "broker"),
+                ],
+            )
+            exit_code, printed, err = run_main(
+                config(db_path=db_path), account={},
+                trades=[trade("BRK B", "2026-12-14-BRK-B-SELL", "10", "110.00", side="SELL")],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        self.assertEqual(Decimal(match.group(1)), Decimal("10098.00"))
+
+    def test_a_genuine_symbol_contradiction_is_named_rather_than_dropped(self):
+        """Not a spelling difference: the broker says this ref traded some
+        other instrument entirely. The row stays in the replay -- this
+        arm's own table is what says the ref is this arm's -- and the
+        disagreement is printed, because a recovery proposal that hides a
+        contradiction is the failure this tool exists to undo."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-14-ACN-BUY", 10, "100.00", "broker"),
+            ])
+            exit_code, printed, err = run_main(
+                config(db_path=db_path), account={"ACN": 10},
+                trades=[trade("MSFT", "2026-12-14-ACN-BUY", "10", "99.00")],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        self.assertIn("MSFT", printed)
+
+    def test_a_contradicted_ref_is_not_priced_from_the_row_that_contradicts_it(self):
+        """A ref the broker maps to a different instrument is a broken
+        ref-to-trade mapping, which makes the price on that same row as
+        untrustworthy as the symbol on it. Inheriting the price while
+        rejecting the symbol is the one combination that cannot be right --
+        and would price an ACN position off MSFT's fill.
+
+        So the overlay is skipped entirely and the local row is kept whole,
+        price and commission included."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-14-ACN-BUY", 10, "100.00", "broker"),
+            ])
+            exit_code, printed, err = run_main(
+                config(db_path=db_path), account={"ACN": 10},
+                trades=[trade("MSFT", "2026-12-14-ACN-BUY", "10", "99.00")],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        # The book's own 100.00, not the broker's 99.00 (which would give
+        # 9009.00 -- a price taken from the MSFT row).
+        self.assertEqual(Decimal(match.group(1)), Decimal("8999.00"))
+        acn = next(line for line in printed.splitlines() if "ACN" in line and "@" in line)
+        self.assertIn("100.00", acn)
+        # And the report must not count it as repriced, because it was not.
+        self.assertIn("0 repriced", printed)
+
+    def test_a_contradiction_is_announced_even_when_the_local_row_was_excluded(self):
+        """The blind spot in skipping the overlay. Dropping the broker row
+        and announcing the contradiction only for refs that reached the
+        replay means a ref excluded from *both* -- excluded locally as
+        simulated, dropped from the overlay as contradicted -- leaves the
+        replay with no print, no warning and no refusal.
+
+        It takes two anomalies at once, but a silently dropped
+        broker-reported execution is the exact failure class this tool
+        exists to undo."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-14-ACN-BUY", 10, "100.00", "broker"),
+                ("MSFT", "BUY", "2026-12-14-MSFT-BUY", 10, "410.00", "simulated"),
+            ])
+            exit_code, printed, err = run_main(
+                config(db_path=db_path), account={"ACN": 10},
+                trades=[
+                    trade("ACN", "2026-12-14-ACN-BUY", "10", "99.00"),
+                    trade("AAPL", "2026-12-14-MSFT-BUY", "10", "400.00"),
+                ],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        contradiction = next(
+            (line for line in printed.splitlines() if "2026-12-14-MSFT-BUY" in line), "",
+        )
+        self.assertIn("MSFT", contradiction)
+        self.assertIn("AAPL", contradiction)
+
+
 class TestMainRefusesRatherThanProposing(unittest.TestCase):
     """The failure mode every one of these shares: a plausible-looking
     proposal and exit 0. The tool is read by a human deciding whether to
@@ -609,6 +973,63 @@ class TestMainRefusesRatherThanProposing(unittest.TestCase):
         self.assertIn("none of them this arm's", err)
         self.assertNotIn("neither the broker nor", err)
 
+    def test_a_row_of_this_arms_own_that_cannot_reach_the_replay_refuses(self):
+        """The invariant that catches the whole class the 2026-12-20 defect
+        belongs to: every replayable row in this book's own `fills` table
+        must reach the replay. Preferring the broker dropped 21 of 40 buys
+        and this refuses on that directly, rather than waiting for one held
+        position to trip the pricing guard by luck.
+
+        Driven here with a ref too short to parse, which is the one way a
+        row of this arm's own can still fail to arrive."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-19-quant-ACN-BUY", 10, "100.00", "broker"),
+                ("MSFT", "BUY", "2026-12-19-BUY", 10, "410.00", "broker"),
+            ])
+            exit_code, _printed, err = run_main(
+                config(db_path=db_path), account={"ACN": 10},
+            )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("2026-12-19-BUY", err)
+
+    def test_a_row_this_arms_own_table_cannot_key_refuses(self):
+        """The other half of the same invariant. A `fills` row with an empty
+        `ref` cannot be keyed into the dict every consumer expects, so it is
+        history this book knows it has and knows it cannot replay.
+
+        Measured: a BUY with no ref whose position was later fully closed
+        leaves the replay crediting the sale and never charging the
+        purchase -- 11099.00 against a true 10098.00, exit 0, hinted at
+        only by '1 with no ref' and the advisory drift line."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "", 10, "100.00", "broker"),
+                ("ACN", "SELL", "2026-12-14-ACN-SELL", 10, "110.00", "broker"),
+            ])
+            exit_code, _printed, err = run_main(config(db_path=db_path), account={})
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("no ref", err)
+
+    def test_a_refusal_still_shows_what_each_source_contributed(self):
+        """A refusal that does not show its working sends an operator to the
+        database by hand, which is the thing this tool exists to avoid."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "", 10, "100.00", "broker"),
+                ("ACN", "SELL", "2026-12-14-ACN-SELL", 10, "110.00", "broker"),
+            ])
+            exit_code, printed, _err = run_main(config(db_path=db_path), account={})
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("local fills table", printed)
+        self.assertIn("broker trade list", printed)
+
 
 class TestMainReportsWhatItReplayed(unittest.TestCase):
     def test_simulated_rows_are_excluded_from_the_replay_and_counted(self):
@@ -652,6 +1073,144 @@ class TestMainReportsWhatItReplayed(unittest.TestCase):
         acn = next(line for line in printed.splitlines() if "ACN" in line and "@" in line)
         self.assertIn("limit", shak)
         self.assertNotIn("limit", acn)
+
+    def test_a_limit_priced_row_the_broker_reprices_is_not_marked(self):
+        """`limit_fallback` describes the local row, not the merged one. Once
+        the broker's own execution is overlaid, the price is a fill rather
+        than a worst case and marking it sends the operator chasing a
+        caveat that no longer applies."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("SHAK", "BUY", "2026-12-19-quant-SHAK-BUY", 73, "67.57488", "limit_fallback"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path), account={"SHAK": 73},
+                trades=[trade("SHAK", "2026-12-19-quant-SHAK-BUY", "73", "67.11")],
+            )
+
+        self.assertEqual(exit_code, 0)
+        shak = next(line for line in printed.splitlines() if "SHAK" in line and "@" in line)
+        self.assertIn("67.11", shak)
+        self.assertNotIn("limit", shak)
+
+    def test_each_sources_contribution_is_reported_not_which_one_won(self):
+        """An operator approving `--apply` is approving two claims at once:
+        that the history is complete, and that the prices are real. One
+        line naming a single winning source states neither."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-02-ACN-BUY", 10, "100.00", "limit_fallback"),
+                ("SHAK", "BUY", "2026-12-14-SHAK-BUY", 20, "50.00", "limit_fallback"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path), account={"ACN": 10, "SHAK": 20},
+                trades=[trade("SHAK", "2026-12-14-SHAK-BUY", "20", "49.50")],
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("local fills table", printed)
+        self.assertIn("broker trade list", printed)
+        # One of the two local rows was repriced, so only the other is
+        # still carrying a recorded limit.
+        self.assertRegex(printed, r"1 repriced")
+        self.assertRegex(printed, r"1 priced at a recorded limit")
+
+    def test_a_box_mates_refs_are_not_counted_as_gaps_in_this_arms_table(self):
+        """The trade list is account-wide, so counting its refs against this
+        arm's local table reports a hole where there is none."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-19-quant-ACN-BUY", 10, "100.00", "broker"),
+            ])
+            exit_code, printed, _err = run_main(
+                config(db_path=db_path), account={"ACN": 10},
+                trades=[
+                    trade("ACN", "2026-12-19-quant-ACN-BUY", "10", "99.00"),
+                    trade("MSFT", "2026-12-19-value-MSFT-BUY", "10", "410.00"),
+                ],
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("0 the local table never recorded", printed)
+
+    def test_a_quantity_the_broker_disagrees_with_is_named(self):
+        """`run.py` records the *submitted* quantity when the broker reported
+        no execution at confirmation time, so a local quantity above the
+        broker's is the partial-fill-then-expiry shape and the broker is
+        right -- but 500 of notional moving silently is not something an
+        operator should have to derive from the cash figure."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, fills=[
+                ("ACN", "BUY", "2026-12-14-ACN-BUY", 10, "100.00", "limit_fallback"),
+            ])
+            exit_code, printed, err = run_main(
+                config(db_path=db_path), account={"ACN": 5},
+                trades=[trade("ACN", "2026-12-14-ACN-BUY", "5", "99.00")],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        disagreement = next(
+            (line for line in printed.splitlines() if "2026-12-14-ACN-BUY" in line), "",
+        )
+        self.assertIn("10", disagreement)
+        self.assertIn("5", disagreement)
+
+
+class TestMainTrustsTheUnresolvableSellWarning(unittest.TestCase):
+    """A caveat an operator cannot trust is worse than none.
+
+    `unresolvable_sells` is computed before the merge. Where the broker
+    then supplies that very ref, the sale *is* replayed and the warning
+    that its proceeds are missing is false -- in exactly the case the merge
+    was written to fix.
+    """
+
+    def book(self, db_path: str) -> None:
+        """A symbol sold and re-bought in one session: the book held 50, the
+        sell recorded an unknown quantity, this arm now holds 60. The
+        difference is negative, so the local table cannot say what filled."""
+        book_db(
+            db_path,
+            positions=[("ACN", 50, "100.00")],
+            fills=[
+                ("ACN", "BUY", "2026-12-02-ACN-BUY", 50, "100.00", "broker"),
+                ("ACN", "SELL", "2026-12-14-ACN-SELL", 0, "110.00", "broker"),
+                ("ACN", "BUY", "2026-12-14-quant-ACN-BUY", 60, "105.00", "broker"),
+            ],
+        )
+
+    def test_the_warning_is_suppressed_where_the_broker_supplied_the_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            self.book(db_path)
+            exit_code, printed, err = run_main(
+                config(db_path=db_path, allocation_usd=Decimal("20000")),
+                account={"ACN": 60},
+                trades=[
+                    trade("ACN", "2026-12-14-ACN-SELL", "50", "110.00", side="SELL"),
+                    trade("ACN", "2026-12-14-quant-ACN-BUY", "60", "105.00"),
+                ],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        self.assertNotIn("missing from the replay", printed)
+
+    def test_the_warning_still_fires_where_neither_source_can_say(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            self.book(db_path)
+            exit_code, printed, err = run_main(
+                config(db_path=db_path, allocation_usd=Decimal("20000")),
+                account={"ACN": 60}, trades=[],
+            )
+
+        self.assertEqual(exit_code, 0, err)
+        self.assertIn("missing from the replay", printed)
+        self.assertIn("ACN", printed)
 
 
 if __name__ == "__main__":
