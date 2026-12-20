@@ -1080,12 +1080,17 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
    prices.** Measured 2026-12-20: `broker.trades` returned 44 rows, and
    all 44 were the 2026-12-14 session — not the 2026-12-02 opens, not
    the 11th — while the local `fills` table covered all three (40 buys,
-   19 sells). The trade list is a **short rolling window**, so a
-   recovery spanning more than that window has to read the local table
-   or replay a history with a hole in it. (An earlier reading of *0
-   rows* was taken inside IBKR's nightly maintenance window,
-   23:45–00:45 ET, when the data endpoints return 503; it was not
-   evidence about the window's reach.) `tools/rebuild_book.py` now
+   19 sells). **What was measured is the coverage, not the rule:** 44
+   rows, one session, six days after that session. That fits "the
+   default window is one session" and "44 rows is the cap" as well as
+   it fits any particular number of days, and `runner/broker.py:223`
+   calls `/iserver/account/trades` with **no `days` parameter**, so
+   what was observed is the gateway's default rather than its limit.
+   Either way a recovery spanning more than one session cannot rely on
+   it for coverage. (An earlier reading of *0 rows* was taken inside
+   IBKR's nightly maintenance window, 23:45–00:45 ET, when the data
+   endpoints return 503; it was evidence about the clock, not about
+   reach.) `tools/rebuild_book.py` now
    merges the two — local table as the base, broker overlaid by ref so
    its price and commission win where it has a row — and prints what
    each source contributed. Now that `tools/` is deployed (see
