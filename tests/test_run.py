@@ -469,6 +469,27 @@ class TestUnreachableHeldSignal(RunTest):
 
 
 class TestLivePreflight(RunTest):
+    def setUp(self):
+        super().setUp()
+        self._peer_tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._peer_tmpdir.cleanup)
+
+    def write_peer_book(self, positions: dict[str, int]) -> str:
+        """A box-mate arm's SQLite book, on disk so `store.peer_positions`
+        opens it read-only the way the production path does."""
+        fd, path = tempfile.mkstemp(dir=self._peer_tmpdir.name, suffix=".db")
+        os.close(fd)
+        conn = store.connect(path)
+        store.init_schema(conn)
+        conn.executemany(
+            "INSERT INTO positions (symbol, quantity, entry_price, "
+            "invalidation_level, opened_at) VALUES (?, ?, NULL, NULL, NULL)",
+            list(positions.items()),
+        )
+        conn.commit()
+        conn.close()
+        return path
+
     def test_wrong_account_halts_in_live_mode(self):
         self.world.accounts = ["DUR349510"]
 
@@ -514,6 +535,84 @@ class TestLivePreflight(RunTest):
         self.assertNotIn("live_positions", self.world.calls)
 
     def test_matching_live_positions_proceed(self):
+        self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"))
+        self.world.screen.append("AAPL")
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(out.status, "ok")
+
+    def test_a_symbol_split_across_two_arms_reconciles_against_their_sum(self):
+        """Own book holds 5 AAPL, peer holds 7, broker reports 12. Not a mismatch."""
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        peer = self.write_peer_book({"AAPL": 7})
+        self.world.positions["AAPL"] = 12
+        self.world.screen.append("AAPL")
+
+        out = run.execute(
+            self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,)), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+
+    def test_a_broker_quantity_short_of_the_sum_halts(self):
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        peer = self.write_peer_book({"AAPL": 7})
+        self.world.positions["AAPL"] = 9
+
+        out = run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,)),
+            TODAY,
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.orders_placed, [])
+
+    def test_the_halt_message_separates_this_arm_from_its_peers(self):
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        peer = self.write_peer_book({"AAPL": 7})
+        self.world.positions["AAPL"] = 9
+
+        out = run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,)),
+            TODAY,
+        )
+
+        self.assertIn("this arm", out.detail)
+        self.assertIn("peer", out.detail)
+
+    def test_an_unreadable_peer_book_halts_rather_than_raising(self):
+        """Fail closed, but as a halt -- a traceback here kills the run
+        before the kill switch has marked the book."""
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        corrupt = pathlib.Path(self._peer_tmpdir.name) / "corrupt.db"
+        corrupt.write_bytes(b"this is not a database")
+
+        out = run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(str(corrupt),)),
+            TODAY,
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.orders_placed, [])
+
+    def test_reconciliation_still_does_not_trip_the_sticky_halt(self):
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        peer = self.write_peer_book({"AAPL": 7})
+        self.world.positions["AAPL"] = 9
+
+        run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,)),
+            TODAY,
+        )
+
+        self.assertFalse(killswitch.is_halted(self.conn))
+
+    def test_behaviour_is_identical_with_no_peers_configured(self):
         self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("9000"))
         self.world.screen.append("AAPL")
 

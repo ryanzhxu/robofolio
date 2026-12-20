@@ -491,13 +491,33 @@ def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOu
         )
 
     reported = {s: q for s, q in deps.live_positions().items() if q != 0}
-    believed = {p.symbol: p.quantity for p in bk.positions}
+    own = {p.symbol: p.quantity for p in bk.positions}
+    # The broker reports one quantity per symbol for the whole account, so
+    # with more than one arm sharing it the believed side is this arm's book
+    # summed with every peer's. A peer that has never run contributes
+    # nothing (see store.peer_positions); a peer book that cannot be read at
+    # all becomes a halt here rather than an exception escaping -- a
+    # traceback out of preflight kills the run before the kill switch has
+    # marked the book to market, which is strictly worse than halting.
+    try:
+        peers = store.peer_positions(cfg.peer_db_paths)
+    except sqlite3.Error as exc:
+        return _stop(
+            deps,
+            today,
+            "halted",
+            f"could not read peer book(s) at {cfg.peer_db_paths}: {exc!r}",
+        )
+    believed = dict(own)
+    for symbol, quantity in peers.items():
+        believed[symbol] = believed.get(symbol, 0) + quantity
     if reported != believed:
         return _stop(
             deps,
             today,
             "halted",
-            f"position reconciliation failed: broker holds {reported}, book believes {believed}",
+            f"position reconciliation failed: broker holds {reported}, "
+            f"this arm believes {own}, its peers believe {peers}",
         )
     return None
 
