@@ -883,7 +883,7 @@ username means a second gateway signs the first out.
 ## Operating it
 
 ```bash
-# deploy the SIGNAL box (syncs runner/, research/data/, deploy/)
+# deploy the SIGNAL box (syncs runner/, research/data/, deploy/, tools/)
 ./deploy/install.sh ubuntu@40.233.110.191
 
 # deploy the QUANT box -- the second argument is not optional here
@@ -902,6 +902,25 @@ ssh ubuntu@192.18.155.102 'cd ~/robofolio && set -a && . ~/.env && . ~/.env.quan
 `tools/rebuild_book.py` -- the halted-book recovery tool -- had never
 been deployed. It needs the IBKR gateway, which listens on each box's
 own localhost, so the box is the only place it can run.
+
+**Rebuilding a halted book.** The recovery tool reads `ROBOFOLIO_BOOK`,
+`ROBOFOLIO_DB_PATH` and `ROBOFOLIO_ALLOCATION_USD`, all of which live in
+`~/.env.<arm>`, not the shared `~/.env`. So it takes the same env
+sourcing every other job does, and refuses outright without it rather
+than rebuilding against a defaulted allocation and an unnamed book:
+
+```bash
+# dry run (the default) -- read the output before going further
+ssh ubuntu@192.18.155.102 'cd ~/robofolio && set -a && . ~/.env && . ~/.env.quant && set +a && python3 tools/rebuild_book.py'
+
+# then, and only then, write -- it backs the database up first
+ssh ubuntu@192.18.155.102 'cd ~/robofolio && set -a && . ~/.env && . ~/.env.quant && set +a && python3 tools/rebuild_book.py --apply'
+```
+
+The first three lines of the output are the book, the database and the
+allocation it is rebuilding against; the proposal is unreadable without
+them. Clearing the halt flag afterwards is still a separate manual step,
+by design.
 
 **The cron file argument matters.** The two boxes have different marker
 lines, and `install.sh` reads the markers back out of the file it was
@@ -1011,9 +1030,10 @@ for the signal book's entry rule and the digest surfaces it as the
 
 Both boxes carry the current deployed tree, verified by `sha256sum` on
 `deploy/daily_digest.py` at `a73c78d`. `install.sh` syncs only
-`runner/`, `research/data/` and `deploy/`, so commits touching `docs/`
-or `research/*.py` leave the boxes correctly behind `main` — check the
-deployed three, not the tip. Nothing is mid-flight in the repo. Today is a Saturday; the next quant run is **Mon 2026-12-07
+`runner/`, `research/data/`, `deploy/` and — since 2026-12-20 — `tools/`,
+so commits touching `docs/` or `research/*.py` leave the boxes correctly
+behind `main` — check the deployed four, not the tip. A `tools/`-only
+commit does now change the boxes. Nothing is mid-flight in the repo. Today is a Saturday; the next quant run is **Mon 2026-12-07
 10:20 ET** and the next digest **16:25 ET** the same day.
 
 ### Waiting on a human — in order of how soon it bites

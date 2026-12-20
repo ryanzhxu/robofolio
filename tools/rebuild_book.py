@@ -44,12 +44,19 @@ decides what was paid, the second decides what is held.
 
 ## What it cannot recover
 
-Invalidation levels are not in any broker record -- they come from the
-signals service and are a property of the decision, not the trade. They
-are refetched at current values, which will differ slightly from the
-levels in force when each position was opened. Stated because it means a
-rebuilt book is not bit-identical to one that was never broken, and the
-stops will sit at today's levels rather than the original ones.
+A rebuilt book is not bit-identical to one that was never broken, and the
+difference is in the stops. Neither book's stop rule reads anything the
+broker reports:
+
+  - `quant`'s stop is derived here by the same function the live book
+    stops out on, but from a different input: the live run computes it
+    from the decision-time quote and this computes it from the fill. The
+    two differ by quote-to-fill slippage -- sub-1% on every fill measured
+    so far, but not zero.
+  - `signal`'s invalidation is a property of the decision, not the trade,
+    and exists nowhere but the signals service. It is refetched at
+    current values, so those stops sit at today's levels rather than the
+    ones in force when each position was opened.
 
 Dry run by default. `--apply` writes, after a backup.
 """
@@ -60,12 +67,13 @@ import shutil
 import sqlite3
 import sys
 import time
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from runner import broker, signals, store  # noqa: E402
+from runner import broker, quant, signals, store  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 
@@ -86,7 +94,9 @@ def replay_cash(allocation: Decimal, executions: dict) -> tuple[Decimal, int, in
     return cash, buys, sells
 
 
-def resolve_unknown_sell(symbol: str, held_before: dict[str, int], account: dict[str, int]) -> int:
+def resolve_unknown_sell(
+    symbol: str, held_before: dict[str, int], arm_share: dict[str, int]
+) -> int:
     """How many shares a SELL of unknown quantity actually filled.
 
     `run.py`'s `_confirmed_quantity` writes a SELL's quantity as 0 whenever
@@ -98,28 +108,44 @@ def resolve_unknown_sell(symbol: str, held_before: dict[str, int], account: dict
     `held_before` no longer accounts for is what actually sold, whether
     that is all of it, none of it, or something in between.
 
-    **`account` must already be this arm's share, not the whole account.**
-    Two arms holding the same symbol is routine, not an edge case (both
-    rank the same universe over the same broker account), so the caller
-    has to subtract every peer's holding first -- `arm_positions`'s first
-    return value -- or a peer's shares of this symbol are read as part of
-    what this arm sold.
+    **`arm_share` must already be this arm's share, not the whole
+    account.** Two arms holding the same symbol is routine, not an edge
+    case (both rank the same universe over the same broker account), so the
+    caller has to subtract every peer's holding first --
+    `arm_positions`'s first return value -- or a peer's shares of this
+    symbol are read as part of what this arm sold.
     """
-    return held_before.get(symbol, 0) - account.get(symbol, 0)
+    return held_before.get(symbol, 0) - arm_share.get(symbol, 0)
+
+
+@dataclass(frozen=True)
+class LocalFills:
+    """This book's own record of a session, and what it had to leave out.
+
+    Everything but `executions` exists to be printed: a row this tool
+    cannot replay, and does not name, reproduces the silent-wrong-number
+    failure it was written to undo.
+    """
+
+    executions: dict[str, broker.Fill]
+    fallback_refs: frozenset[str]  # priced at the limit, not at a fill
+    no_ref: int                    # unkeyable, so unreplayable
 
 
 def store_executions(
-    conn: sqlite3.Connection, held_before: dict[str, int], account: dict[str, int]
-) -> tuple[dict[str, broker.Fill], int]:
-    """(executions keyed by ref, count of limit_fallback rows), read from
-    this book's own `fills` table rather than the broker's trade list --
-    for a session old enough that the broker no longer reports it, but
-    recent enough that this book logged it when each order was placed.
+    conn: sqlite3.Connection, held_before: dict[str, int], arm_share: dict[str, int]
+) -> LocalFills:
+    """This book's own `fills` table as executions, rather than the
+    broker's trade list -- for a session old enough that the broker no
+    longer reports it, but recent enough that this book logged it when
+    each order was placed.
 
-    Same dict shape as `broker.fills_by_ref`, so `arm_executions`,
-    `replay_cash` and `entry_prices` consume it unchanged. A SELL of
-    quantity 0 or NULL goes through `resolve_unknown_sell` -- see that
-    function for what `account` must already have had subtracted from it.
+    `executions` has the same dict shape as `broker.fills_by_ref`, so
+    `arm_executions`, `replay_cash` and `entry_prices` consume it
+    unchanged. A SELL of quantity 0 or NULL goes through
+    `resolve_unknown_sell` -- see that function for what `arm_share` must
+    already have had subtracted from it.
+
     A BUY recorded at quantity 0 or NULL is dropped rather than resolved:
     an *unconfirmed* open is always recorded at the submitted quantity in
     `run.py`, never 0, but `_confirmed_quantity` also has a branch where
@@ -134,19 +160,19 @@ def store_executions(
         "select symbol, side, ref, fill_price, fill_source, quantity, commission from fills"
     ).fetchall()
     executions: dict[str, broker.Fill] = {}
-    fallbacks = 0
-    skipped = 0
+    fallback_refs: set[str] = set()
+    no_ref = 0
     for symbol, side, ref, fill_price, fill_source, quantity, commission in rows:
         if not ref:
             # Cannot be keyed into the dict every consumer expects. Counted
             # and printed rather than dropped in silence, which is the
             # exact failure this tool exists to undo.
-            skipped += 1
+            no_ref += 1
             continue
         if fill_source == "limit_fallback":
-            fallbacks += 1
+            fallback_refs.add(ref)
         if side == "SELL" and not quantity:
-            quantity = resolve_unknown_sell(symbol, held_before, account)
+            quantity = resolve_unknown_sell(symbol, held_before, arm_share)
         if not quantity or fill_price is None:
             continue
         executions[ref] = broker.Fill(
@@ -154,8 +180,11 @@ def store_executions(
             price=Decimal(fill_price),
             commission=Decimal(commission) if commission is not None else Decimal(0),
         )
-    print(f"  local fills: {skipped} row(s) skipped (no ref)")
-    return executions, fallbacks
+    return LocalFills(
+        executions=executions,
+        fallback_refs=frozenset(fallback_refs),
+        no_ref=no_ref,
+    )
 
 
 # The signals service returns 503 under load often enough that a single
@@ -179,14 +208,16 @@ def fetch_invalidation(base: str, symbol: str) -> Decimal | None:
 
 
 def invalidation_for(
-    book: str, symbol: str, entry_price: Decimal, cfg, *, fetcher=fetch_invalidation
+    book: str, symbol: str, entry_price: Decimal, cfg, *, fetcher=None
 ) -> Decimal | None:
     """The stop level for a rebuilt position, by the rule its own book uses.
 
-    `quant`'s stop is a pure function of the entry price -- `runner/quant.py`
-    computes the live value the same way -- so it is derived here rather
-    than routed through the signals service, which fails on ~29% of names
-    and would hand back foreign stops on some positions and none on others.
+    `quant`'s stop is a pure function of the entry price, so it is derived
+    here rather than routed through the signals service, which fails on
+    ~29% of names and would hand back foreign stops on some positions and
+    none on others. `quant.stop_price` is called rather than re-expressed
+    so the two cannot drift; the *input* still differs from the live run's,
+    which prices the stop off the decision-time quote rather than the fill.
     `signal`, and the empty book name a box predating per-arm books still
     carries, have no such rule: their invalidation is a property of the
     decision, not the entry price, so they still go through `fetcher`'s
@@ -199,11 +230,16 @@ def invalidation_for(
     per-position stop and does not exist yet. A wrong stop on an unattended
     book is silent until it fires or fails to fire, so the unknown case must
     refuse, not guess.
+
+    `fetcher` defaults to None and is resolved here rather than bound as a
+    default argument: bound at definition time, patching the module's
+    `fetch_invalidation` does not intercept it, and a test meaning to stub
+    the service reaches it for real.
     """
     if book == "quant":
-        return entry_price * (1 - cfg.quant_stop)
+        return quant.stop_price(entry_price, cfg.quant_stop)
     if book in ("signal", ""):
-        return fetcher(cfg.signals_base, symbol)
+        return (fetcher or fetch_invalidation)(cfg.signals_base, symbol)
     raise ValueError(f"no stop rule for book {book!r}")
 
 
@@ -286,14 +322,18 @@ def arm_positions(
     return share, overclaimed
 
 
-def entry_prices(executions: dict, book: str) -> dict[str, tuple[Decimal, str]]:
-    """{symbol: (price, opened_at)} from the most recent BUY per symbol.
+def entry_prices(executions: dict, book: str) -> dict[str, tuple[Decimal, str, str]]:
+    """{symbol: (price, opened_at, ref)} from the most recent BUY per symbol.
 
     Sorted by ref, which sorts by date first because the date prefix is
     ISO and fixed-width -- so the newest BUY wins across both ref formats
     rather than the newest of whichever format the parser understood.
+
+    The winning ref is returned alongside the price so the caller can say
+    where that price came from: of two BUYs for one symbol only one sets
+    the entry, and only that one's `fill_source` describes it.
     """
-    out: dict[str, tuple[Decimal, str]] = {}
+    out: dict[str, tuple[Decimal, str, str]] = {}
     for ref, fill in sorted(executions.items()):
         if not ref.endswith("-BUY") or fill.price is None:
             continue
@@ -301,7 +341,7 @@ def entry_prices(executions: dict, book: str) -> dict[str, tuple[Decimal, str]]:
         if parsed is None:
             continue
         day, symbol, _side = parsed
-        out[symbol] = (fill.price, f"{day}T00:00:00")
+        out[symbol] = (fill.price, f"{day}T00:00:00", ref)
     return out
 
 
@@ -311,6 +351,24 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = load_config(os.environ)
+    # Echoed before anything else. Every number below is derived from these
+    # three, all three live in `~/.env.<arm>` rather than the shared
+    # `~/.env`, and two of them have a default that still produces a
+    # plausible-looking proposal: `allocation_usd` 10,000 and `book` "",
+    # the latter routing every position to the signals service.
+    print(f"  book       {cfg.book or '(unset)'}")
+    print(f"  database   {cfg.db_path or '(unset)'}")
+    print(f"  allocation {cfg.allocation_usd}")
+    if not cfg.book or not cfg.db_path:
+        print(
+            "ROBOFOLIO_BOOK and ROBOFOLIO_DB_PATH must both be set: an unidentified book "
+            "has no stop rule, and there is nothing to rebuild without a database. Run as\n"
+            "  cd ~/robofolio && set -a && . ~/.env && . ~/.env.<arm> && set +a"
+            " && python3 tools/rebuild_book.py",
+            file=sys.stderr,
+        )
+        return 1
+
     account = broker.live_positions(cfg.gateway_base, cfg.account_id)
     trades = broker.trades(cfg.gateway_base, cfg.account_id)
     conn = sqlite3.connect(cfg.db_path)
@@ -341,8 +399,10 @@ def main() -> int:
         return 1
 
     broker_fills = broker.fills_by_ref(trades)
+    local = None
     if broker_fills:
-        print("  source : broker trade list")
+        source = "broker trade list"
+        reported = len(broker_fills)
         executions = arm_executions(
             broker_fills, {t.order_ref: t.symbol for t in trades if t.order_ref}, cfg.book,
         )
@@ -350,17 +410,32 @@ def main() -> int:
         # The broker's trade list only covers a trailing window; once it
         # closes on the session under recovery, the broker has nothing to
         # say about it. This book's own `fills` table still does.
-        local_fills, fallbacks = store_executions(conn, before, positions)
+        local = store_executions(conn, before, positions)
+        source = "local fills table"
+        reported = len(local.executions)
         symbols = {ref: symbol for ref, symbol in conn.execute("select ref, symbol from fills")}
-        executions = arm_executions(local_fills, symbols, cfg.book)
-        print(f"  source : local fills table ({fallbacks} limit_fallback)")
+        executions = arm_executions(local.executions, symbols, cfg.book)
+    print(f"  source : {source}")
+    if local is not None:
+        print(f"    {len(local.fallback_refs)} priced at the limit, "
+              f"{local.no_ref} with no ref (excluded)")
 
     if not executions:
-        print(
-            "neither the broker nor the local fills table reports any executions; "
-            "refusing to rebuild from nothing",
-            file=sys.stderr,
-        )
+        if reported:
+            # Not the same diagnosis as an empty source, and it sends the
+            # operator somewhere else entirely: the box-mate traded, this
+            # arm did not.
+            print(
+                f"the {source} reports {reported} execution(s), none of them this arm's "
+                f"({cfg.book}); refusing to rebuild from nothing",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "neither the broker nor the local fills table reports any executions; "
+                "refusing to rebuild from nothing",
+                file=sys.stderr,
+            )
         return 1
 
     cash, buys, sells = replay_cash(cfg.allocation_usd, executions)
@@ -368,7 +443,7 @@ def main() -> int:
 
     before_cash = conn.execute("select value from state where key='uninvested'").fetchone()
 
-    print(f"  executions replayed : {buys} buys, {sells} sells ({cfg.book or 'this book'})")
+    print(f"  executions replayed : {buys} buys, {sells} sells ({cfg.book})")
     print(f"  cash   {before_cash[0] if before_cash else '?':>18} -> {cash}")
     print(f"  book   {before}")
     print(f"  broker {account}")
@@ -377,18 +452,46 @@ def main() -> int:
         # matching no database on the box is unactionable.
         print(f"  peers  {peers}")
         print(f"  this arm's share {positions}")
+    if cash < 0:
+        # Cash is replayed, not adjusted, so a negative is not a book that
+        # overspent -- it is a wrong allocation or a wrong execution set,
+        # and neither is something `--apply` should be offered for.
+        print(
+            f"replayed cash is negative ({cash}); the allocation or the execution source "
+            "is wrong, and a negative uninvested balance is not a recoverable book",
+            file=sys.stderr,
+        )
+        return 1
     print()
     rows = []
+    fallback_refs = local.fallback_refs if local is not None else frozenset()
+    marked = 0
     for symbol, quantity in sorted(positions.items()):
-        price, opened = prices.get(symbol, (None, None))
+        price, opened, entry_ref = prices.get(symbol, (None, None, None))
         if price is None:
             print(f"  {symbol}: held but no BUY execution found; cannot price it", file=sys.stderr)
             return 1
         invalidation = invalidation_for(cfg.book, symbol, price, cfg)
         if invalidation is None:
-            print(f"  {symbol}: invalidation unavailable; this position will have no stop")
+            # Only reachable for a book whose stop comes from the signals
+            # service, which is also the only book that reads the column:
+            # `decide.position_exits` skips the stop check when it is NULL,
+            # while `quant.exits` recomputes its floor from `entry_price`
+            # every run and never reads it at all.
+            print(f"  {symbol}: the signals service has no invalidation level for it; "
+                  "this position will be written with no stop and cannot be stopped out")
+        mark = ""
+        if entry_ref in fallback_refs:
+            mark = "  [limit]"
+            marked += 1
         rows.append((symbol, quantity, str(price), None if invalidation is None else str(invalidation), opened))
-        print(f"  {symbol:6} {quantity:>4} @ {price:>9}  opened {opened[:10]}  invalidation {invalidation}")
+        print(f"  {symbol:6} {quantity:>4} @ {price:>9}  opened {opened[:10]}"
+              f"  invalidation {invalidation}{mark}")
+    if marked:
+        derived = " and the stop derived from it" if cfg.book == "quant" else ""
+        print(f"\n  [limit] {marked} position(s) priced from a recorded limit rather than a "
+              f"fill. The price is a worst case{derived}, and `run.py` records commission 0 "
+              "on those rows -- so they overstate the entry and understate the cost at once.")
 
     if not args.apply:
         print("\ndry run; pass --apply to write")
