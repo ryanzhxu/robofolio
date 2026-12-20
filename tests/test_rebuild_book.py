@@ -19,14 +19,20 @@ reconciliation halt and a human reads that line as "fixed".
    to this arm.
 """
 
+import contextlib
 import importlib.util
+import io
+import re
 import sqlite3
+import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from runner import store
 from runner.broker import Fill, Trade
+from runner.config import Config
 
 _spec = importlib.util.spec_from_file_location(
     "rebuild_book", Path(__file__).resolve().parent.parent / "tools" / "rebuild_book.py"
@@ -305,6 +311,78 @@ class TestThisArmsShareOfTheAccount(unittest.TestCase):
         _share, overclaimed = rebuild_book.arm_positions({"ACN": 10}, {"ACN": 50})
 
         self.assertEqual(overclaimed, {"ACN": -40})
+
+
+class TestMainWiring(unittest.TestCase):
+    """main()'s own wiring, not the pure functions underneath.
+
+    `test_a_peers_shares_must_be_subtracted_before_resolving` (above)
+    pins `arm_positions` and `resolve_unknown_sell` composing correctly,
+    but neither of those is where the bug was: it was in `main()`
+    choosing which argument reaches `store_executions`. A test that only
+    calls the helpers directly stays green even if `main()` goes back to
+    passing the raw account, so this one drives `main()` itself, mocking
+    only its collaborators that would otherwise touch the network or a
+    real broker session.
+    """
+
+    def test_the_local_fallback_resolves_against_this_arms_share_not_the_account(self):
+        # quant held SWKS 63 and sold all of it. A peer also holds SWKS,
+        # so after the sale the account -- whole-account, per the broker
+        # -- reports only the peer's 10. Differencing against the raw
+        # account reads that as a partial sell (63-10=53); differencing
+        # against this arm's share (10 minus the peer's 10 = 0) reads the
+        # true full close (63-0=63) -- the distinction this test pins.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            conn = sqlite3.connect(db_path)
+            store.init_schema(conn)
+            conn.execute(
+                "insert into positions(symbol,quantity,entry_price,invalidation_level,opened_at)"
+                " values('SWKS', 63, '90.00', '80.00', '2026-11-01T00:00:00')"
+            )
+            conn.commit()
+            store.log_fill(
+                conn, "2026-12-19", "SWKS", "SELL", "2026-12-19-SWKS-SELL",
+                None, None, "100.00", "broker", 0, "1.00",
+            )
+            conn.close()
+
+            cfg = Config(
+                account_id="DU000000",
+                allocation_usd=Decimal("10000"),
+                per_position_usd=Decimal("2000"),
+                max_positions=5,
+                drawdown_limit=Decimal("0.10"),
+                gateway_base="https://localhost:5000/v1/api",
+                signals_base="https://signals.invalid",
+                db_path=db_path,
+                dry_run=True,
+                limit_slippage=Decimal("0.002"),
+                entry_support_band=Decimal("0.025"),
+                min_share_price=Decimal("20"),
+                take_profit=Decimal("0.05"),
+                max_hold_days=90,
+                healthcheck_url=None,
+                finnhub_key=None,
+                book="",
+                peer_db_paths=("/tmp/ignored-peer.db",),
+            )
+
+            output = io.StringIO()
+            with patch.object(rebuild_book, "load_config", return_value=cfg), \
+                 patch.object(rebuild_book.broker, "live_positions", return_value={"SWKS": 10}), \
+                 patch.object(rebuild_book.broker, "trades", return_value=[]), \
+                 patch.object(rebuild_book.store, "peer_positions", return_value={"SWKS": 10}), \
+                 patch("sys.argv", ["rebuild_book.py"]), \
+                 contextlib.redirect_stdout(output):
+                exit_code = rebuild_book.main()
+
+        self.assertEqual(exit_code, 0)  # dry run; nothing written
+        printed = output.getvalue()
+        match = re.search(r"cash\s+\S+\s*->\s*([0-9.]+)", printed)
+        self.assertIsNotNone(match, printed)
+        self.assertEqual(Decimal(match.group(1)), Decimal("16299.00"))
 
 
 if __name__ == "__main__":
