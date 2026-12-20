@@ -35,8 +35,17 @@ third-party dependencies and no virtualenv on the box), `sqlite3`,
 - A reconciliation failure reports `status="halted"` and **does not** call
   `killswitch.trip`. It does not heal on its own, the next run re-detects
   it, and a human should fix the cause rather than also clear a flag.
-- The existing arms keep their exact current behaviour when
+- The existing arms keep their current **decisions and side effects** when
   `ROBOFOLIO_PEER_DB_PATHS` is unset.
+
+  Amended 2026-12-19 after Task 3's review, which correctly found this and
+  the mandated three-part halt detail cannot both hold literally: a
+  single-arm mismatch now reads `... this arm believes {'AAPL': 5}, its
+  peers believe {}`. The detail wins. What must not change is what the run
+  *does* — which orders it places, whether it halts, whether it trips the
+  sticky flag. `deploy/daily_digest.py` classifies these halts on the
+  substring `"reconciliation failed"`, which is preserved, and nothing else
+  reads that string.
 
 ## Review Focus
 
