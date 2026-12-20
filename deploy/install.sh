@@ -2,9 +2,14 @@
 #
 # Installs the daily paper trading runner onto one box.
 #
-# This script is meant to be *read* before it is run. Deploying is a
-# separate decision a human makes -- nothing in this repo's automation
-# runs it for you, and it is not executed as part of implementing it.
+# This script is meant to be *read* before it is changed. As of
+# 2026-12-20 it is also run unattended: .github/workflows/deploy.yml
+# invokes it against both boxes on every merge to main, after re-running
+# the suite on the merged tree. Running it by hand still works and is
+# still the way to deploy a branch, or to redeploy without a commit.
+#
+# What that means for edits here: a mistake in this file now reaches two
+# live boxes without anyone reading its output first.
 #
 # What it does, in order:
 #   1. rsyncs runner/ to ~/robofolio/runner/ on the target box over ssh,

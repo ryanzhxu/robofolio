@@ -18,10 +18,11 @@
 # no venv and does not need one). If a `pip install` ever appears here,
 # that invariant has been broken and the box will not run the code.
 #
-# What this does NOT do: verify the deployed box is running this code.
-# `git push` and "the box runs that code" remain unrelated events --
-# redeploy is still a manual step via deploy/install.sh. CI proves the
-# commit is sound, not that it is live.
+# What this does NOT do: deploy. This workflow gates the pull request --
+# it proves the commit is sound. Getting it onto the boxes is
+# .github/workflows/deploy.yml, which runs on merge to main and re-runs
+# this same suite against the merged tree first, because a PR is only
+# ever green against its own head.
 
 name: tests
 
