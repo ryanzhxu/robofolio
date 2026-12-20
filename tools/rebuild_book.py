@@ -22,6 +22,14 @@ Replayed from the allocation through every execution the broker reports:
 So the result depends only on the broker's record and the configured
 allocation, and is reproducible from them.
 
+## Which trades and which positions are this arm's
+
+The trade list and the positions snapshot are both the whole *account's*,
+and two arms can share one account. So the executions are filtered to the
+refs this arm placed, and every peer book's holdings are subtracted from
+the account's before anything is written. Both halves matter: the first
+decides what was paid, the second decides what is held.
+
 ## What it cannot recover
 
 Invalidation levels are not in any broker record -- they come from the
@@ -45,7 +53,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from runner import broker, signals  # noqa: E402
+from runner import broker, signals, store  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 
@@ -86,15 +94,100 @@ def fetch_invalidation(base: str, symbol: str) -> Decimal | None:
     return None
 
 
-def entry_prices(executions: dict) -> dict[str, tuple[Decimal, str]]:
-    """{symbol: (price, opened_at)} from the most recent BUY per symbol."""
+def parse_ref(ref: str, book: str) -> tuple[str, str, str] | None:
+    """(day, symbol, side) from a client order ref, or None if unparseable.
+
+    Two formats, because a book that traded before per-arm refs existed
+    carries both: the original `{date}-{symbol}-{side}`, and
+    `{date}-{book}-{symbol}-{side}` since 2026-12-19. The live quant book
+    is exactly that mixed history -- it has traded since 2026-12-02 -- and
+    a parser that understands only one of them keeps the newest ref of
+    that format and silently ignores every ref of the other.
+
+    Symbols can contain a hyphen (BRK-B), which is why the parts are
+    joined rather than indexed: the date is the first three, the side is
+    the last, and everything between is the symbol, optionally prefixed
+    with the arm that placed it.
+
+    With no `book` configured there is nothing to strip, so a box-mate's
+    ref parses as a bare symbol of `value-ACN`. `arm_executions` is what
+    rejects that, by asking the broker which symbol the ref really traded.
+    """
+    parts = ref.split("-")
+    if len(parts) < 5:  # date (3) + symbol (>= 1) + side (1)
+        return None
+    day, side = "-".join(parts[:3]), parts[-1]
+    symbol = "-".join(parts[3:-1])
+    if book and symbol.startswith(f"{book}-"):
+        symbol = symbol[len(book) + 1:]
+    return day, symbol, side
+
+
+def arm_executions(executions: dict, symbols: dict[str, str], book: str) -> dict:
+    """Only the executions this arm placed, keyed by ref as they arrive.
+
+    The trade list is the whole account's, so with two arms sharing one it
+    carries the box-mate's fills too. Replaying those into this arm's cash
+    and pricing this arm's positions off them attributes the box-mate's
+    trading to this arm.
+
+    A ref belongs to this arm when it names this arm, or when it names no
+    arm at all -- that second case is this book's own pre-2026-12-19
+    history. `symbols` maps each ref to the symbol the broker reports for
+    it, and is the only thing that tells a box-mate's `{date}-value-ACN-SELL`
+    apart from a bare hyphenated symbol: no broker row ever reports a
+    symbol of `value-ACN`.
+    """
+    kept = {}
+    for ref, fill in executions.items():
+        parsed = parse_ref(ref, book)
+        if parsed is None:
+            continue
+        if parsed[1] != symbols.get(ref, parsed[1]):
+            continue
+        kept[ref] = fill
+    return kept
+
+
+def arm_positions(
+    account: dict[str, int], peers: dict[str, int]
+) -> tuple[dict[str, int], dict[str, int]]:
+    """(this arm's share of the account, any symbol the peers over-claim).
+
+    The broker reports one quantity per symbol for the whole account, so
+    writing it verbatim into one arm's book claims the box-mate's
+    positions as this arm's. What is left after every peer's book is
+    subtracted is this arm's.
+
+    A negative remainder is returned rather than written: the peer book
+    claiming more than the account holds is itself the thing a human has
+    to fix, and a negative position would hide it.
+    """
+    share, overclaimed = {}, {}
+    for symbol in sorted(set(account) | set(peers)):
+        quantity = account.get(symbol, 0) - peers.get(symbol, 0)
+        if quantity < 0:
+            overclaimed[symbol] = quantity
+        elif quantity:
+            share[symbol] = quantity
+    return share, overclaimed
+
+
+def entry_prices(executions: dict, book: str) -> dict[str, tuple[Decimal, str]]:
+    """{symbol: (price, opened_at)} from the most recent BUY per symbol.
+
+    Sorted by ref, which sorts by date first because the date prefix is
+    ISO and fixed-width -- so the newest BUY wins across both ref formats
+    rather than the newest of whichever format the parser understood.
+    """
     out: dict[str, tuple[Decimal, str]] = {}
     for ref, fill in sorted(executions.items()):
         if not ref.endswith("-BUY") or fill.price is None:
             continue
-        # "2026-11-19-ACN-BUY" -> date, symbol
-        parts = ref.split("-")
-        day, symbol = "-".join(parts[:3]), "-".join(parts[3:-1])
+        parsed = parse_ref(ref, book)
+        if parsed is None:
+            continue
+        day, symbol, _side = parsed
         out[symbol] = (fill.price, f"{day}T00:00:00")
     return out
 
@@ -105,23 +198,50 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = load_config(os.environ)
-    positions = broker.live_positions(cfg.gateway_base, cfg.account_id)
-    executions = broker.fills_by_ref(broker.trades(cfg.gateway_base, cfg.account_id))
+    account = broker.live_positions(cfg.gateway_base, cfg.account_id)
+    trades = broker.trades(cfg.gateway_base, cfg.account_id)
+    executions = arm_executions(
+        broker.fills_by_ref(trades),
+        {t.order_ref: t.symbol for t in trades if t.order_ref},
+        cfg.book,
+    )
     if not executions:
         print("the broker reports no executions; refusing to rebuild from nothing", file=sys.stderr)
         return 1
 
+    # A peer book that has never been written contributes nothing; one
+    # that exists and cannot be read is a sum this tool cannot verify, and
+    # it must not rebuild against a guess.
+    try:
+        peers = store.peer_positions(cfg.peer_db_paths)
+    except sqlite3.Error as exc:
+        print(f"a peer book exists but could not be read: {exc!r}", file=sys.stderr)
+        return 1
+    positions, overclaimed = arm_positions(account, peers)
+    if overclaimed:
+        print(
+            f"the peer books claim more than the account holds: {overclaimed}; "
+            "fix the peer book before rebuilding this one",
+            file=sys.stderr,
+        )
+        return 1
+
     cash, buys, sells = replay_cash(cfg.allocation_usd, executions)
-    prices = entry_prices(executions)
+    prices = entry_prices(executions, cfg.book)
 
     conn = sqlite3.connect(cfg.db_path)
     before = {s: q for s, q in conn.execute("select symbol,quantity from positions")}
     before_cash = conn.execute("select value from state where key='uninvested'").fetchone()
 
-    print(f"  executions replayed : {buys} buys, {sells} sells")
+    print(f"  executions replayed : {buys} buys, {sells} sells ({cfg.book or 'this book'})")
     print(f"  cash   {before_cash[0] if before_cash else '?':>18} -> {cash}")
     print(f"  book   {before}")
-    print(f"  broker {positions}")
+    print(f"  broker {account}")
+    if peers:
+        # Printed separately rather than folded into one figure: a number
+        # matching no database on the box is unactionable.
+        print(f"  peers  {peers}")
+        print(f"  this arm's share {positions}")
     print()
     rows = []
     for symbol, quantity in sorted(positions.items()):

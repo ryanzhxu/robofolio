@@ -197,6 +197,13 @@ class TestLoadConfig(unittest.TestCase):
         out = config.load_config({"ROBOFOLIO_SIGNALS_BASE": "https://example.test"})
         self.assertEqual(out.signals_base, "https://example.test")
 
+    def test_peer_db_paths_defaults_to_empty(self):
+        self.assertEqual(config.load_config({}).peer_db_paths, ())
+
+    def test_peer_db_paths_splits_on_commas_and_strips(self):
+        cfg = config.load_config({"ROBOFOLIO_PEER_DB_PATHS": "/a/x.db, /b/y.db"})
+        self.assertEqual(cfg.peer_db_paths, ("/a/x.db", "/b/y.db"))
+
 
 if __name__ == "__main__":
     unittest.main()

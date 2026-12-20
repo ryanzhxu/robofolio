@@ -13,6 +13,7 @@ import datetime
 import io
 import os
 import pathlib
+import re
 import tempfile
 import types
 import unittest
@@ -172,8 +173,33 @@ class RunTest(unittest.TestCase):
         store.init_schema(self.conn)
         self.logs: list[str] = []
         self.world = World()
+        self._peer_tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._peer_tmpdir.cleanup)
 
     # -- fixtures ---------------------------------------------------------
+
+    def write_peer_book(self, positions: dict[str, int]) -> str:
+        """A box-mate arm's SQLite book, on disk so `store.peer_positions`
+        opens it read-only the way the production path does."""
+        fd, path = tempfile.mkstemp(dir=self._peer_tmpdir.name, suffix=".db")
+        os.close(fd)
+        conn = store.connect(path)
+        store.init_schema(conn)
+        conn.executemany(
+            "INSERT INTO positions (symbol, quantity, entry_price, "
+            "invalidation_level, opened_at) VALUES (?, ?, NULL, NULL, NULL)",
+            list(positions.items()),
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def corrupt_peer_book(self) -> str:
+        """A peer book that exists but cannot be read -- locked, corrupt or
+        mid-write. Distinct from an absent one, which contributes nothing."""
+        path = pathlib.Path(self._peer_tmpdir.name) / "corrupt.db"
+        path.write_bytes(b"this is not a database")
+        return str(path)
 
     def cfg(self, **overrides) -> config.Config:
         defaults = dict(
@@ -519,6 +545,150 @@ class TestLivePreflight(RunTest):
         out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
 
         self.assertEqual(out.status, "ok")
+
+    def test_a_symbol_split_across_two_arms_reconciles_against_their_sum(self):
+        """Own book holds 5 AAPL, peer holds 7, broker reports 12. Not a mismatch."""
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        peer = self.write_peer_book({"AAPL": 7})
+        self.world.positions["AAPL"] = 12
+        self.world.screen.append("AAPL")
+
+        out = run.execute(
+            self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+
+    def test_a_broker_quantity_short_of_the_sum_halts(self):
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        peer = self.write_peer_book({"AAPL": 7})
+        self.world.positions["AAPL"] = 9
+
+        out = run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"),
+            TODAY,
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.orders_placed, [])
+
+    def test_the_halt_message_separates_this_arm_from_its_peers(self):
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        peer = self.write_peer_book({"AAPL": 7})
+        self.world.positions["AAPL"] = 9
+
+        out = run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"),
+            TODAY,
+        )
+
+        # Three distinct figures, each pinned by value rather than by a
+        # word that would still be present if the figures were wrong or
+        # missing: the broker's 9, this arm's 5, its peers' 7.
+        self.assertIn("{'AAPL': 9}", out.detail)
+        self.assertIn("{'AAPL': 5}", out.detail)
+        self.assertIn("{'AAPL': 7}", out.detail)
+
+    def test_an_unreadable_peer_book_halts_rather_than_raising(self):
+        """Fail closed, but as a halt -- a traceback here kills the run
+        before the kill switch has marked the book."""
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        good = self.write_peer_book({"AAPL": 7})
+        corrupt = self.corrupt_peer_book()
+
+        out = run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(good, corrupt), book="signal"),
+            TODAY,
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.orders_placed, [])
+        # Names the one peer that actually failed, not every configured
+        # peer -- with several peers, naming all of them leaves a human
+        # unable to tell which book is corrupt.
+        self.assertIn(corrupt, out.detail)
+        self.assertNotIn(good, out.detail)
+
+    def test_reconciliation_still_does_not_trip_the_sticky_halt(self):
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        peer = self.write_peer_book({"AAPL": 7})
+        self.world.positions["AAPL"] = 9
+
+        run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"),
+            TODAY,
+        )
+
+        self.assertFalse(killswitch.is_halted(self.conn))
+
+    def test_peers_configured_without_an_arm_name_halt_before_any_order(self):
+        """The supervisor reports this but cannot stop it: it cannot halt,
+        cannot write, its cron line discards its exit code, and its first
+        pass is 10:40 -- after both arms have run. By then two arms with an
+        empty `book` have emitted byte-identical refs and `_confirm_fills`
+        has recorded one arm's price, quantity and commission into the
+        other's book."""
+        peer = self.write_peer_book({})
+
+        out = run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book=""),
+            TODAY,
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertEqual(self.world.orders_placed, [])
+        self.assertIn("ROBOFOLIO_BOOK", out.detail)
+
+    def test_a_named_arm_with_peers_proceeds(self):
+        peer = self.write_peer_book({})
+        self.world.screen.append("AAPL")
+
+        out = run.execute(
+            self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"), TODAY
+        )
+
+        self.assertEqual(out.status, "ok")
+
+    def test_a_config_halt_does_not_trip_the_sticky_flag(self):
+        """A human fixes the config; they should not also have to clear a
+        flag only a human can clear."""
+        peer = self.write_peer_book({})
+
+        run.execute(
+            self.deps(place_order=exploding),
+            self.cfg(dry_run=False, peer_db_paths=(peer,), book=""),
+            TODAY,
+        )
+
+        self.assertFalse(killswitch.is_halted(self.conn))
+
+    def test_an_unnamed_arm_with_no_peers_is_unaffected(self):
+        """Every box ran with an empty ROBOFOLIO_BOOK until this branch."""
+        self.world.screen.append("AAPL")
+
+        out = run.execute(self.deps(), self.cfg(dry_run=False, book=""), TODAY)
+
+        self.assertEqual(out.status, "ok")
+
+    def test_a_mismatch_with_no_peers_configured_still_names_broker_and_arm(self):
+        """With no peers, `peers` is always `{}`, so the three-part detail
+        collapses to two live figures -- but it must still be those two,
+        not the pre-peer wording this replaced."""
+        self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
+        self.world.positions["AAPL"] = 9
+
+        out = run.execute(
+            self.deps(place_order=exploding), self.cfg(dry_run=False), TODAY
+        )
+
+        self.assertEqual(out.status, "halted")
+        self.assertIn("{'AAPL': 9}", out.detail)
+        self.assertIn("{'AAPL': 5}", out.detail)
 
 
 class TestDryRun(RunTest):
@@ -1070,18 +1240,44 @@ class TestLogging(RunTest):
 class TestOrderRef(RunTest):
     def test_order_ref_is_stable_for_the_same_day_symbol_and_side(self):
         self.assertEqual(
-            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
-            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY", ""),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY", ""),
         )
 
     def test_order_ref_distinguishes_date_symbol_and_side(self):
         refs = {
-            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
-            run.order_ref(datetime.date(2026, 11, 13), "AAPL", "BUY"),
-            run.order_ref(datetime.date(2026, 11, 12), "MSFT", "BUY"),
-            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "SELL"),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY", ""),
+            run.order_ref(datetime.date(2026, 11, 13), "AAPL", "BUY", ""),
+            run.order_ref(datetime.date(2026, 11, 12), "MSFT", "BUY", ""),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "SELL", ""),
         }
         self.assertEqual(len(refs), 4)
+
+    def test_order_ref_carries_the_arm_when_one_is_named(self):
+        ref = run.order_ref(datetime.date(2026, 12, 19), "AAPL", "BUY", "value")
+        self.assertEqual(ref, "2026-12-19-value-AAPL-BUY")
+
+    def test_order_ref_is_unchanged_when_no_arm_is_named(self):
+        ref = run.order_ref(datetime.date(2026, 12, 19), "AAPL", "BUY", "")
+        self.assertEqual(ref, "2026-12-19-AAPL-BUY")
+
+    def test_two_arms_buying_one_symbol_do_not_collide(self):
+        day, sym = datetime.date(2026, 12, 19), "AAPL"
+        self.assertNotEqual(
+            run.order_ref(day, sym, "BUY", "quant"),
+            run.order_ref(day, sym, "BUY", "value"),
+        )
+
+    def test_every_order_ref_call_in_run_py_passes_a_book(self):
+        """Structural, like test_supervise's. A missed call site makes the
+        placement ref and the lookup ref disagree inside one run, which
+        presents as a limit_fallback rather than as an error."""
+        source = pathlib.Path(run.__file__).read_text()
+        calls = re.findall(r"order_ref\(([^)]*)\)", source)
+        for call in calls:
+            if call.startswith("run_date"):   # the definition itself
+                continue
+            self.assertIn("book", call, f"order_ref call without a book: {call}")
 
     def test_order_ref_is_sent_with_the_order(self):
         self.candidate("AAPL", "buy_now", Decimal("100"))
@@ -1314,7 +1510,7 @@ class TestExecutionMetrics(RunTest):
     def test_a_broker_fill_is_recorded_as_such_with_the_real_price(self):
         self.candidate("AAPL", "buy_now", Decimal("100"))
         self.world.live_quotes["AAPL"] = Decimal("100")
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         self.world.executions = [self._execution(ref, "AAPL", "20", "99.00")]
 
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
@@ -1349,7 +1545,7 @@ class TestExecutionMetrics(RunTest):
                   invalidation=Decimal("95"))
         self.world.live_quotes["AAPL"] = Decimal("90")  # through the stop
         self.world.positions = {"AAPL": 10}
-        ref = run.order_ref(TODAY, "AAPL", "SELL")
+        ref = run.order_ref(TODAY, "AAPL", "SELL", "")
         self.world.executions = [
             self._execution(ref, "AAPL", "10", "90.00", side="SELL")
         ]
@@ -1409,7 +1605,7 @@ class TestBookRecordsActualFills(RunTest):
         self.world.assessments = {"AAPL": "buy_now"}
         self.world.prices = {"AAPL": Decimal("100")}
         self.world.live_positions_result = {"AAPL": 20}
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         # Filled a dollar better than the quote the limit was derived from.
         self.world.executions = [self._execution(ref, "AAPL", "20", "99.00")]
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
@@ -1422,7 +1618,7 @@ class TestBookRecordsActualFills(RunTest):
         self.world.assessments = {"AAPL": "buy_now"}
         self.world.prices = {"AAPL": Decimal("100")}
         self.world.live_positions_result = {"AAPL": 20}
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         self.world.executions = [self._execution(ref, "AAPL", "20", "100.00", "1.00")]
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
         cash = Decimal(store.get_state(self.conn, store.UNINVESTED_KEY))
@@ -1457,14 +1653,14 @@ class TestAwaitExecutions(RunTest):
 
     def test_an_execution_reported_immediately_costs_no_wait(self):
         slept = []
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         deps = self.deps(fills=lambda: [self._execution(ref)], sleep=slept.append)
         out = run._await_executions(deps, [ref])
         self.assertIn(ref, out)
         self.assertEqual(slept, [])
 
     def test_it_waits_and_retries_when_the_endpoint_lags(self):
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         calls = {"n": 0}
 
         def fills():
@@ -1478,7 +1674,7 @@ class TestAwaitExecutions(RunTest):
         self.assertEqual(len(slept), 2)
 
     def test_it_gives_up_after_the_budget_and_says_so(self):
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         slept = []
         out = run._await_executions(self.deps(fills=lambda: [], sleep=slept.append), [ref])
         self.assertEqual(out, {})
@@ -1488,8 +1684,8 @@ class TestAwaitExecutions(RunTest):
     def test_it_waits_for_every_ref_not_just_the_first(self):
         # A partial report must not end the wait, or the second order
         # silently records at its limit.
-        a = run.order_ref(TODAY, "AAPL", "BUY")
-        b = run.order_ref(TODAY, "MSFT", "BUY")
+        a = run.order_ref(TODAY, "AAPL", "BUY", "")
+        b = run.order_ref(TODAY, "MSFT", "BUY", "")
         calls = {"n": 0}
 
         def fills():
@@ -1518,14 +1714,14 @@ class TestAwaitExecutions(RunTest):
             raise OSError("connection reset")
 
         out = run._await_executions(
-            self.deps(fills=boom, sleep=lambda _: None), [run.order_ref(TODAY, "AAPL", "BUY")]
+            self.deps(fills=boom, sleep=lambda _: None), [run.order_ref(TODAY, "AAPL", "BUY", "")]
         )
         self.assertEqual(out, {})
 
     def test_the_wait_duration_is_logged_so_it_can_be_measured(self):
         # The right wait is not known; it is being measured in production,
         # and the log is the only place that measurement can come from.
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         calls = {"n": 0}
 
         def fills():
@@ -1608,6 +1804,90 @@ class TestNeverConcludeZeroFillOnAnOpen(RunTest):
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
         self.assertIn("AAPL", self.held_symbols_in_db())
         self.assertLess(self.uninvested_in_db(), Decimal("10000"))
+
+
+class TestTwoArmsShareOneAccount(RunTest):
+    """A box-mate's shares must not be differenced against this arm's book.
+
+    `deps.live_positions` reports one quantity per symbol for the whole
+    account. A close of this arm's 10 while a peer holds 50 of the same
+    name differences to -40, clamps to "no fill", and the book keeps a
+    position it has already sold. The next run then computes 10 + 50
+    against a broker 60-10=50 and *both* arms halt on reconciliation --
+    the exact outcome one book per arm exists to prevent.
+
+    The lag that exposes it is measured, not hypothetical: on 2026-11-17
+    the executions endpoint reported nothing inside the ~8s budget, which
+    is why `_await_executions` exists at all. With no execution the
+    positions snapshot is the only authority left, and that snapshot is
+    account-wide.
+    """
+
+    def test_a_close_is_differenced_against_the_account_not_this_arm_alone(self):
+        # 60 held before across both arms, 50 after: this arm's 10 sold.
+        action = decide.Action("AAPL", "close", 10, Decimal("100"), "test")
+        out = run._confirmed_quantity(self.deps(), action, {"AAPL": 50}, 60, 0, None)
+        self.assertEqual(out, 10)
+
+    def test_a_lagged_close_beside_a_larger_peer_holding_leaves_the_book(self):
+        peer = self.write_peer_book({"AAPL": 50})
+        self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("8000"),
+                  invalidation=Decimal("95"))
+        self.world.positions["AAPL"] = 60       # the account: both arms
+        self.world.live_quotes["AAPL"] = Decimal("90")   # through the stop
+        self.world.screen.append("AAPL")
+        # The executions endpoint lags past the poll budget, so the
+        # account-wide snapshot is the only authority left.
+        self.world.executions = []
+        self.world.order_hook = lambda: self.world.positions.update({"AAPL": 50})
+
+        run.execute(self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"), TODAY)
+
+        self.assertNotIn("AAPL", self.held_symbols_in_db())
+
+    def test_an_open_beside_a_peer_holding_records_only_this_arms_shares(self):
+        peer = self.write_peer_book({"AAPL": 50})
+        self.world.positions["AAPL"] = 50
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.live_quotes["AAPL"] = Decimal("100")
+        self.world.order_hook = lambda: self.world.positions.update({"AAPL": 70})
+
+        run.execute(self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,), book="signal"), TODAY)
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 20)  # 2000 // 100
+
+    def test_an_unreadable_peer_is_named_rather_than_raised(self):
+        good = self.write_peer_book({"AAPL": 7})
+        corrupt = self.corrupt_peer_book()
+
+        peers, failure = run._peer_positions((good, corrupt))
+
+        self.assertEqual(peers, {"AAPL": 7})
+        self.assertIn(corrupt, failure)
+
+    def test_a_peer_unreadable_after_the_orders_is_logged_not_raised(self):
+        """Past the orders there is nothing left to halt, so this degrades.
+
+        It degrades to the pre-peer arithmetic, which leans the safe way
+        for a close: the position stays on the book and no proceeds are
+        credited, for the next run to reconcile.
+        """
+        corrupt = self.corrupt_peer_book()
+        self.world.positions["AAPL"] = 50
+        bk = run.Book(
+            uninvested=Decimal("8000"),
+            positions=(run.Position("AAPL", 10, Decimal("100"), None, "2026-11-10T10:00:00"),),
+        )
+        action = decide.Action("AAPL", "close", 10, Decimal("100"), "test")
+
+        out = run._confirm_fills(
+            self.deps(), self.cfg(dry_run=False, peer_db_paths=(corrupt,), book="signal"), bk,
+            {}, [(action, "SELL")], {"AAPL": 10}, {"AAPL": 10},
+            "2026-11-12T10:00:00", TODAY,
+        )
+
+        self.assertLogged("could not read peer book")
+        self.assertEqual([p.symbol for p in out.positions], ["AAPL"])
 
 
 class TestNothingIsDefinedAfterTheMainGuard(unittest.TestCase):

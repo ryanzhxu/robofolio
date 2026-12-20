@@ -18,6 +18,10 @@
 #
 # ROBOFOLIO_* configuration and the IBEAM_* gateway secrets live in ~/.env,
 # outside this file and outside git, so `crontab -l` never shows a secret.
+# What distinguishes this arm from another sharing the box or account --
+# ROBOFOLIO_BOOK, ROBOFOLIO_DB_PATH, ROBOFOLIO_PEER_DB_PATHS,
+# ROBOFOLIO_DRY_RUN, ROBOFOLIO_HEALTHCHECK_URL and the sizing knobs --
+# lives in ~/.env.signal instead; see deploy/env.arm.example.
 
 # --- the strategy: 15:00 UTC = 10:00 ET, every day ---------------------
 #
@@ -30,7 +34,7 @@
 #
 #   deploy/install.sh ubuntu@<signal-box>
 #   deploy/install.sh ubuntu@<quant-box> robofolio-quant.cron
-0 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.run --once >> $HOME/robofolio/runner.log 2>&1
+0 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.signal && set +a && python3 -m runner.run --once >> $HOME/robofolio/runner.log 2>&1
 
 # --- the price and latency probes have been RETIRED --------------------
 #
@@ -65,7 +69,7 @@
 # week of these is what decides whether the buy-zone design's
 # infrastructure is worth building. Reads only; places no orders and never
 # touches the strategy database.
-45 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/buy_zone_probe.py >> $HOME/robofolio/buy_zone_probe.log 2>&1
+45 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.signal && set +a && python3 deploy/buy_zone_probe.py >> $HOME/robofolio/buy_zone_probe.log 2>&1
 
 # The one-shot that proved the round trip on 2026-11-18 has been removed.
 # It closed four positions through the maximum-hold exit: real sell
@@ -81,7 +85,7 @@
 # with the scheduled run needs a gap wider than the run takes.
 
 # --- the one email: 21:15 UTC = 16:15 ET, after the last probe ----------
-15 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
+15 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.signal && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
 # --- the one-shot order path test has been REMOVED -------------------
 # It bought one AAPL share at 10:30 ET to verify what the positions
 # endpoint actually returns. Removed before it ever ran, because the
@@ -115,5 +119,5 @@
 # sampling the latest pass: 8 of the first 34 passes failed and the last
 # pass of each day was clean, so a latest-pass report would have shown
 # "all ok" on both days.
-40 * * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.supervise --once >> $HOME/robofolio/supervise.log 2>&1
+40 * * * * cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.signal && set +a && python3 -m runner.supervise --once >> $HOME/robofolio/supervise.log 2>&1
 # <<< robofolio managed block <<<

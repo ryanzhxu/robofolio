@@ -21,7 +21,10 @@
 #
 # ROBOFOLIO_* configuration and the IBEAM_* gateway secrets live in
 # ~/.env, outside this file and outside git, so `crontab -l` never shows
-# a secret.
+# a secret. What distinguishes this arm from another sharing the box or
+# account -- ROBOFOLIO_BOOK, ROBOFOLIO_DB_PATH, ROBOFOLIO_PEER_DB_PATHS,
+# ROBOFOLIO_DRY_RUN, ROBOFOLIO_HEALTHCHECK_URL and the sizing knobs --
+# lives in ~/.env.quant instead; see deploy/env.arm.example.
 
 # --- why 10:20 ET and not 10:00 like the signal box --------------------
 #
@@ -42,12 +45,12 @@
 # and a 435-symbol pass measured about 6 minutes.
 
 # --- the quant strategy: 15:20 UTC = 10:20 ET, weekdays ----------------
-20 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.runquant --once >> $HOME/robofolio/runner.log 2>&1
+20 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 -m runner.runquant --once >> $HOME/robofolio/runner.log 2>&1
 
 # --- the digest: 21:25 UTC = 16:25 ET, after the session ---------------
 # Ten minutes after the signal box's digest, for the same reason the
 # runs are staggered: both read prices to value their books.
-25 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
+25 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
 
 # --- going live: reset the book first ----------------------------------
 #
@@ -61,7 +64,7 @@
 # the book in the same change that flips the flag:
 #
 #   ssh <quant-box> 'mv ~/robofolio/quant.db ~/robofolio/quant.db.dryrun'
-#   # then set ROBOFOLIO_DRY_RUN=false in ~/.env
+#   # then set ROBOFOLIO_DRY_RUN=false in ~/.env.quant
 #
 # The account was verified flat (zero positions, 2026-11-20), so an
 # empty book reconciles. Check it is still flat before flipping.
@@ -100,5 +103,5 @@
 # sampling the latest pass: 8 of the first 34 passes failed and the last
 # pass of each day was clean, so a latest-pass report would have shown
 # "all ok" on both days.
-40 * * * * cd $HOME/robofolio && set -a && . $HOME/.env && set +a && python3 -m runner.supervise --once >> $HOME/robofolio/supervise.log 2>&1
+40 * * * * cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 -m runner.supervise --once >> $HOME/robofolio/supervise.log 2>&1
 # <<< robofolio quant managed block <<<
