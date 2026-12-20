@@ -32,7 +32,7 @@ from unittest.mock import patch
 
 from runner import store
 from runner.broker import Fill, Trade
-from runner.config import Config
+from runner.config import Config, load_config
 
 _spec = importlib.util.spec_from_file_location(
     "rebuild_book", Path(__file__).resolve().parent.parent / "tools" / "rebuild_book.py"
@@ -311,6 +311,46 @@ class TestThisArmsShareOfTheAccount(unittest.TestCase):
         _share, overclaimed = rebuild_book.arm_positions({"ACN": 10}, {"ACN": 50})
 
         self.assertEqual(overclaimed, {"ACN": -40})
+
+
+class TestInvalidationFor(unittest.TestCase):
+    def test_the_quant_book_derives_its_stop_from_the_entry_price(self):
+        cfg = load_config({"ROBOFOLIO_BOOK": "quant", "ROBOFOLIO_QUANT_STOP": "0.15"})
+        self.assertEqual(
+            rebuild_book.invalidation_for("quant", "AMAT", Decimal("328.87"), cfg),
+            Decimal("328.87") * Decimal("0.85"),
+        )
+
+    def test_the_quant_book_never_calls_the_signals_service(self):
+        """The service fails on ~29% of names; a price-derived stop cannot."""
+        def explode(*_args, **_kwargs):
+            raise AssertionError("the signals service must not be called for quant")
+        cfg = load_config({"ROBOFOLIO_BOOK": "quant"})
+        rebuild_book.invalidation_for(
+            "quant", "AMAT", Decimal("328.87"), cfg, fetcher=explode
+        )
+
+    def test_the_signal_book_still_fetches_from_the_service(self):
+        cfg = load_config({"ROBOFOLIO_BOOK": "signal"})
+        level = rebuild_book.invalidation_for(
+            "signal", "AAPL", Decimal("100"), cfg,
+            fetcher=lambda base, symbol: Decimal("82.50"),
+        )
+        self.assertEqual(level, Decimal("82.50"))
+
+    def test_the_empty_book_name_still_fetches_from_the_service(self):
+        """A pre-arm-scoped box has `book == ""`, not `"signal"`."""
+        cfg = load_config({})
+        level = rebuild_book.invalidation_for(
+            "", "AAPL", Decimal("100"), cfg,
+            fetcher=lambda base, symbol: Decimal("82.50"),
+        )
+        self.assertEqual(level, Decimal("82.50"))
+
+    def test_an_unknown_book_refuses_rather_than_guessing(self):
+        cfg = load_config({"ROBOFOLIO_BOOK": "experiment"})
+        with self.assertRaises(ValueError):
+            rebuild_book.invalidation_for("experiment", "AAPL", Decimal("100"), cfg)
 
 
 class TestMainWiring(unittest.TestCase):

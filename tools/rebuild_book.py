@@ -178,6 +178,35 @@ def fetch_invalidation(base: str, symbol: str) -> Decimal | None:
     return None
 
 
+def invalidation_for(
+    book: str, symbol: str, entry_price: Decimal, cfg, *, fetcher=fetch_invalidation
+) -> Decimal | None:
+    """The stop level for a rebuilt position, by the rule its own book uses.
+
+    `quant`'s stop is a pure function of the entry price -- `runner/quant.py`
+    computes the live value the same way -- so it is derived here rather
+    than routed through the signals service, which fails on ~29% of names
+    and would hand back foreign stops on some positions and none on others.
+    `signal`, and the empty book name a box predating per-arm books still
+    carries, have no such rule: their invalidation is a property of the
+    decision, not the entry price, so they still go through `fetcher`'s
+    retry.
+
+    `book` is a parameter rather than read off `cfg` so a caller can name a
+    book without constructing a matching `Config`. Any name this function
+    does not recognize raises instead of falling through to either rule --
+    including `trend`, whose exit is the 200-day band rather than a
+    per-position stop and does not exist yet. A wrong stop on an unattended
+    book is silent until it fires or fails to fire, so the unknown case must
+    refuse, not guess.
+    """
+    if book == "quant":
+        return entry_price * (1 - cfg.quant_stop)
+    if book in ("signal", ""):
+        return fetcher(cfg.signals_base, symbol)
+    raise ValueError(f"no stop rule for book {book!r}")
+
+
 def parse_ref(ref: str, book: str) -> tuple[str, str, str] | None:
     """(day, symbol, side) from a client order ref, or None if unparseable.
 
@@ -355,7 +384,7 @@ def main() -> int:
         if price is None:
             print(f"  {symbol}: held but no BUY execution found; cannot price it", file=sys.stderr)
             return 1
-        invalidation = fetch_invalidation(cfg.signals_base, symbol)
+        invalidation = invalidation_for(cfg.book, symbol, price, cfg)
         if invalidation is None:
             print(f"  {symbol}: invalidation unavailable; this position will have no stop")
         rows.append((symbol, quantity, str(price), None if invalidation is None else str(invalidation), opened))
