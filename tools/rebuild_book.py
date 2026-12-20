@@ -97,6 +97,13 @@ def resolve_unknown_sell(symbol: str, held_before: dict[str, int], account: dict
     holding has caught up and is the one place left to settle it: whatever
     `held_before` no longer accounts for is what actually sold, whether
     that is all of it, none of it, or something in between.
+
+    **`account` must already be this arm's share, not the whole account.**
+    Two arms holding the same symbol is routine, not an edge case (both
+    rank the same universe over the same broker account), so the caller
+    has to subtract every peer's holding first -- `arm_positions`'s first
+    return value -- or a peer's shares of this symbol are read as part of
+    what this arm sold.
     """
     return held_before.get(symbol, 0) - account.get(symbol, 0)
 
@@ -110,12 +117,18 @@ def store_executions(
     recent enough that this book logged it when each order was placed.
 
     Same dict shape as `broker.fills_by_ref`, so `arm_executions`,
-    `replay_cash` and `entry_prices` consume it unchanged. Unlike the
-    broker's trade list, a BUY's quantity here is never ambiguous -- an
-    unconfirmed open is recorded at the submitted quantity, never zero --
-    so only a SELL of quantity 0 or NULL goes through `resolve_unknown_sell`.
-    A side whose resolved or recorded quantity is still falsy, or whose
-    price is missing, cannot be replayed and is dropped.
+    `replay_cash` and `entry_prices` consume it unchanged. A SELL of
+    quantity 0 or NULL goes through `resolve_unknown_sell` -- see that
+    function for what `account` must already have had subtracted from it.
+    A BUY recorded at quantity 0 or NULL is dropped rather than resolved:
+    an *unconfirmed* open is always recorded at the submitted quantity in
+    `run.py`, never 0, but `_confirmed_quantity` also has a branch where
+    the broker itself confirms an execution of 0 shares, and nothing
+    resolves a BUY's unknown fill the way a SELL resolves against current
+    holdings. Never observed against the live book, but not provably
+    impossible, so it is handled the same as any other unreplayable row:
+    dropped, which leaves the position unpriced and `main` refuses rather
+    than guessing.
     """
     rows = conn.execute(
         "select symbol, side, ref, fill_price, fill_source, quantity, commission from fills"
@@ -277,32 +290,13 @@ def main() -> int:
     # unknown-quantity SELL has to be differenced against.
     before = {s: q for s, q in conn.execute("select symbol,quantity from positions")}
 
-    broker_fills = broker.fills_by_ref(trades)
-    if broker_fills:
-        print("  source : broker trade list")
-        executions = arm_executions(
-            broker_fills, {t.order_ref: t.symbol for t in trades if t.order_ref}, cfg.book,
-        )
-    else:
-        # The broker's trade list only covers a trailing window; once it
-        # closes on the session under recovery, the broker has nothing to
-        # say about it. This book's own `fills` table still does.
-        local_fills, fallbacks = store_executions(conn, before, account)
-        symbols = {ref: symbol for ref, symbol in conn.execute("select ref, symbol from fills")}
-        executions = arm_executions(local_fills, symbols, cfg.book)
-        print(f"  source : local fills table ({fallbacks} limit_fallback)")
-
-    if not executions:
-        print(
-            "neither the broker nor the local fills table reports any executions; "
-            "refusing to rebuild from nothing",
-            file=sys.stderr,
-        )
-        return 1
-
     # A peer book that has never been written contributes nothing; one
     # that exists and cannot be read is a sum this tool cannot verify, and
-    # it must not rebuild against a guess.
+    # it must not rebuild against a guess. Computed before the fallback
+    # below needs it: two arms holding the same symbol is routine, not an
+    # edge case, so resolving a local SELL's unknown quantity against the
+    # raw account would read a peer's shares of that symbol as part of
+    # what this arm sold.
     try:
         peers = store.peer_positions(cfg.peer_db_paths)
     except sqlite3.Error as exc:
@@ -313,6 +307,29 @@ def main() -> int:
         print(
             f"the peer books claim more than the account holds: {overclaimed}; "
             "fix the peer book before rebuilding this one",
+            file=sys.stderr,
+        )
+        return 1
+
+    broker_fills = broker.fills_by_ref(trades)
+    if broker_fills:
+        print("  source : broker trade list")
+        executions = arm_executions(
+            broker_fills, {t.order_ref: t.symbol for t in trades if t.order_ref}, cfg.book,
+        )
+    else:
+        # The broker's trade list only covers a trailing window; once it
+        # closes on the session under recovery, the broker has nothing to
+        # say about it. This book's own `fills` table still does.
+        local_fills, fallbacks = store_executions(conn, before, positions)
+        symbols = {ref: symbol for ref, symbol in conn.execute("select ref, symbol from fills")}
+        executions = arm_executions(local_fills, symbols, cfg.book)
+        print(f"  source : local fills table ({fallbacks} limit_fallback)")
+
+    if not executions:
+        print(
+            "neither the broker nor the local fills table reports any executions; "
+            "refusing to rebuild from nothing",
             file=sys.stderr,
         )
         return 1

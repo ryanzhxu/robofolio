@@ -196,6 +196,35 @@ class TestResolveUnknownSell(unittest.TestCase):
             rebuild_book.resolve_unknown_sell("PNR", {"PNR": 71}, {"PNR": 20}), 51
         )
 
+    def test_a_peers_shares_must_be_subtracted_before_resolving(self):
+        """Two arms holding the same symbol is routine, not an edge case.
+        quant held SWKS 63 and sold all of it; a peer still holds 10, so
+        the account now reports 10 -- which `arm_positions` strips out
+        before this ever sees it."""
+        account = {"SWKS": 10}
+        peers = {"SWKS": 10}
+        this_arms_share, _overclaimed = rebuild_book.arm_positions(account, peers)
+
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, this_arms_share), 63
+        )
+        # Differencing against the raw account instead under-resolves it
+        # by the peer's holding -- the bug this test pins shut.
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, account), 53
+        )
+
+    def test_with_no_peers_the_arms_share_is_the_whole_account(self):
+        """`peer_positions(())` is `{}`, so a single-arm box must resolve
+        exactly as it did before peers were subtracted at all."""
+        account = {"SWKS": 10}
+        this_arms_share, _overclaimed = rebuild_book.arm_positions(account, {})
+
+        self.assertEqual(
+            rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, this_arms_share),
+            rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, account),
+        )
+
 
 class TestStoreExecutions(unittest.TestCase):
     def conn_with_fills(self, rows: list[tuple]) -> sqlite3.Connection:
@@ -227,6 +256,18 @@ class TestStoreExecutions(unittest.TestCase):
         )
         self.assertEqual(fallbacks, 1)
         self.assertEqual(len(execs), 1)
+
+    def test_a_confirmed_zero_quantity_buy_is_dropped(self):
+        """Unlike a SELL, a BUY has no `resolve_unknown_sell` to resolve it
+        against -- `_confirmed_quantity`'s `settled = max(0, min(...))`
+        branch can in principle confirm a broker execution of 0 shares,
+        never observed on the live book, and it must still be dropped
+        rather than replayed as a free fill. `entry_prices` then finds no
+        price for the symbol and `main` refuses instead of guessing."""
+        execs, _ = rebuild_book.store_executions(
+            self.conn_with_fills([("MSFT", "BUY", 0, "410.00", "broker")]), {}, {},
+        )
+        self.assertEqual(execs, {})
 
     def test_no_broker_trades_and_no_local_fills_still_refuses(self):
         """Both sources empty must exit non-zero, as today."""
