@@ -289,6 +289,15 @@ class TestResolveUnknownSell(unittest.TestCase):
             rebuild_book.resolve_unknown_sell("SWKS", {"SWKS": 63}, account), 53
         )
 
+    def test_a_symbol_rebought_in_the_same_session_is_unresolvable(self):
+        """Sold and re-bought in one rollover -- routine on a book that
+        re-ranks the same universe every 10 days. The book held 50, the
+        sell recorded an unknown quantity, the re-buy leaves this arm
+        holding 60. A negative is not "all of it, none of it, or
+        something in between", and `replay_cash` would read it as a sale
+        that *charged* the book, so it is refused rather than returned."""
+        self.assertIsNone(rebuild_book.resolve_unknown_sell("ACN", {"ACN": 50}, {"ACN": 60}))
+
     def test_with_no_peers_the_arms_share_is_the_whole_account(self):
         """`peer_positions(())` is `{}`, so a single-arm box must resolve
         exactly as it did before peers were subtracted at all."""
@@ -366,6 +375,17 @@ class TestStoreExecutions(unittest.TestCase):
         )
         self.assertEqual(list(local.executions), ["2026-12-19-ACN-BUY-0"])
         self.assertEqual(local.simulated, 1)
+
+    def test_an_unresolvable_sell_is_dropped_and_named(self):
+        """Dropped rather than replayed as a negative notional, and named
+        rather than dropped in silence: it leaves the replayed cash
+        understated by the sale's proceeds."""
+        local = rebuild_book.store_executions(
+            self.conn_with_fills([("ACN", "SELL", 0, "101.10", "broker")]),
+            {"ACN": 50}, {"ACN": 60},
+        )
+        self.assertEqual(local.executions, {})
+        self.assertEqual(local.unresolvable_sells, ("ACN",))
 
 
 class TestThisArmsShareOfTheAccount(unittest.TestCase):

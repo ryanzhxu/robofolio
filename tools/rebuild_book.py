@@ -96,8 +96,9 @@ def replay_cash(allocation: Decimal, executions: dict) -> tuple[Decimal, int, in
 
 def resolve_unknown_sell(
     symbol: str, held_before: dict[str, int], arm_share: dict[str, int]
-) -> int:
-    """How many shares a SELL of unknown quantity actually filled.
+) -> int | None:
+    """How many shares a SELL of unknown quantity actually filled, or None
+    when the difference cannot answer that.
 
     `run.py`'s `_confirmed_quantity` writes a SELL's quantity as 0 whenever
     the positions snapshot had not yet caught up with the order at
@@ -108,6 +109,15 @@ def resolve_unknown_sell(
     `held_before` no longer accounts for is what actually sold, whether
     that is all of it, none of it, or something in between.
 
+    A symbol sold and re-bought in the same session breaks that: this arm
+    now holds *more* than the book did, the difference is negative, and a
+    negative is none of those three. Refused rather than returned, the way
+    `arm_positions` refuses a negative remainder -- `replay_cash` would
+    otherwise read it as a sale that *charged* the book for its own
+    proceeds. The sale's notional is then missing from the replay, which
+    leaves cash understated; the caller names the symbol so a human reading
+    the dry run can see which one.
+
     **`arm_share` must already be this arm's share, not the whole
     account.** Two arms holding the same symbol is routine, not an edge
     case (both rank the same universe over the same broker account), so the
@@ -115,7 +125,8 @@ def resolve_unknown_sell(
     `arm_positions`'s first return value -- or a peer's shares of this
     symbol are read as part of what this arm sold.
     """
-    return held_before.get(symbol, 0) - arm_share.get(symbol, 0)
+    quantity = held_before.get(symbol, 0) - arm_share.get(symbol, 0)
+    return None if quantity < 0 else quantity
 
 
 @dataclass(frozen=True)
@@ -131,6 +142,7 @@ class LocalFills:
     fallback_refs: frozenset[str]  # priced at the limit, not at a fill
     simulated: int                 # dry-run rows, excluded from the replay
     no_ref: int                    # unkeyable, so unreplayable
+    unresolvable_sells: tuple[str, ...]
 
 
 def store_executions(
@@ -170,6 +182,7 @@ def store_executions(
     ).fetchall()
     executions: dict[str, broker.Fill] = {}
     fallback_refs: set[str] = set()
+    unresolvable: list[str] = []
     simulated = 0
     no_ref = 0
     for symbol, side, ref, fill_price, fill_source, quantity, commission in rows:
@@ -186,6 +199,9 @@ def store_executions(
             fallback_refs.add(ref)
         if side == "SELL" and not quantity:
             quantity = resolve_unknown_sell(symbol, held_before, arm_share)
+            if quantity is None:
+                unresolvable.append(symbol)
+                continue
         if not quantity or fill_price is None:
             continue
         executions[ref] = broker.Fill(
@@ -198,6 +214,7 @@ def store_executions(
         fallback_refs=frozenset(fallback_refs),
         simulated=simulated,
         no_ref=no_ref,
+        unresolvable_sells=tuple(unresolvable),
     )
 
 
@@ -433,6 +450,10 @@ def main() -> int:
     if local is not None:
         print(f"    {len(local.fallback_refs)} priced at the limit, {local.simulated} simulated "
               f"(excluded), {local.no_ref} with no ref (excluded)")
+        if local.unresolvable_sells:
+            print("    unknown-quantity sell(s) of a symbol this arm now holds more of than "
+                  "the book did, so what filled cannot be derived and the proceeds are "
+                  f"missing from the replay: {', '.join(local.unresolvable_sells)}")
 
     if not executions:
         if reported:
