@@ -151,9 +151,13 @@ class RunOutcome:
     detail: str
 
 
-def order_ref(run_date: datetime.date, symbol: str, side: str) -> str:
-    """The client-side order id. Stable for a (date, symbol, side), so a
-    re-run on the same day cannot place the same order twice."""
+def order_ref(run_date: datetime.date, symbol: str, side: str, book: str) -> str:
+    """The client-side order id. Stable for a (date, symbol, side, book), so a
+    re-run on the same day cannot place the same order twice. When the book is
+    named, it is included to allow multiple arms to trade the same symbol on the
+    same day without collision."""
+    if book:
+        return f"{run_date.isoformat()}-{book}-{symbol}-{side}"
     return f"{run_date.isoformat()}-{symbol}-{side}"
 
 
@@ -721,7 +725,7 @@ def _place_actions(
             break
 
         side = "BUY" if action.kind == "open" else "SELL"
-        ref = order_ref(today, action.symbol, side)
+        ref = order_ref(today, action.symbol, side, cfg.book)
 
         if cfg.dry_run:
             _record_fill(
@@ -768,7 +772,7 @@ def _place_actions(
 
     if submitted:
         bk = _confirm_fills(
-            deps, bk, stops, submitted, held_before, provisional, opened_at, today,
+            deps, cfg, bk, stops, submitted, held_before, provisional, opened_at, today,
             quotes,
         )
 
@@ -823,6 +827,7 @@ def _place_actions(
 
 def _confirm_fills(
     deps: Deps,
+    cfg: Config,
     bk: Book,
     stops: dict[str, Decimal | None],
     submitted: list[tuple[decide.Action, str]],
@@ -844,9 +849,9 @@ def _confirm_fills(
             "quantities instead. An empty read is not proof the account is flat -- "
             "verify the /portfolio positions response fields."
         )
-    executions = _await_executions(deps, [order_ref(today, a.symbol, side) for a, side in submitted])
+    executions = _await_executions(deps, [order_ref(today, a.symbol, side, cfg.book) for a, side in submitted])
     for action, side in submitted:
-        fill = executions.get(order_ref(today, action.symbol, side))
+        fill = executions.get(order_ref(today, action.symbol, side, cfg.book))
         quantity = _confirmed_quantity(
             deps, action, reported, held_before.get(action.symbol, 0),
             provisional[action.symbol], fill,
@@ -868,7 +873,7 @@ def _confirm_fills(
                 f"(limit was {action.limit_price}, commission {fill.commission})"
             )
         _record_fill(
-            deps, today, action, side, order_ref(today, action.symbol, side),
+            deps, today, action, side, order_ref(today, action.symbol, side, cfg.book),
             quotes.get(action.symbol), action.limit_price,
             "limit_fallback" if fill is None else "broker",
             quantity,
@@ -1055,7 +1060,7 @@ def _flatten(
         action = decide.Action(
             position.symbol, "close", position.quantity, price, "flattening after halt"
         )
-        ref = order_ref(today, position.symbol, "SELL")
+        ref = order_ref(today, position.symbol, "SELL", cfg.book)
 
         if not cfg.dry_run:
             try:

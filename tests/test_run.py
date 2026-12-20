@@ -13,6 +13,7 @@ import datetime
 import io
 import os
 import pathlib
+import re
 import tempfile
 import types
 import unittest
@@ -1070,18 +1071,44 @@ class TestLogging(RunTest):
 class TestOrderRef(RunTest):
     def test_order_ref_is_stable_for_the_same_day_symbol_and_side(self):
         self.assertEqual(
-            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
-            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY", ""),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY", ""),
         )
 
     def test_order_ref_distinguishes_date_symbol_and_side(self):
         refs = {
-            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY"),
-            run.order_ref(datetime.date(2026, 11, 13), "AAPL", "BUY"),
-            run.order_ref(datetime.date(2026, 11, 12), "MSFT", "BUY"),
-            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "SELL"),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "BUY", ""),
+            run.order_ref(datetime.date(2026, 11, 13), "AAPL", "BUY", ""),
+            run.order_ref(datetime.date(2026, 11, 12), "MSFT", "BUY", ""),
+            run.order_ref(datetime.date(2026, 11, 12), "AAPL", "SELL", ""),
         }
         self.assertEqual(len(refs), 4)
+
+    def test_order_ref_carries_the_arm_when_one_is_named(self):
+        ref = run.order_ref(datetime.date(2026, 12, 19), "AAPL", "BUY", "value")
+        self.assertEqual(ref, "2026-12-19-value-AAPL-BUY")
+
+    def test_order_ref_is_unchanged_when_no_arm_is_named(self):
+        ref = run.order_ref(datetime.date(2026, 12, 19), "AAPL", "BUY", "")
+        self.assertEqual(ref, "2026-12-19-AAPL-BUY")
+
+    def test_two_arms_buying_one_symbol_do_not_collide(self):
+        day, sym = datetime.date(2026, 12, 19), "AAPL"
+        self.assertNotEqual(
+            run.order_ref(day, sym, "BUY", "quant"),
+            run.order_ref(day, sym, "BUY", "value"),
+        )
+
+    def test_every_order_ref_call_in_run_py_passes_a_book(self):
+        """Structural, like test_supervise's. A missed call site makes the
+        placement ref and the lookup ref disagree inside one run, which
+        presents as a limit_fallback rather than as an error."""
+        source = pathlib.Path(run.__file__).read_text()
+        calls = re.findall(r"order_ref\(([^)]*)\)", source)
+        for call in calls:
+            if call.startswith("run_date"):   # the definition itself
+                continue
+            self.assertIn("book", call, f"order_ref call without a book: {call}")
 
     def test_order_ref_is_sent_with_the_order(self):
         self.candidate("AAPL", "buy_now", Decimal("100"))
@@ -1314,7 +1341,7 @@ class TestExecutionMetrics(RunTest):
     def test_a_broker_fill_is_recorded_as_such_with_the_real_price(self):
         self.candidate("AAPL", "buy_now", Decimal("100"))
         self.world.live_quotes["AAPL"] = Decimal("100")
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         self.world.executions = [self._execution(ref, "AAPL", "20", "99.00")]
 
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
@@ -1349,7 +1376,7 @@ class TestExecutionMetrics(RunTest):
                   invalidation=Decimal("95"))
         self.world.live_quotes["AAPL"] = Decimal("90")  # through the stop
         self.world.positions = {"AAPL": 10}
-        ref = run.order_ref(TODAY, "AAPL", "SELL")
+        ref = run.order_ref(TODAY, "AAPL", "SELL", "")
         self.world.executions = [
             self._execution(ref, "AAPL", "10", "90.00", side="SELL")
         ]
@@ -1409,7 +1436,7 @@ class TestBookRecordsActualFills(RunTest):
         self.world.assessments = {"AAPL": "buy_now"}
         self.world.prices = {"AAPL": Decimal("100")}
         self.world.live_positions_result = {"AAPL": 20}
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         # Filled a dollar better than the quote the limit was derived from.
         self.world.executions = [self._execution(ref, "AAPL", "20", "99.00")]
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
@@ -1422,7 +1449,7 @@ class TestBookRecordsActualFills(RunTest):
         self.world.assessments = {"AAPL": "buy_now"}
         self.world.prices = {"AAPL": Decimal("100")}
         self.world.live_positions_result = {"AAPL": 20}
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         self.world.executions = [self._execution(ref, "AAPL", "20", "100.00", "1.00")]
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
         cash = Decimal(store.get_state(self.conn, store.UNINVESTED_KEY))
@@ -1457,14 +1484,14 @@ class TestAwaitExecutions(RunTest):
 
     def test_an_execution_reported_immediately_costs_no_wait(self):
         slept = []
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         deps = self.deps(fills=lambda: [self._execution(ref)], sleep=slept.append)
         out = run._await_executions(deps, [ref])
         self.assertIn(ref, out)
         self.assertEqual(slept, [])
 
     def test_it_waits_and_retries_when_the_endpoint_lags(self):
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         calls = {"n": 0}
 
         def fills():
@@ -1478,7 +1505,7 @@ class TestAwaitExecutions(RunTest):
         self.assertEqual(len(slept), 2)
 
     def test_it_gives_up_after_the_budget_and_says_so(self):
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         slept = []
         out = run._await_executions(self.deps(fills=lambda: [], sleep=slept.append), [ref])
         self.assertEqual(out, {})
@@ -1488,8 +1515,8 @@ class TestAwaitExecutions(RunTest):
     def test_it_waits_for_every_ref_not_just_the_first(self):
         # A partial report must not end the wait, or the second order
         # silently records at its limit.
-        a = run.order_ref(TODAY, "AAPL", "BUY")
-        b = run.order_ref(TODAY, "MSFT", "BUY")
+        a = run.order_ref(TODAY, "AAPL", "BUY", "")
+        b = run.order_ref(TODAY, "MSFT", "BUY", "")
         calls = {"n": 0}
 
         def fills():
@@ -1518,14 +1545,14 @@ class TestAwaitExecutions(RunTest):
             raise OSError("connection reset")
 
         out = run._await_executions(
-            self.deps(fills=boom, sleep=lambda _: None), [run.order_ref(TODAY, "AAPL", "BUY")]
+            self.deps(fills=boom, sleep=lambda _: None), [run.order_ref(TODAY, "AAPL", "BUY", "")]
         )
         self.assertEqual(out, {})
 
     def test_the_wait_duration_is_logged_so_it_can_be_measured(self):
         # The right wait is not known; it is being measured in production,
         # and the log is the only place that measurement can come from.
-        ref = run.order_ref(TODAY, "AAPL", "BUY")
+        ref = run.order_ref(TODAY, "AAPL", "BUY", "")
         calls = {"n": 0}
 
         def fills():
