@@ -61,7 +61,7 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Callable
@@ -472,6 +472,30 @@ def _signal_health(screened: list[str], assessments: list[str]) -> str | None:
     return None
 
 
+def _peer_positions(paths: Iterable[str]) -> tuple[dict[str, int], str | None]:
+    """Every box-mate arm's holdings, summed, and the one book that failed.
+
+    Read one peer at a time, rather than handing the whole list to
+    `store.peer_positions` in one call, so a failure can name the path
+    that failed -- `sqlite3.Error`'s own message does not carry it, and
+    with several peers a human cannot otherwise tell which book is
+    corrupt.
+
+    The failure is returned rather than raised because the two callers owe
+    it different answers: `_preflight` halts on an unreadable peer, while
+    `_confirm_fills` is already past the orders and can only report it.
+    """
+    peers: dict[str, int] = {}
+    for path in paths:
+        try:
+            found = store.peer_positions([path])
+        except sqlite3.Error as exc:
+            return peers, f"could not read peer book at {path!r}: {exc!r}"
+        for symbol, quantity in found.items():
+            peers[symbol] = peers.get(symbol, 0) + quantity
+    return peers, None
+
+
 def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOutcome | None:
     """Live-mode account assertion and position reconciliation.
 
@@ -499,23 +523,9 @@ def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOu
     # all becomes a halt here rather than an exception escaping -- a
     # traceback out of preflight kills the run before the kill switch has
     # marked the book to market, which is strictly worse than halting.
-    # Read one peer at a time, rather than handing the whole list to
-    # `store.peer_positions` in one call, so a failure can name the one
-    # path that failed -- `sqlite3.Error`'s own message does not carry it,
-    # and with several peers a human cannot otherwise tell which is corrupt.
-    peers: dict[str, int] = {}
-    for path in cfg.peer_db_paths:
-        try:
-            peer_positions = store.peer_positions([path])
-        except sqlite3.Error as exc:
-            return _stop(
-                deps,
-                today,
-                "halted",
-                f"could not read peer book at {path!r}: {exc!r}",
-            )
-        for symbol, quantity in peer_positions.items():
-            peers[symbol] = peers.get(symbol, 0) + quantity
+    peers, unreadable = _peer_positions(cfg.peer_db_paths)
+    if unreadable is not None:
+        return _stop(deps, today, "halted", unreadable)
     believed = dict(own)
     for symbol, quantity in peers.items():
         believed[symbol] = believed.get(symbol, 0) + quantity
@@ -877,11 +887,28 @@ def _confirm_fills(
             "quantities instead. An empty read is not proof the account is flat -- "
             "verify the /portfolio positions response fields."
         )
+    # `reported` is the whole account, so a box-mate's shares of the same
+    # symbol sit inside it and the before-side has to match that scope.
+    # Differencing an account total against this arm's book alone reads a
+    # close of 10 beside a peer's 50 as -40, clamps it to "no fill", and
+    # leaves the book holding stock it has already sold -- after which both
+    # arms halt on the next reconciliation, which is the one thing one book
+    # per arm exists to prevent.
+    peers, unreadable = _peer_positions(cfg.peer_db_paths)
+    if unreadable is not None:
+        # The orders are already placed; there is nothing left to halt. The
+        # uncorrected difference is the pre-peer behaviour, which leans the
+        # safe way on a close -- the position stays and no proceeds are
+        # credited -- and the next run halts on reconciliation.
+        deps.log(f"{unreadable}; fills are attributed without it")
+    account_before = dict(held_before)
+    for symbol, quantity in peers.items():
+        account_before[symbol] = account_before.get(symbol, 0) + quantity
     executions = _await_executions(deps, [order_ref(today, a.symbol, side, cfg.book) for a, side in submitted])
     for action, side in submitted:
         fill = executions.get(order_ref(today, action.symbol, side, cfg.book))
         quantity = _confirmed_quantity(
-            deps, action, reported, held_before.get(action.symbol, 0),
+            deps, action, reported, account_before.get(action.symbol, 0),
             provisional[action.symbol], fill,
         )
         if fill is None:
@@ -982,6 +1009,12 @@ def _confirmed_quantity(
     fill: broker.Fill | None = None,
 ) -> int:
     """How many shares actually moved, per the broker where it can say.
+
+    `reported` and `held_before` are both **account-wide**: the broker
+    reports one quantity per symbol for the whole account, so the
+    before-side is this arm's book plus every box-mate arm's, and the
+    caller is responsible for summing them. Differencing an account total
+    against one arm's book attributes a box-mate's shares to this arm.
 
     Sources in order of authority:
 

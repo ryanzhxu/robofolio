@@ -173,8 +173,33 @@ class RunTest(unittest.TestCase):
         store.init_schema(self.conn)
         self.logs: list[str] = []
         self.world = World()
+        self._peer_tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._peer_tmpdir.cleanup)
 
     # -- fixtures ---------------------------------------------------------
+
+    def write_peer_book(self, positions: dict[str, int]) -> str:
+        """A box-mate arm's SQLite book, on disk so `store.peer_positions`
+        opens it read-only the way the production path does."""
+        fd, path = tempfile.mkstemp(dir=self._peer_tmpdir.name, suffix=".db")
+        os.close(fd)
+        conn = store.connect(path)
+        store.init_schema(conn)
+        conn.executemany(
+            "INSERT INTO positions (symbol, quantity, entry_price, "
+            "invalidation_level, opened_at) VALUES (?, ?, NULL, NULL, NULL)",
+            list(positions.items()),
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def corrupt_peer_book(self) -> str:
+        """A peer book that exists but cannot be read -- locked, corrupt or
+        mid-write. Distinct from an absent one, which contributes nothing."""
+        path = pathlib.Path(self._peer_tmpdir.name) / "corrupt.db"
+        path.write_bytes(b"this is not a database")
+        return str(path)
 
     def cfg(self, **overrides) -> config.Config:
         defaults = dict(
@@ -469,27 +494,6 @@ class TestUnreachableHeldSignal(RunTest):
 
 
 class TestLivePreflight(RunTest):
-    def setUp(self):
-        super().setUp()
-        self._peer_tmpdir = tempfile.TemporaryDirectory()
-        self.addCleanup(self._peer_tmpdir.cleanup)
-
-    def write_peer_book(self, positions: dict[str, int]) -> str:
-        """A box-mate arm's SQLite book, on disk so `store.peer_positions`
-        opens it read-only the way the production path does."""
-        fd, path = tempfile.mkstemp(dir=self._peer_tmpdir.name, suffix=".db")
-        os.close(fd)
-        conn = store.connect(path)
-        store.init_schema(conn)
-        conn.executemany(
-            "INSERT INTO positions (symbol, quantity, entry_price, "
-            "invalidation_level, opened_at) VALUES (?, ?, NULL, NULL, NULL)",
-            list(positions.items()),
-        )
-        conn.commit()
-        conn.close()
-        return path
-
     def test_wrong_account_halts_in_live_mode(self):
         self.world.accounts = ["DUR349510"]
 
@@ -592,12 +596,11 @@ class TestLivePreflight(RunTest):
         before the kill switch has marked the book."""
         self.hold("AAPL", 5, Decimal("100"), uninvested=Decimal("9000"))
         good = self.write_peer_book({"AAPL": 7})
-        corrupt = pathlib.Path(self._peer_tmpdir.name) / "corrupt.db"
-        corrupt.write_bytes(b"this is not a database")
+        corrupt = self.corrupt_peer_book()
 
         out = run.execute(
             self.deps(place_order=exploding),
-            self.cfg(dry_run=False, peer_db_paths=(good, str(corrupt))),
+            self.cfg(dry_run=False, peer_db_paths=(good, corrupt)),
             TODAY,
         )
 
@@ -606,7 +609,7 @@ class TestLivePreflight(RunTest):
         # Names the one peer that actually failed, not every configured
         # peer -- with several peers, naming all of them leaves a human
         # unable to tell which book is corrupt.
-        self.assertIn(str(corrupt), out.detail)
+        self.assertIn(corrupt, out.detail)
         self.assertNotIn(good, out.detail)
 
     def test_reconciliation_still_does_not_trip_the_sticky_halt(self):
@@ -1751,6 +1754,90 @@ class TestNeverConcludeZeroFillOnAnOpen(RunTest):
         run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
         self.assertIn("AAPL", self.held_symbols_in_db())
         self.assertLess(self.uninvested_in_db(), Decimal("10000"))
+
+
+class TestTwoArmsShareOneAccount(RunTest):
+    """A box-mate's shares must not be differenced against this arm's book.
+
+    `deps.live_positions` reports one quantity per symbol for the whole
+    account. A close of this arm's 10 while a peer holds 50 of the same
+    name differences to -40, clamps to "no fill", and the book keeps a
+    position it has already sold. The next run then computes 10 + 50
+    against a broker 60-10=50 and *both* arms halt on reconciliation --
+    the exact outcome one book per arm exists to prevent.
+
+    The lag that exposes it is measured, not hypothetical: on 2026-11-17
+    the executions endpoint reported nothing inside the ~8s budget, which
+    is why `_await_executions` exists at all. With no execution the
+    positions snapshot is the only authority left, and that snapshot is
+    account-wide.
+    """
+
+    def test_a_close_is_differenced_against_the_account_not_this_arm_alone(self):
+        # 60 held before across both arms, 50 after: this arm's 10 sold.
+        action = decide.Action("AAPL", "close", 10, Decimal("100"), "test")
+        out = run._confirmed_quantity(self.deps(), action, {"AAPL": 50}, 60, 0, None)
+        self.assertEqual(out, 10)
+
+    def test_a_lagged_close_beside_a_larger_peer_holding_leaves_the_book(self):
+        peer = self.write_peer_book({"AAPL": 50})
+        self.hold("AAPL", 10, Decimal("100"), uninvested=Decimal("8000"),
+                  invalidation=Decimal("95"))
+        self.world.positions["AAPL"] = 60       # the account: both arms
+        self.world.live_quotes["AAPL"] = Decimal("90")   # through the stop
+        self.world.screen.append("AAPL")
+        # The executions endpoint lags past the poll budget, so the
+        # account-wide snapshot is the only authority left.
+        self.world.executions = []
+        self.world.order_hook = lambda: self.world.positions.update({"AAPL": 50})
+
+        run.execute(self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,)), TODAY)
+
+        self.assertNotIn("AAPL", self.held_symbols_in_db())
+
+    def test_an_open_beside_a_peer_holding_records_only_this_arms_shares(self):
+        peer = self.write_peer_book({"AAPL": 50})
+        self.world.positions["AAPL"] = 50
+        self.candidate("AAPL", "buy_now", Decimal("100"))
+        self.world.live_quotes["AAPL"] = Decimal("100")
+        self.world.order_hook = lambda: self.world.positions.update({"AAPL": 70})
+
+        run.execute(self.deps(), self.cfg(dry_run=False, peer_db_paths=(peer,)), TODAY)
+
+        self.assertEqual(self.position_quantity_in_db("AAPL"), 20)  # 2000 // 100
+
+    def test_an_unreadable_peer_is_named_rather_than_raised(self):
+        good = self.write_peer_book({"AAPL": 7})
+        corrupt = self.corrupt_peer_book()
+
+        peers, failure = run._peer_positions((good, corrupt))
+
+        self.assertEqual(peers, {"AAPL": 7})
+        self.assertIn(corrupt, failure)
+
+    def test_a_peer_unreadable_after_the_orders_is_logged_not_raised(self):
+        """Past the orders there is nothing left to halt, so this degrades.
+
+        It degrades to the pre-peer arithmetic, which leans the safe way
+        for a close: the position stays on the book and no proceeds are
+        credited, for the next run to reconcile.
+        """
+        corrupt = self.corrupt_peer_book()
+        self.world.positions["AAPL"] = 50
+        bk = run.Book(
+            uninvested=Decimal("8000"),
+            positions=(run.Position("AAPL", 10, Decimal("100"), None, "2026-11-10T10:00:00"),),
+        )
+        action = decide.Action("AAPL", "close", 10, Decimal("100"), "test")
+
+        out = run._confirm_fills(
+            self.deps(), self.cfg(dry_run=False, peer_db_paths=(corrupt,)), bk,
+            {}, [(action, "SELL")], {"AAPL": 10}, {"AAPL": 10},
+            "2026-11-12T10:00:00", TODAY,
+        )
+
+        self.assertLogged("could not read peer book")
+        self.assertEqual([p.symbol for p in out.positions], ["AAPL"])
 
 
 class TestNothingIsDefinedAfterTheMainGuard(unittest.TestCase):
