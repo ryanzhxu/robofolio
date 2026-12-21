@@ -184,6 +184,15 @@ class TestPortfolioSection(unittest.TestCase):
     def test_a_zero_high_water_does_not_divide_by_it(self):
         self.assertIn("unavailable", '\n'.join(self.section(high_water=Decimal("0"))))
 
+    def test_the_equity_row_states_its_own_basis(self):
+        # The scoreboard above this block states its percentage is
+        # against allocation; this one is against high-water, and that
+        # has to be said too, or the two read as the same number when
+        # they diverge -- which they do every normal trading day, with
+        # the arrows sometimes pointing opposite ways.
+        out = '\n'.join(self.section())
+        self.assertIn("high-water", out)
+
 
 class TestPositionsSection(unittest.TestCase):
     def row(self, **kw):
@@ -888,6 +897,76 @@ class TestCollectArms(unittest.TestCase):
 
         self.assertTrue(arms[1]["unreachable"])
 
+    def test_valid_json_that_is_not_an_object_is_unreachable_too(self):
+        # `json.loads` succeeding is not the same claim as "this is a
+        # dict with the fields the rest of the file assumes" -- `null`,
+        # a list, and a bare string are all valid JSON documents.
+        for payload in ("null", "[1, 2]", '"hello"'):
+            def runner(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+
+            arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+            self.assertTrue(arms[1].get("unreachable"), f"payload={payload!r}")
+
+    def test_an_unparseable_marked_on_degrades_the_whole_row(self):
+        peer = json.dumps({
+            "book": "quant", "allocation": "110000", "equity": "98765.43",
+            "marked_on": "not-a-date",
+        })
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_an_unparseable_equity_degrades_the_whole_row(self):
+        peer = json.dumps({
+            "book": "quant", "allocation": "110000", "equity": "N/A",
+            "marked_on": "2026-12-21",
+        })
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_an_unparseable_allocation_degrades_the_whole_row(self):
+        peer = json.dumps({
+            "book": "quant", "allocation": "lots", "equity": "98765.43",
+            "marked_on": "2026-12-21",
+        })
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_malformed_peer_does_not_break_rendering_downstream(self):
+        # The actual failure this pins down: `collect_arms` not raising
+        # is not the same as the mail sending -- scoreboard_section and
+        # arms_alarm both read `equity`/`marked_on` straight through,
+        # and a peer that got past collect_arms unvalidated took the
+        # whole digest down with it (InvalidOperation / ValueError).
+        peer = json.dumps({"book": "quant", "equity": "N/A"})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        try:
+            daily_digest.scoreboard_section(arms, today="2026-12-21")
+            daily_digest.arms_alarm(arms, today="2026-12-21")
+        except Exception as exc:  # pragma: no cover - the failure this pins down
+            self.fail(f"downstream rendering raised {exc!r} instead of degrading")
+
     def test_ssh_is_given_a_timeout(self):
         """A hung ssh must become an unreachable arm, not a digest that
         never sends."""
@@ -934,6 +1013,17 @@ class TestScoreboardSection(unittest.TestCase):
         rows = daily_digest.scoreboard_section([stale_arm], today="2026-12-21")
         self.assertTrue(any("2026-12-19" in r for r in rows))
 
+    def test_the_mark_date_shows_even_when_it_matches_today(self):
+        # The run that writes this mark finishes hours before the digest
+        # sends, so even a same-day mark is already stale against the
+        # EQUITY row's live figure below it. Hiding this context exactly
+        # on the days `marked_on == today` is what let the two numbers
+        # read as the same thing on every normal trading day.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(marked_on="2026-12-21")], today="2026-12-21"
+        )
+        self.assertTrue(any("2026-12-21" in r for r in rows))
+
     def test_a_never_marked_arm_says_so_rather_than_a_null(self):
         never = self.arm(equity=None, marked_on=None)
         rows = daily_digest.scoreboard_section([never], today="2026-12-21")
@@ -962,6 +1052,21 @@ class TestScoreboardSection(unittest.TestCase):
             self.arm(book="swingx", equity="102345.67", allocation="100000"),
         ]
         rows = daily_digest.scoreboard_section(four_big_arms, today="2026-12-21")
+        out = "\n".join(rows)
+
+        # Every row is deliberately sliced to `WIDTH` as a last-resort
+        # defence, which makes "no row exceeds WIDTH" true by
+        # construction and unable to catch the real failure mode: that
+        # same slice silently cutting a percentage's trailing digit or
+        # its "%" sign off a row that was already too long. So the
+        # content itself -- the equity figure and the full percentage,
+        # not just the row's bare existence -- has to survive intact.
+        for arm in four_big_arms:
+            equity = Decimal(arm["equity"])
+            pct = (equity / Decimal(arm["allocation"]) - 1) * 100
+            self.assertIn(f"{equity:,.2f}", out, f"{arm['book']}: equity truncated")
+            self.assertIn(f"{abs(pct):.2f}%", out, f"{arm['book']}: percentage truncated")
+
         self.assertEqual([r for r in rows if len(r) > daily_digest.WIDTH], [])
 
 

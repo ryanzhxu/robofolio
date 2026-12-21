@@ -56,7 +56,7 @@ import sys
 import textwrap
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -373,10 +373,14 @@ def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
                 f"{_since_allocation(arm)}%"
             )[:WIDTH])
             marked_on = arm.get("marked_on")
-            if marked_on and marked_on != today:
-                # Figures from a day other than today -- a market holiday
-                # most often -- must say so rather than pass as current.
-                out.append(f"    as of {marked_on}"[:WIDTH])
+            if marked_on:
+                # Unconditional, not just when the date differs from
+                # `today`. The run that writes this mark finishes hours
+                # before the digest sends, so even a same-day mark is
+                # already stale against the live EQUITY figure printed
+                # below -- hiding this line exactly on the days that gap
+                # exists is what let the two numbers look like one.
+                out.append(f"    mark {marked_on}"[:WIDTH])
         if arm.get("halted"):
             out.append("    HALTED"[:WIDTH])
     return out
@@ -395,6 +399,12 @@ def portfolio_section(
 
     return [
         f"  EQUITY  {_fmt(equity)}".ljust(WIDTH - 8) + arrow_pct(change) + "%",
+        # The scoreboard above states its own percentage is against
+        # allocation; this one is against high-water, and the two
+        # diverge every normal trading day (the scoreboard's mark is
+        # written hours before this live figure). Naming the base here
+        # is what keeps a reader from reading the two numbers as one.
+        "  live, vs high-water mark",
         RULE_HEAVY,
         row("cash", _fmt(cash)),
         row("stock", _fmt(stock)),
@@ -937,10 +947,47 @@ def collect_arms(
             )
             if result.returncode != 0:
                 raise RuntimeError(result.stderr or "ssh exited nonzero")
-            arms.append(json.loads(result.stdout))
+            parsed = json.loads(result.stdout)
+            if not _plausible_arm(parsed):
+                raise ValueError("arm-summary output is not a usable arm")
+            arms.append(parsed)
         except Exception:
             arms.append({"book": arm_name or host, "unreachable": True})
     return arms
+
+
+def _plausible_arm(parsed) -> bool:
+    """True if `parsed` is shaped enough for the rest of this file to
+    render without raising.
+
+    `collect_arms` is the one place untrusted remote JSON enters this
+    file -- `json.loads` succeeding only proves `parsed` is *some* valid
+    JSON value, not that it is a dict, and nothing downstream (`arms_alarm`
+    parsing `marked_on` as a date, `scoreboard_section` parsing `equity`
+    and `allocation` as a `Decimal`) guards against the fields it reads
+    being present but wrong. A single bad field from one peer used to be
+    able to raise three functions later and take the whole mail down
+    with it, which was never that peer's box to do. So every field those
+    functions actually read is checked once, here, and a failure
+    degrades just this one row to unreachable -- the same shape a dead
+    ssh already produces.
+    """
+    if not isinstance(parsed, dict):
+        return False
+    marked_on = parsed.get("marked_on")
+    if marked_on is not None:
+        try:
+            date.fromisoformat(marked_on)
+        except (TypeError, ValueError):
+            return False
+    for key in ("equity", "allocation"):
+        value = parsed.get(key)
+        if value is not None:
+            try:
+                Decimal(value)
+            except (TypeError, InvalidOperation):
+                return False
+    return True
 
 
 def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
