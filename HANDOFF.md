@@ -1162,6 +1162,20 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
    file, which is outside git, so nothing in this repo sets them and
    nothing in CI can tell you they are missing.
 
+   **Done 2026-12-21.** All four are wired and both channels verified by
+   calling them the way the code calls them. The digest now renders
+   `ARMS (2)` with no `PEERS UNSET`. The checklist stays below because it
+   is the rebuild procedure if a box is ever replaced.
+
+   **Step 0, which an earlier version of this item omitted entirely:**
+   neither box had an SSH keypair, and neither had the other in
+   `known_hosts`. They can reach each other on 22, but without the host
+   key pinned the collector's `ssh` fails verification and the peer row
+   reads "unreachable" with nothing explaining why. Run
+   `ssh-keyscan -H <other-host> >> ~/.ssh/known_hosts` on each box first,
+   and generate the keypair on the box that *initiates* the call: quant
+   initiates step 1, signal initiates step 2.
+
    **The checklist, in order:**
 
    1. On the **signal** box, pin a key to a `command=` equivalent to
@@ -1171,7 +1185,12 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
       the pinned one regardless, so the literal text the client sends
       does not matter.
    2. On the **quant** box, pin a key to a `command=` equivalent to
-      `grep 'digest for ' ~/robofolio/digest.log | tail -n 1`. The
+      `grep 'digest for ' ~/robofolio/digest.log | tail -n 5`. **Five,
+      not one.** `deadman.last_digest_date` keeps only the lines with
+      `sent=True`, so if the newest line happened to be a retry whose
+      send failed, `tail -n 1` would return nothing matching and the
+      dead-man would cry "no digest delivered" on a day the mail did
+      arrive. The extra lines cost nothing and remove that failure. The
       signal box's dead-man calls it as `ssh <quant-host> digest-marker`,
       same forced-command rule.
    3. On the **quant** box, set `ROBOFOLIO_PEER_ARMS=<signal-host>:signal`
@@ -1203,9 +1222,10 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
      the dead-man mails "no digest delivered today" — loud, correct, and
      pointing at the right machine.
 
-   Before trusting any of this: confirm a real email arrives with both
-   arms as rows, and verify the dead-man by actually suppressing a
-   digest. A configured channel is not proof, and this project has one
+   Still outstanding after the 2026-12-21 wiring: **confirm a real email
+   arrives** with both arms as rows (the render was verified, the
+   delivery was not), and **verify the dead-man by actually suppressing
+   a digest**. A configured channel is not proof, and this project has one
    alerting channel (healthchecks.io, item 2 above) that has never once
    delivered — the whole reason this dead-man exists is to not repeat
    that with the only remaining email.
