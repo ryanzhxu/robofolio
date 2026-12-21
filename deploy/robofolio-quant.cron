@@ -1,5 +1,7 @@
 # >>> robofolio quant managed block >>>
-# robofolio: the QUANT book's runner and digest.
+# robofolio: the QUANT book's runner, and the one digest the project
+# mails -- this box now collects the signal box's arm-summary over SSH
+# and renders both arms as rows (see deploy/daily_digest.py).
 #
 # Installed with:
 #   deploy/install.sh ubuntu@<quant-box> robofolio-quant.cron
@@ -23,8 +25,9 @@
 # ~/.env, outside this file and outside git, so `crontab -l` never shows
 # a secret. What distinguishes this arm from another sharing the box or
 # account -- ROBOFOLIO_BOOK, ROBOFOLIO_DB_PATH, ROBOFOLIO_PEER_DB_PATHS,
-# ROBOFOLIO_DRY_RUN, ROBOFOLIO_HEALTHCHECK_URL and the sizing knobs --
-# lives in ~/.env.quant instead; see deploy/env.arm.example.
+# ROBOFOLIO_DRY_RUN, ROBOFOLIO_HEALTHCHECK_URL, ROBOFOLIO_PEER_ARMS and
+# the sizing knobs -- lives in ~/.env.quant instead; see
+# deploy/env.arm.example.
 
 # --- why 10:20 ET and not 10:00 like the signal box --------------------
 #
@@ -47,9 +50,17 @@
 # --- the quant strategy: 15:20 UTC = 10:20 ET, weekdays ----------------
 20 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 -m runner.runquant --once >> $HOME/robofolio/runner.log 2>&1
 
-# --- the digest: 21:25 UTC = 16:25 ET, after the session ---------------
-# Ten minutes after the signal box's digest, for the same reason the
-# runs are staggered: both read prices to value their books.
+# --- the one email: 21:25 UTC = 16:25 ET, after the session ------------
+# Ten minutes after the signal box's runner finished valuing its own
+# book, for the same reason the runners are staggered: both read prices.
+#
+# This is now the only digest cron line in either crontab -- the signal
+# box stopped mailing (see deploy/robofolio.cron). ROBOFOLIO_PEER_ARMS in
+# ~/.env.quant names the signal box so this run's scoreboard includes it;
+# an unreachable or misconfigured peer degrades to a stale row rather
+# than failing the send. A dead quant box now costs the only email this
+# project sends -- deploy/robofolio.cron's dead-man exists to notice
+# that, on an independent channel, within 20 minutes.
 25 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
 
 # --- going live: reset the book first ----------------------------------
@@ -89,10 +100,11 @@
 # wrong instrument, a book that disagrees with the broker, a fill rate
 # degrading into limit fallbacks, drawdown approaching the kill switch.
 #
-# :40 stays clear of both runners (:00 and :20) and of the digests. It is
-# hourly rather than daily because IBKR secdef/search hit ordering is not
-# stable -- MCD resolved to a CME futures contract in one audit and to
-# NYSE McDonald's an hour later -- so a single daily pass would miss it.
+# :40 stays clear of both runners (:00 and :20), the digest, and the
+# signal box's dead-man. It is hourly rather than daily because IBKR
+# secdef/search hit ordering is not stable -- MCD resolved to a CME
+# futures contract in one audit and to NYSE McDonald's an hour later --
+# so a single daily pass would miss it.
 #
 # It reads only. It cannot place an order, write a book, set state or
 # clear a halt; tests/test_supervise.py asserts that by reading the

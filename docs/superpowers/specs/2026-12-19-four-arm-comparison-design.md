@@ -512,6 +512,21 @@ why they come before any building. Step 1 comes before them because it is
 already broken. Step 8 comes before step 9 because step 9 is what makes
 one box a single point of failure for the only email.
 
+**Amendment, 2026-12-21: steps 8 and 9 moved ahead of steps 6 and 7, not
+after them as written above.** `docs/superpowers/plans/2026-12-21-one-email-scoreboard.md`
+built the dead-man and the collected scoreboard against today's two arms
+(`signal`, `quant`) before either `trend` or `value` existed, and only
+then. The reason is structural, not a reprioritisation: `daily_digest.py`
+renders exactly one book per run (`gather` reads a single `cfg.db_path`,
+and its cron line sources exactly one `~/.env.<arm>`). Sequenced as
+written, a third arm landing before the scoreboard existed would have
+had to either get its own digest cron line — a fourth email, which the
+user explicitly rejected — or run with no email at all, trading
+unobserved until the scoreboard caught up. Building the scoreboard
+against the two arms that already exist removes that window entirely,
+and makes `trend` and `value` pure additions — new rows, not new mail
+paths — once they land.
+
 ## Left to the builder
 
 - `value`'s exact composite, and how point-in-time filing dates are

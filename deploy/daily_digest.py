@@ -48,19 +48,23 @@ same reason the trade list does: a digest that fails to send reports
 nothing at all, which is worse than a digest with a gap in it.
 """
 
+import json
 import os
 import sqlite3
+import subprocess
 import sys
 import textwrap
-from datetime import datetime, timezone
-from decimal import Decimal
+from collections.abc import Sequence
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from runner import broker, finnhub, notify, store  # noqa: E402
+from deploy import arm_summary  # noqa: E402
+from runner import broker, calendar, finnhub, notify, store  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 HOME = Path.home() / "robofolio"
@@ -205,6 +209,88 @@ def trade_count_suffix(count: int | None) -> str:
     return f"{count} trade" if count == 1 else f"{count} trades"
 
 
+def _missed_a_trading_day(marked_on: str, today: str) -> bool:
+    """True if a trading day fell strictly between `marked_on` and `today`.
+
+    This is the line between a holiday and a dead arm. `arm_summary`
+    already carries the last real mark forward through a market holiday,
+    naming the day it is from in `marked_on` -- so a gap that spans only
+    weekend/holiday days is expected and must not alarm, or every holiday
+    would train the reader to ignore the subject. A gap that spans a real
+    trading day means the arm should have marked again and did not.
+
+    Walked day by day rather than computed, because the gap this ever
+    sees is small -- at most a long weekend plus one holiday -- and a
+    calendar lookup per day is simpler to read than it would be to make
+    exact.
+
+    A mark dated today or later is returned on before any arithmetic
+    happens. Nothing can have been missed strictly between two days that
+    are not strictly apart, and the early return is also what keeps
+    `date.max` -- which a peer can legitimately report, since
+    `_plausible_arm` can only check that `marked_on` parses -- from
+    raising `OverflowError` on the `+ timedelta(days=1)` below.
+    """
+    day = date.fromisoformat(marked_on)
+    end = date.fromisoformat(today)
+    if day >= end:
+        return False
+    day += timedelta(days=1)
+    while day <= end:
+        if calendar.is_trading_day(day):
+            return True
+        day += timedelta(days=1)
+    return False
+
+
+def _needs_attention(arm: dict, today: str) -> bool:
+    """True if `arm`'s row is something other than an unremarkable day.
+
+    Three cases collapse into one: unreachable (the ssh failed), never
+    marked (no `marked_on` at all -- a book that has never once recorded
+    a figure), and marked but behind a trading day it should have caught
+    up to. All three are the same failure from the reader's point of
+    view -- "this row cannot be trusted at face value" -- so the subject
+    treats them alike even though the body explains which one it was.
+    """
+    if arm.get("unreachable"):
+        return True
+    marked_on = arm.get("marked_on")
+    if marked_on is None:
+        return True
+    return _missed_a_trading_day(marked_on, today)
+
+
+def arms_alarm(arms: Sequence[dict], today: str) -> str:
+    """The subject-line phrase for arms needing a look, or "" if none do.
+
+    The subject is the only part of this mail read every day -- a stale
+    or unreachable arm has to show there, not only in the scoreboard
+    below it, or an email that looks complete at a glance is exactly the
+    failure this task exists to avoid. A collector that was never told
+    about its peers is the same failure one step earlier: the arms it
+    omitted cannot be stale rows because they are not rows at all, so it
+    gets its own phrase rather than being folded into the count.
+    """
+    rows = [arm for arm in arms if not arm.get("peers_unconfigured")]
+    parts = []
+    if len(rows) != len(arms):
+        parts.append("PEERS UNSET")
+    stale = sum(1 for arm in rows if _needs_attention(arm, today))
+    if stale:
+        parts.append(f"{stale} ARM(S) STALE")
+    # Separate from the stale count, not folded into it. A degraded run
+    # still writes its mark, so "STALE" is the wrong word for it, and
+    # the two send the reader to different evidence: a stale arm did not
+    # report, a degraded one reported that its own run went wrong.
+    # "skipped" is deliberately not here -- every arm reports it on
+    # every non-trading day.
+    degraded = sum(1 for arm in rows if arm.get("status") == "degraded")
+    if degraded:
+        parts.append(f"{degraded} ARM(S) DEGRADED")
+    return "".join(f"{part} \u00b7 " for part in parts)
+
+
 # 32 columns at 15px. The previous attempt said 36 at 16px and still
 # wrapped on an iPhone 13 Pro, because it budgeted for this layout's own
 # padding and forgot that iOS Mail adds its own message insets of about
@@ -269,6 +355,98 @@ def _fmt(value, places: int = 2, width: int = 0) -> str:
     return f"{value:,.{places}f}".rjust(width)
 
 
+def _since_allocation(arm: dict) -> str:
+    """`arm`'s equity against its own allocation, as a signed percentage.
+
+    Against allocation, not a since-inception high-water mark, and that
+    has to be said rather than assumed: the quant book's allocation is
+    temporarily 110,000 rather than 100,000 while it rotates back down
+    from an overspend, so a figure measured against the wrong base would
+    read as a loss that is not actually one until that is restored.
+    """
+    equity, allocation = arm.get("equity"), arm.get("allocation")
+    if equity is None or not allocation:
+        return "-"
+    pct = (Decimal(equity) / Decimal(allocation) - 1) * 100
+    return arrow_pct(pct)
+
+
+def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
+    """One row per arm: its book, its equity, and its move since allocation.
+
+    Placed above the existing single-arm detail -- an email with four
+    arms and the body of one is the "looks complete when an arm is
+    missing" failure this task exists to avoid, so every arm gets a row
+    here whether or not it answered.
+
+    Deliberately terse: `positions` and `uninvested` already have a home
+    in the detail section below for the one arm this box runs, and
+    repeating all ten fields for every arm would blow the column budget
+    before the figure that matters -- the equity -- is even on the line.
+
+    `status` and `closed_dates` do not have that home, which is why both
+    are rendered here. A non-`ok` status is the whole reason `status` is
+    in the contract: a run that degraded at 10:00 still writes its mark,
+    so without this line the evening row is indistinguishable from a
+    healthy one -- and for a peer, whose runner log this box never
+    reads, nothing else in the mail would ever say so. `closed_dates` is
+    labelled "to date" because it counts distinct days with at least one
+    realised exit over the arm's whole life, which is a different
+    quantity from the detail section's `closed` (today's order count).
+
+    `collect_arms`'s unconfigured marker is handled before the rows and
+    excluded from the count: it says the list below may be incomplete,
+    so it cannot be one of the things the list counts. Its wording is
+    deliberately not "unreachable" -- a peer that was named and did not
+    answer is a dead box, a peer that was never named is a setting
+    missing from `~/.env.<arm>`, and the operator fixes those two on
+    different machines.
+    """
+    rows = [arm for arm in arms if not arm.get("peers_unconfigured")]
+    out = heading("ARMS", len(rows), heavy=True)
+    if len(rows) != len(arms):
+        out += [
+            "  PEERS NOT CONFIGURED"[:WIDTH],
+            "  no ROBOFOLIO_PEER_ARMS set:"[:WIDTH],
+            "  arms may be missing below"[:WIDTH],
+        ]
+    out.append("  since % vs. own allocation"[:WIDTH])
+    for arm in rows:
+        label = (arm.get("book") or "?")[:8]
+        if arm.get("unreachable"):
+            out.append(f"  {label:<8} (unreachable)"[:WIDTH])
+            continue
+        equity = arm.get("equity")
+        if equity is None:
+            out.append(f"  {label:<8} (no data yet)"[:WIDTH])
+        else:
+            out.append((
+                f"  {label:<8}{_fmt(Decimal(equity), 2, 11)} "
+                f"{_since_allocation(arm)}%"
+            )[:WIDTH])
+            marked_on = arm.get("marked_on")
+            if marked_on:
+                # Unconditional, not just when the date differs from
+                # `today`. The run that writes this mark finishes hours
+                # before the digest sends, so even a same-day mark is
+                # already stale against the live EQUITY figure printed
+                # below -- hiding this line exactly on the days that gap
+                # exists is what let the two numbers look like one.
+                out.append(f"    mark {marked_on}"[:WIDTH])
+        status = arm.get("status")
+        if status and status != "ok":
+            out.append(f"    run: {status}"[:WIDTH])
+        closed_dates = arm.get("closed_dates")
+        if closed_dates is not None:
+            out.append(f"    closed {closed_dates} day(s) to date"[:WIDTH])
+        # Kept distinct from the `run:` line above: `status` is what one
+        # run did, `halted` is the killswitch latched on this book until
+        # a human clears it.
+        if arm.get("halted"):
+            out.append("    HALTED"[:WIDTH])
+    return out
+
+
 def portfolio_section(
     equity, cash, stock, high_water, total, unrealised, allocation, drawdown_limit, open_count
 ) -> list[str]:
@@ -282,6 +460,12 @@ def portfolio_section(
 
     return [
         f"  EQUITY  {_fmt(equity)}".ljust(WIDTH - 8) + arrow_pct(change) + "%",
+        # The scoreboard above states its own percentage is against
+        # allocation; this one is against high-water, and the two
+        # diverge every normal trading day (the scoreboard's mark is
+        # written hours before this live figure). Naming the base here
+        # is what keeps a reader from reading the two numbers as one.
+        "  live, vs high-water mark",
         RULE_HEAVY,
         row("cash", _fmt(cash)),
         row("stock", _fmt(stock)),
@@ -765,8 +949,144 @@ def gather(cfg, date_stamp: str) -> dict:
     return out
 
 
+# A hung ssh has to become an unreachable arm within one digest run, not a
+# digest that never sends -- the same reasoning as the broker and Finnhub
+# timeouts already in this file, just for a transport that previously had
+# no reason to exist here.
+SSH_TIMEOUT = 10
+
+
+def local_arm(cfg) -> dict:
+    """This box's own standing, computed in-process rather than over SSH.
+
+    Reuses `arm_summary.summary` rather than reshaping `gather`'s output:
+    the scoreboard puts every arm's figure side by side, and deriving the
+    local row from `gather`'s live broker/Finnhub view while every peer's
+    row comes from its last *marked* run would leave two different
+    numbers both claiming to be "this arm's equity" on the same line.
+    One source for the row shape keeps the comparison honest.
+
+    Guarded like every other lookup in this file: an unreadable local
+    database renders the same unreachable shape a peer would, rather than
+    raising and losing the whole mail.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{cfg.db_path}?mode=ro", uri=True)
+    except Exception:
+        return {"book": cfg.book or "robofolio", "unreachable": True}
+    try:
+        return arm_summary.summary(conn, cfg)
+    except Exception:
+        return {"book": cfg.book or "robofolio", "unreachable": True}
+    finally:
+        conn.close()
+
+
+def collect_arms(
+    local: dict, peers: Sequence[str], runner=subprocess.run
+) -> list[dict]:
+    """Every arm's standing: `local` first, then each `host:arm` peer.
+
+    Transport is `ssh <host> arm-summary`, run against a key pinned in
+    the peer's authorized_keys with command="...", so a leaked credential
+    can do nothing but print that JSON. Never raises -- the same rule
+    `gather` already holds for its own lookups, because a digest that
+    raises sends nothing, and nothing is worse than a gap.
+
+    The `arm` half of `host:arm` is what labels an unreachable row: when
+    nothing comes back, the peer's own `book` field is exactly the thing
+    that did not arrive, so the only name left to show is the one the
+    operator gave it when wiring ROBOFOLIO_PEER_ARMS up.
+
+    An empty `peers` is reported as its own state rather than silently
+    meaning "this box has no peers". Nothing in this repo sets
+    ROBOFOLIO_PEER_ARMS -- it lives in `~/.env.<arm>`, outside git -- so
+    an unconfigured collector is what a freshly deployed box *is*, and
+    since the signal box stopped mailing its own digest there is no
+    longer any such thing as a legitimately peerless collector. Left
+    indistinguishable, the two produced a clean, complete-looking email
+    with a whole live arm absent from it and nothing in the subject,
+    which is the one outcome this email exists to prevent. The marker is
+    a note about the list, not a row in it, which is why it carries no
+    `book` and why the renderers exclude it from their counts.
+
+    `local` goes through `_plausible_arm` too. It was appended unchecked
+    on the reasoning that this box's own database is trustworthy, but
+    `runs.run_date` is TEXT with no CHECK constraint, so a non-ISO date
+    written there raises exactly where a bad peer field used to -- and
+    there is no reason this arm should be trusted more than a peer's.
+    """
+    local_book = local.get("book") if isinstance(local, dict) else None
+    arms = [
+        local if _plausible_arm(local)
+        else {"book": local_book or "robofolio", "unreachable": True}
+    ]
+    if not peers:
+        arms.append({"peers_unconfigured": True})
+    for peer in peers:
+        host, _, arm_name = peer.partition(":")
+        try:
+            result = runner(
+                ["ssh", host, "arm-summary"],
+                capture_output=True, text=True, timeout=SSH_TIMEOUT,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr or "ssh exited nonzero")
+            parsed = json.loads(result.stdout)
+            if not _plausible_arm(parsed):
+                raise ValueError("arm-summary output is not a usable arm")
+            arms.append(parsed)
+        except Exception:
+            arms.append({"book": arm_name or host, "unreachable": True})
+    return arms
+
+
+def _plausible_arm(parsed) -> bool:
+    """True if `parsed` is shaped enough for the rest of this file to
+    render without raising.
+
+    `collect_arms` is the one place untrusted remote JSON enters this
+    file -- `json.loads` succeeding only proves `parsed` is *some* valid
+    JSON value, not that it is a dict, and nothing downstream (`arms_alarm`
+    parsing `marked_on` as a date, `scoreboard_section` parsing `equity`
+    and `allocation` as a `Decimal`) guards against the fields it reads
+    being present but wrong. A single bad field from one peer used to be
+    able to raise three functions later and take the whole mail down
+    with it, which was never that peer's box to do. So every field those
+    functions actually read is checked once, here, and a failure
+    degrades just this one row to unreachable -- the same shape a dead
+    ssh already produces.
+    """
+    if not isinstance(parsed, dict):
+        return False
+    marked_on = parsed.get("marked_on")
+    if marked_on is not None:
+        try:
+            date.fromisoformat(marked_on)
+        except (TypeError, ValueError):
+            return False
+    for key in ("equity", "allocation"):
+        value = parsed.get(key)
+        if value is not None:
+            try:
+                number = Decimal(value)
+            except (TypeError, InvalidOperation):
+                return False
+            # `Decimal` constructs NaN/Infinity/-Infinity without
+            # raising, and `json` accepts the bare tokens for them by
+            # default -- the same default this file's own `arm_summary`
+            # uses to dump its JSON, so a peer whose own arithmetic ever
+            # divides by zero can emit this legitimately. "didn't raise"
+            # is not "usable": `arrow_pct`'s `pct < 0` on a NaN raises
+            # `InvalidOperation` regardless.
+            if not number.is_finite():
+                return False
+    return True
+
+
 def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
-                trade_count, probes: list[str], checks: list[str]) -> list[str]:
+                trade_count, probes: list[str], checks: list[str],
+                arms: Sequence[dict]) -> list[str]:
     """The whole message as lines.
 
     Separate from `main` so the column budget can be asserted against the
@@ -786,6 +1106,11 @@ def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
         f"{summary['verdict']}",
         "",
     ]
+    # Above the existing single-arm detail, not folded into it: the
+    # scoreboard is every arm accounted for, the detail below is still
+    # only this box's own.
+    lines += scoreboard_section(arms, now_et.date().isoformat())
+    lines += [""]
     lines += portfolio_section(
         state["equity"], state["cash"], state["stock"], state["high_water"],
         state["total"], state["unrealised"], cfg.allocation_usd,
@@ -824,6 +1149,11 @@ def main() -> int:
     for title, path in SOURCES[1:]:
         probes += probe_line(title, path, date_stamp)
     checks, failed_checks = checks_section(todays_entries(SUPERVISOR_LOG, date_stamp))
+    # cfg.peer_arms defaults to empty and nothing in this repo sets it --
+    # it is an operator step in ~/.env.<arm>. `collect_arms` reports that
+    # state rather than quietly mailing a single-arm digest that looks
+    # complete; see its docstring.
+    arms = collect_arms(local_arm(cfg), cfg.peer_arms)
 
     equity = state["equity"]
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"
@@ -838,18 +1168,113 @@ def main() -> int:
     # sits after the date so the recognisable prefix is unchanged and a
     # filter on it still matches.
     alarm = f"{failed_checks} CHECK(S) FAILED \u00b7 " if failed_checks else ""
-    subject = (
-        f"robofolio{label} {date_stamp}: {alarm}"
-        f"{trade_count_suffix(trade_count)} \u00b7 {headline}"
-    )
 
-    lines = build_lines(
-        now_et, cfg, summary, state, trades, trade_count, probes, checks
+    send_digest(
+        now_et, cfg, date_stamp, summary, state, trades, trade_count, probes,
+        checks, arms, label, alarm, headline,
     )
-    body = "\n".join(lines) + "\n"
-    sent = notify.send(subject, body, html=to_html(lines, subject))
-    print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
     return 0
+
+
+# Generous for a one-line subject -- long enough that the exception's
+# own message is still legible, short enough that a 5,000-character
+# message (measured) cannot turn a subject line into the entire mail.
+_SUBJECT_EXC_MAX = 120
+
+
+def send_digest(
+    now_et, cfg, date_stamp, summary, state, trades, trade_count, probes,
+    checks, arms, label, alarm, headline,
+    build=build_lines, sender=notify.send,
+) -> tuple[list[str], bool]:
+    """Assemble the message and send it, never letting a rendering bug
+    cost the whole mail.
+
+    This is the second time one bad value has threatened to take the
+    digest down entirely -- the first was a peer's untrusted JSON, fixed
+    at `collect_arms`. A guard scoped to that one cause only ever covers
+    that one cause; the next one will not look like it. So the guard is
+    here instead, around assembly itself: anything from here to the
+    send that raises -- a future arm, a future field, anything, caught
+    as broadly as `BaseException` so even a `SystemExit` mid-assembly
+    does not slip past it -- gets a mail out before whatever it was is
+    allowed to finish having its say (see the `isinstance` check below).
+    A digest that raises sends nothing, and nothing is indistinguishable
+    from a dead box; a mail that says "I broke" is not.
+
+    Also owns the `digest for {date}: {n} line(s), sent={sent}` print a
+    later task's dead-man reads from `digest.log`, rather than leaving
+    it to `main`, specifically so it still runs on the path that
+    re-raises. On that path the process did do its work -- it built a
+    fallback and actually sent mail -- so the log has to say so before
+    the exception leaves this function, or the dead-man fires a second,
+    false alarm ("nothing ran") on top of the real one ("it failed").
+
+    The arms warning is computed here rather than by `main` for the same
+    reason: outside this `try` it was the one remaining path that could
+    send nothing at all. `_plausible_arm` can only check that a peer's
+    `marked_on` parses, so a peer reporting a date near `date.max` used
+    to raise `OverflowError` in `_missed_a_trading_day` -- escaping
+    `main()` with no email *and* no digest.log line, which leaves the
+    dead-man as the only thing that notices.
+    """
+    try:
+        arms_warning = arms_alarm(arms, date_stamp)
+        # The check alarm goes ahead of the arms warning. Measured the
+        # other way round, `CHECK(S) FAILED` began at character 47 --
+        # outside the ~40 characters of subject a phone shows in a
+        # preview, which is where this alarm has to be read if it is
+        # going to be read at all. It is also the marker a mail filter
+        # already watches for.
+        subject = (
+            f"robofolio{label} {date_stamp}: {alarm}{arms_warning}"
+            f"{trade_count_suffix(trade_count)} \u00b7 {headline}"
+        )
+        lines = build(
+            now_et, cfg, summary, state, trades, trade_count, probes, checks, arms
+        )
+        body = "\n".join(lines) + "\n"
+        sent = sender(subject, body, html=to_html(lines, subject))
+    except BaseException as exc:
+        # Deliberately not folded into the subject built above: that
+        # subject's own construction is inside this same try, so it may
+        # be exactly what failed. A plain, separately-built fallback is
+        # what still has to reach the reader when everything else can't
+        # be trusted. "FAILED" is placed first so a mail filter watching
+        # for it cannot miss it behind a long exception message.
+        #
+        # Collapsed to one line and capped before it ever reaches the
+        # subject or the body: an exception's `str()` has no length or
+        # line-count limit of its own, and "the subject is one line" is
+        # a real invariant even though nothing enforces a mail header's
+        # length -- it can render oddly in a client, and a future
+        # line-based reader of digest.log would break on an embedded
+        # newline.
+        named = " ".join(f"{type(exc).__name__}: {exc}".split())[:_SUBJECT_EXC_MAX]
+        subject = f"robofolio{label} {date_stamp}: DIGEST FAILED TO RENDER \u00b7 {named}"
+        # The body carries the same capped text the subject does, not
+        # just a label naming it -- one line ("  could not render:
+        # ValueError:") ran out of room before any of the message
+        # itself appeared, which left the body pure decoration for a
+        # reader who opened the mail rather than reading the subject.
+        lines = ["  DIGEST FAILED TO RENDER"[:WIDTH]]
+        lines += [f"  {row}" for row in textwrap.wrap(named, WIDTH - 2)]
+        body = "\n".join(lines) + "\n"
+        sent = sender(subject, body)
+        print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
+        # `BaseException`, not `Exception`, so a `SystemExit` or
+        # `KeyboardInterrupt` during assembly still gets a mail out --
+        # the gap this whole function exists to close, just for a
+        # narrower class if left at `Exception`. But catching it is not
+        # the same as swallowing it: anything that is not an ordinary
+        # `Exception` keeps its own semantics and propagates once the
+        # mail -- and the log line above, which must precede it -- are
+        # both already done.
+        if not isinstance(exc, Exception):
+            raise
+        return lines, sent
+    print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
+    return lines, sent
 
 
 if __name__ == "__main__":
