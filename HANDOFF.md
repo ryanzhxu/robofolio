@@ -1138,32 +1138,63 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
    Operating it), that dry run is what to read before anyone clears the
    halt flag.
 
-6. **The one-email cutover (2026-12-21) needs two `authorized_keys`
-   entries wired by hand before any of it actually works.** The code and
-   cron side are done — see "The mail topology changed" under Operating
-   it — but both forced-command keys are deliberately operator steps,
-   never generated or installed by this repo, and each one can do
-   nothing but print one line, which is what makes granting it safe:
+6. **The one-email cutover (2026-12-21) needs four things wired by hand
+   before any of it actually works — two `authorized_keys` entries and
+   two environment variables.** The code and cron side are done — see
+   "The mail topology changed" under Operating it — but all four are
+   deliberately operator steps, never generated or installed by this
+   repo. Each key can do nothing but print one line, which is what makes
+   granting it safe. Both variables live in a per-arm `~/.env.<arm>`
+   file, which is outside git, so nothing in this repo sets them and
+   nothing in CI can tell you they are missing.
 
-   - On the **signal** box, pin a key to a `command=` equivalent to
-     running `deploy/arm_summary.py` with `~/.env` and `~/.env.signal`
-     sourced. The quant box's collector calls it as `ssh <signal-host>
-     arm-summary` — the forced command ignores that argument and runs
-     the pinned one regardless, so the literal text the client sends
-     does not matter.
-   - On the **quant** box, pin a key to a `command=` equivalent to
-     `grep 'digest for ' ~/robofolio/digest.log | tail -n 1`. The signal
-     box's dead-man calls it as `ssh <quant-host> digest-marker`, same
-     forced-command rule.
+   **The checklist, in order:**
 
-   Until both exist, the scoreboard's peer row reads "unreachable" and
-   the dead-man mails "cannot tell" every evening — loud, not silently
-   wrong, but not yet correct either. Before trusting any of this:
-   confirm a real email arrives with both arms as rows, and verify the
-   dead-man by actually suppressing a digest. A configured channel is
-   not proof, and this project has one alerting channel (healthchecks.io,
-   item 2 above) that has never once delivered — the whole reason this
-   dead-man exists is to not repeat that with the only remaining email.
+   1. On the **signal** box, pin a key to a `command=` equivalent to
+      running `deploy/arm_summary.py` with `~/.env` and `~/.env.signal`
+      sourced. The quant box's collector calls it as `ssh <signal-host>
+      arm-summary` — the forced command ignores that argument and runs
+      the pinned one regardless, so the literal text the client sends
+      does not matter.
+   2. On the **quant** box, pin a key to a `command=` equivalent to
+      `grep 'digest for ' ~/robofolio/digest.log | tail -n 1`. The
+      signal box's dead-man calls it as `ssh <quant-host> digest-marker`,
+      same forced-command rule.
+   3. On the **quant** box, set `ROBOFOLIO_PEER_ARMS=<signal-host>:signal`
+      in `~/.env.quant`. Comma-separated `host:arm` pairs; the `arm` half
+      is only used to label the row when that host cannot be reached at
+      all. **Without this the collector has no peers to collect** — step
+      1's key is never called.
+   4. On the **signal** box, set `ROBOFOLIO_DEADMAN_HOST=<quant-host>` in
+      `~/.env.signal`. **Without this the dead-man has nothing to
+      watch** — step 2's key is never called.
+
+   **What each missing piece actually looks like** (an earlier version of
+   this item was wrong about the first one, which is why it is spelled
+   out):
+
+   - No `ROBOFOLIO_PEER_ARMS` (step 3): the peer row does not read
+     "unreachable" — there is **no peer row at all**. Since 2026-12-21
+     the digest says `PEERS NOT CONFIGURED` in the ARMS block and
+     `PEERS UNSET` in the subject, precisely so this cannot look like a
+     clean single-arm day. Before that fix it mailed a complete-looking
+     digest with the signal arm silently absent while it traded live.
+   - No `ROBOFOLIO_DEADMAN_HOST` (step 4): the dead-man logs that it is
+     unset and exits **without mailing**. It does not cry "DIGEST NOT
+     SEEN" — a daily false alarm during setup, on the one channel that
+     works, is how a reader is trained to stop looking. The missing
+     setting surfaces in the collector's own email instead.
+   - Key missing but variable set (steps 1/2 without 3/4 done first, or a
+     rejected key): *that* is when the peer row reads "unreachable" and
+     the dead-man mails "no digest delivered today" — loud, correct, and
+     pointing at the right machine.
+
+   Before trusting any of this: confirm a real email arrives with both
+   arms as rows, and verify the dead-man by actually suppressing a
+   digest. A configured channel is not proof, and this project has one
+   alerting channel (healthchecks.io, item 2 above) that has never once
+   delivered — the whole reason this dead-man exists is to not repeat
+   that with the only remaining email.
 
 ### Settled in this pass, so nobody re-opens it
 
