@@ -40,10 +40,13 @@ depends on it, and makes `trend` and `value` pure additions.
   nowhere, so this is new but permitted.
 - **Verify on Python 3.12**: `python3.12 -m unittest discover -s tests`. The
   dev machine runs 3.15, where PEP 649 hides import-time errors.
-- **Nothing the digest renders may exceed `daily_digest.WIDTH` columns**
-  (36, from the narrowest standard phone). `tests/test_digest.py` asserts
-  this against the *assembled* message; per-block tests have passed while
-  the header overflowed.
+- **Nothing the digest renders may exceed `daily_digest.WIDTH` columns.**
+  The constant is **31** (`deploy/daily_digest.py:232`). Note that
+  `tests/test_digest.py`'s own comments say "36-column budget" while the
+  assertion uses `WIDTH` — the comments are stale, the constant governs, and
+  31 is the stricter of the two. Reference `daily_digest.WIDTH`, never a
+  literal. The assertion runs against the *assembled* message; per-block
+  tests have passed while the header overflowed.
 - **A digest that raises sends nothing, and nothing is worse than a gap.**
   Every lookup in `gather` is individually guarded. Peer collection must
   degrade, never raise.
