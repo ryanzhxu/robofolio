@@ -673,6 +673,20 @@ class TestAssembledMessageWidth(unittest.TestCase):
         over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
         self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
 
+    def test_four_arms_each_failing_their_supervisor_still_fit(self):
+        # Worst case for the new row: every arm carries its own
+        # "supervisor: fail N/N" line on top of everything else the
+        # scoreboard already carries for four arms -- the budget this
+        # change has to fit inside, not just the case with none of them.
+        failing_arms = [
+            dict(a, supervisor_outcome="fail", supervisor_fails="24/24")
+            for a in self.FOUR_BIG_ARMS
+        ]
+        lines = self.lines(arms=failing_arms)
+        self.assertIn("supervisor: fail 24/24", "\n".join(lines))
+        over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
+        self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
+
     def test_the_budget_matches_the_narrowest_standard_phone(self):
         # 32 cols x 15px x 0.60 advance + 16 own padding + 32 Mail insets
         # = 336px, inside an iPhone SE's 375px. If WIDTH is raised, this
@@ -1181,6 +1195,45 @@ class TestScoreboardSection(unittest.TestCase):
         )
         self.assertNotIn("run:", "\n".join(rows))
 
+    def test_a_failing_supervisor_shows_on_the_row(self):
+        """A peer's supervisor FAIL reaches this box nowhere else -- the
+        collector never pulls a peer's supervise.log, only its one-line
+        aggregate from arm_summary."""
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        out = "\n".join(rows)
+        self.assertIn("fail", out)
+        self.assertIn("1/24", out)
+
+    def test_a_warning_supervisor_also_shows(self):
+        # Rendered the same way `status` already is: any non-ok state is
+        # worth a line, even one not severe enough to mark the subject.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="warn", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        self.assertIn("warn", "\n".join(rows))
+
+    def test_an_ok_supervisor_says_nothing(self):
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="ok", supervisor_fails="0/24")],
+            today="2026-12-21",
+        )
+        self.assertNotIn("supervisor", "\n".join(rows))
+
+    def test_a_supervisor_that_has_not_run_says_nothing(self):
+        # None is this field's own "never ran" (see arm_summary.summary);
+        # it must read as silence, not as a dash or a `None` string.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome=None, supervisor_fails=None)],
+            today="2026-12-21",
+        )
+        out = "\n".join(rows)
+        self.assertNotIn("supervisor", out)
+        self.assertNotIn("None", out)
+
     def test_the_closed_day_count_is_rendered_and_labelled_by_what_it_counts(self):
         """`closed_dates` was computed, shipped over the wire, asserted
         in two test files and rendered in no email. It counts distinct
@@ -1243,6 +1296,13 @@ class TestScoreboardSection(unittest.TestCase):
     def test_the_scoreboard_states_what_since_is_measured_against(self):
         rows = daily_digest.scoreboard_section([self.arm()], today="2026-12-21")
         self.assertTrue(any("allocation" in r for r in rows))
+
+    def test_a_supervisor_row_fits_the_column_budget(self):
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="24/24")],
+            today="2026-12-21",
+        )
+        self.assertEqual([r for r in rows if len(r) > daily_digest.WIDTH], [])
 
     def test_four_arms_with_six_figure_equities_fit_the_column_budget(self):
         four_big_arms = [
@@ -1385,6 +1445,37 @@ class TestArmsAlarm(unittest.TestCase):
         )
         self.assertIn("PEERS UNSET", alarm)
         self.assertIn("1 ARM(S) STALE", alarm)
+
+    def test_a_supervisor_failure_marks_the_subject(self):
+        """The conids check is the project's own stated highest-value
+        check, and a peer's FAIL used to reach no email at all -- the gap
+        this field exists to close."""
+        alarm = daily_digest.arms_alarm(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        self.assertIn("1 ARM(S) SUPERVISOR FAIL", alarm)
+
+    def test_a_supervisor_warning_does_not_mark_the_subject(self):
+        # check_auth deliberately warns rather than fails through IBKR's
+        # nightly maintenance window, which the hourly supervisor runs
+        # through every night -- so a day's aggregate is "warn" on an
+        # entirely ordinary night. Alarming on that would cry wolf daily,
+        # exactly what check_auth's own warn-not-fail choice exists to
+        # avoid; this bucket must only count on a real fail.
+        alarm = daily_digest.arms_alarm(
+            [self.arm(supervisor_outcome="warn", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        self.assertNotIn("SUPERVISOR", alarm)
+
+    def test_a_supervisor_failure_is_not_miscounted_as_stale_or_degraded(self):
+        alarm = daily_digest.arms_alarm(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        self.assertNotIn("STALE", alarm)
+        self.assertNotIn("DEGRADED", alarm)
 
     def test_a_stale_or_unreachable_arm_marks_the_subject(self):
         """The subject is the only part read every day."""

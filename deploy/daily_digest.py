@@ -288,6 +288,16 @@ def arms_alarm(arms: Sequence[dict], today: str) -> str:
     degraded = sum(1 for arm in rows if arm.get("status") == "degraded")
     if degraded:
         parts.append(f"{degraded} ARM(S) DEGRADED")
+    # Only "fail" counts, never "warn". check_auth deliberately warns
+    # rather than fails through IBKR's nightly maintenance window
+    # (runner/supervise.py), which every hourly supervisor runs through
+    # every night -- so a day's worst outcome is "warn" on an entirely
+    # ordinary night. Alarming on that here would cry wolf daily, exactly
+    # what check_auth's own warn-not-fail choice exists to prevent one
+    # layer down.
+    supervisor_failed = sum(1 for arm in rows if arm.get("supervisor_outcome") == "fail")
+    if supervisor_failed:
+        parts.append(f"{supervisor_failed} ARM(S) SUPERVISOR FAIL")
     return "".join(f"{part} \u00b7 " for part in parts)
 
 
@@ -436,6 +446,18 @@ def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
         status = arm.get("status")
         if status and status != "ok":
             out.append(f"    run: {status}"[:WIDTH])
+        # Peer's own supervisor state for the day -- the whole reason this
+        # field was added to the contract. Its hourly conids/reconciliation
+        # checks are box-local and this collector pulls no peer logs, so
+        # without this line a peer's supervisor FAIL reached no mail at
+        # all. Rendered on any non-ok outcome, same as `status` above;
+        # only "fail" marks the subject (see `arms_alarm`), so a `warn`
+        # earned only through IBKR's nightly maintenance window still
+        # shows here without crying wolf there.
+        supervisor_outcome = arm.get("supervisor_outcome")
+        if supervisor_outcome and supervisor_outcome != "ok":
+            fails = arm.get("supervisor_fails") or "?"
+            out.append(f"    supervisor: {supervisor_outcome} {fails}"[:WIDTH])
         closed_dates = arm.get("closed_dates")
         if closed_dates is not None:
             out.append(f"    closed {closed_dates} day(s) to date"[:WIDTH])
