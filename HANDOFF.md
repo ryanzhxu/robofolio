@@ -968,15 +968,29 @@ is an operator step, not something either script or this repo performs —
 and each key can do nothing but print one line, which is what makes
 granting it safe.
 
-A consequence of the signal box no longer mailing, carried rather than
-fixed here: its own hourly `runner.supervise` checks and the buy-zone
-probe's output are no longer in *any* mail — the collector only pulls
-`arm-summary`, not the signal box's local logs. `supervise.log` and
-`buy_zone_probe.log` are still written and readable by hand; they are
-just unread by default now. This was already flagged as open before
-this cutover — see "Where the supervisor's output lands once the signal
-box stops mailing" in the design spec's Left to the builder — and this
-change is what makes it real rather than hypothetical.
+A consequence of the signal box no longer mailing, now half closed:
+its own hourly `runner.supervise` checks reached no mail at all until
+`arm_summary.summary()` started carrying the day's worst outcome, how
+many of today's passes were not `ok` out of how many ran, and which
+checks earned that outcome — aggregated over the whole day for the same
+reason `daily_digest.checks_section` is, since the conid check fails
+intermittently and heals before the day's last pass. `daily_digest`
+renders the check names on the signal arm's scoreboard row (e.g.
+`supervisor: warn drawdown`, worst-first when more than one fits) and
+counts a real `fail` (never a `warn`, to avoid crying wolf through IBKR's
+nightly maintenance window) into the subject as `SUPERVISOR FAIL`, the
+same as a degraded or stale arm. **What this does not do:** only the
+day's aggregate verdict crosses the wire, not per-check *detail* — a
+reader learns `drawdown` is warning, not what the headroom actually is,
+so the box is still where the numbers live. **The buy-zone probe's
+output is a separate thing and is still entirely unmailed** — the
+collector only ever pulls `arm-summary`, never the signal box's
+`buy_zone_probe.log`; that log is still written and readable by hand, just
+unread by default, and nothing in this change touches it. This was
+flagged as open before the cutover — see "Where the supervisor's output
+lands once the signal box stops mailing" in the design spec's Left to the
+builder — and the supervisor half of that gap is what this change closes;
+the buy-zone-probe half is still open.
 
 **Why the 20-minute stagger is load-bearing.** Both books price every
 order from Finnhub, because IBKR data is unentitled on the signal
@@ -1208,10 +1222,14 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
   bracket straddling the no-stop case, and the optimistic end is known
   wrong. Section in `research/backtest.py`.
 - **The supervisor now reports through the digest**, aggregating the day
-  rather than sampling the latest pass. True only on the quant box since
-  2026-12-21's cutover — the signal box's own hourly checks are no
-  longer in any mail; see item 6 above and "The mail topology changed"
-  under Operating it.
+  rather than sampling the latest pass. Originally true only on the
+  quant box since 2026-12-21's cutover, which left the signal box's own
+  hourly checks in no mail at all; `arm_summary.summary()` now carries
+  the signal box's day-aggregate verdict -- outcome, fail count, and
+  which checks earned it, not their numeric detail -- to the quant
+  box's scoreboard row and subject, closing that half of the gap. The
+  buy-zone probe's own output is unaffected and still reaches no mail.
+  See item 6 above and "The mail topology changed" under Operating it.
 
 ### Known-failing, accepted for now
 

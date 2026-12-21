@@ -28,6 +28,7 @@ from runner.config import load_config  # noqa: E402
 _SUMMARY_KEYS = {
     "book", "allocation", "equity", "uninvested", "positions",
     "run_date", "status", "halted", "closed_dates", "marked_on",
+    "supervisor_outcome", "supervisor_fails", "supervisor_checks",
 }
 
 
@@ -138,6 +139,215 @@ class TestSummary(ConnTest):
             s["closed_dates"], 2,
             "three closes spread over two dates must count as two, not three",
         )
+
+
+class TestSupervisorState(ConnTest):
+    """The day's worst supervisor outcome and how many passes it failed.
+
+    This is the field the signal box's own peer collector now has to carry,
+    since removing its digest removed the only place its hourly supervisor
+    verdict was ever mailed (see deploy/daily_digest.py's SUPERVISOR_LOG
+    comment). The log is box-local, so `summary` reads it directly rather
+    than through the database.
+    """
+
+    def write_log(self, lines: list[str]) -> Path:
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".log", delete=False, dir=self.tmpdir
+        )
+        tmp.write("\n".join(lines) + "\n")
+        tmp.close()
+        self.addCleanup(os.unlink, tmp.name)
+        return Path(tmp.name)
+
+    def setUp(self):
+        super().setUp()
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(lambda: os.rmdir(self.tmpdir))
+
+    def test_a_box_that_has_never_run_the_supervisor_reports_null(self):
+        """No log at all -- a freshly deployed box -- is a normal state,
+        not an error, so both fields must be null rather than raising."""
+        missing = Path(self.tmpdir) / "never-written.log"
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=missing, today="2026-12-21",
+        )
+        self.assertIsNone(s["supervisor_outcome"])
+        self.assertIsNone(s["supervisor_fails"])
+
+    def test_an_unreadable_log_degrades_to_null_rather_than_raising(self):
+        directory = Path(self.tmpdir) / "a-directory.log"
+        directory.mkdir()
+        self.addCleanup(directory.rmdir)
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=directory, today="2026-12-21",
+        )
+        self.assertIsNone(s["supervisor_outcome"])
+        self.assertIsNone(s["supervisor_fails"])
+
+    def test_a_malformed_log_degrades_to_null_rather_than_raising(self):
+        log = self.write_log(["this is not a supervisor log at all", "garbage \x00 bytes"])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertIsNone(s["supervisor_outcome"])
+        self.assertIsNone(s["supervisor_fails"])
+
+    def test_a_clean_days_passes_report_ok(self):
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 supervise finished: ok (7 checks)",
+            "2026-12-21T11:40:01-05:00 supervise finished: ok (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_outcome"], "ok")
+        self.assertEqual(s["supervisor_fails"], "0/2")
+
+    def test_the_whole_day_is_aggregated_not_the_latest_pass(self):
+        """The pin for this change: a day whose LAST pass is ok but which
+        contains an earlier fail must still report fail. `checks_section`
+        was redesigned around exactly this measurement -- the conid check
+        fails intermittently and the day's last pass was clean both
+        measured days -- and this aggregation must not regress that."""
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 supervise finished: fail (7 checks)",
+            "2026-12-21T11:40:01-05:00 supervise finished: ok (7 checks)",
+            "2026-12-21T12:40:01-05:00 supervise finished: ok (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_outcome"], "fail")
+        self.assertEqual(s["supervisor_fails"], "1/3")
+
+    def test_warn_outranks_ok_but_not_fail(self):
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 supervise finished: ok (7 checks)",
+            "2026-12-21T11:40:01-05:00 supervise finished: warn (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_outcome"], "warn")
+        self.assertEqual(s["supervisor_fails"], "1/2")
+
+    def test_a_pass_from_a_different_day_is_not_counted(self):
+        log = self.write_log([
+            "2026-12-20T23:40:01-05:00 supervise finished: fail (7 checks)",
+            "2026-12-21T10:40:01-05:00 supervise finished: ok (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_outcome"], "ok")
+        self.assertEqual(s["supervisor_fails"], "0/1")
+
+    def test_an_unterminated_pass_is_not_counted_as_a_run(self):
+        """Mid-flight pass (the digest/collector can run while one is in
+        progress): a line with no "finished" verdict is not a pass."""
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 [OK  ] config: allocation 100000, exposure 100000",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertIsNone(s["supervisor_outcome"])
+        self.assertIsNone(s["supervisor_fails"])
+
+    def test_an_unterminated_pass_with_a_fail_line_reports_no_check_names(self):
+        """`summary`'s own docstring says `[]` covers both "no pass ran"
+        and "every pass was clean" -- so a mid-flight pass that already
+        wrote a [FAIL] line but has not yet written its "finished" verdict
+        must not leak that check name while `supervisor_outcome` is still
+        null. Today the two disagreed: `supervisor_checks` was computed
+        from every [FAIL]/[WARN] line regardless of whether any pass had
+        actually finished."""
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 [FAIL] conids: 2 of 60 did not resolve",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertIsNone(s["supervisor_outcome"])
+        self.assertEqual(s["supervisor_checks"], [])
+
+    def test_supervisor_checks_names_the_non_ok_check(self):
+        """A bare "warn" cannot tell the account's standing drawdown
+        warning apart from a new one -- naming the check is what does."""
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 [WARN] drawdown: drawdown 0.06 of a 0.10 limit",
+            "2026-12-21T10:40:01-05:00 supervise finished: warn (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_checks"], ["drawdown"])
+
+    def test_supervisor_checks_are_ordered_fail_before_warn(self):
+        """The pin for the truncation fix: whichever check is kept when
+        `daily_digest.scoreboard_section` has to cut this list down to
+        fit its column budget must always be the most serious one."""
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 [WARN] drawdown: drawdown 0.06 of a 0.10 limit",
+            "2026-12-21T10:40:01-05:00 [FAIL] conids: 2 of 60 did not resolve",
+            "2026-12-21T10:40:01-05:00 supervise finished: fail (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_checks"], ["conids", "drawdown"])
+
+    def test_supervisor_checks_break_a_tie_by_frequency_then_name(self):
+        log = self.write_log([
+            "2026-12-21T09:40:01-05:00 [WARN] drawdown: drawdown 0.06 of a 0.10 limit",
+            "2026-12-21T09:40:01-05:00 supervise finished: warn (7 checks)",
+            "2026-12-21T10:40:01-05:00 [WARN] drawdown: drawdown 0.06 of a 0.10 limit",
+            "2026-12-21T10:40:01-05:00 [WARN] auth: gateway session unauthenticated",
+            "2026-12-21T10:40:01-05:00 supervise finished: warn (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        # drawdown hit two of today's passes, auth only one -- the more
+        # frequent one leads, broken alphabetically only when tied.
+        self.assertEqual(s["supervisor_checks"], ["drawdown", "auth"])
+
+    def test_supervisor_checks_are_distinct_across_repeated_passes(self):
+        log = self.write_log([
+            "2026-12-21T09:40:01-05:00 [FAIL] conids: 2 of 60 did not resolve",
+            "2026-12-21T09:40:01-05:00 supervise finished: fail (7 checks)",
+            "2026-12-21T10:40:01-05:00 [FAIL] conids: 1 of 60 did not resolve",
+            "2026-12-21T10:40:01-05:00 supervise finished: fail (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_checks"], ["conids"])
+
+    def test_an_all_ok_day_reports_no_check_names(self):
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 [OK  ] config: allocation 100000, exposure 100000",
+            "2026-12-21T10:40:01-05:00 supervise finished: ok (7 checks)",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_checks"], [])
+
+    def test_no_pass_run_today_reports_no_check_names(self):
+        missing = Path(self.tmpdir) / "never-written.log"
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=missing, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_checks"], [])
+
+    def test_a_malformed_log_reports_no_check_names_rather_than_raising(self):
+        log = self.write_log(["this is not a supervisor log at all", "garbage \x00 bytes"])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertEqual(s["supervisor_checks"], [])
 
 
 class TestMain(unittest.TestCase):

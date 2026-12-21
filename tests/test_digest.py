@@ -673,6 +673,36 @@ class TestAssembledMessageWidth(unittest.TestCase):
         over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
         self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
 
+    def test_four_arms_each_failing_their_supervisor_still_fit(self):
+        # Worst case for the new row: every arm carries its own
+        # "supervisor: fail N/N" line on top of everything else the
+        # scoreboard already carries for four arms -- the budget this
+        # change has to fit inside, not just the case with none of them.
+        failing_arms = [
+            dict(a, supervisor_outcome="fail", supervisor_fails="24/24")
+            for a in self.FOUR_BIG_ARMS
+        ]
+        lines = self.lines(arms=failing_arms)
+        self.assertIn("supervisor: fail 24/24", "\n".join(lines))
+        over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
+        self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
+
+    def test_four_arms_naming_their_worst_two_checks_still_fit(self):
+        # The two longest real check names, combined with a non-ok
+        # `status` line on the same arm -- the stacked worst case this
+        # row's truncation has to survive at the assembled-message level,
+        # not just per-block.
+        named_arms = [
+            dict(a, status="degraded", supervisor_outcome="fail",
+                 supervisor_checks=["reconciliation", "fill_sources"])
+            for a in self.FOUR_BIG_ARMS
+        ]
+        lines = self.lines(arms=named_arms)
+        self.assertIn("supervisor: fail reconcilia", "\n".join(lines))
+        self.assertNotIn("fill_sources", "\n".join(lines))
+        over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
+        self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
+
     def test_the_budget_matches_the_narrowest_standard_phone(self):
         # 32 cols x 15px x 0.60 advance + 16 own padding + 32 Mail insets
         # = 336px, inside an iPhone SE's 375px. If WIDTH is raised, this
@@ -993,6 +1023,120 @@ class TestCollectArms(unittest.TestCase):
 
         self.assertTrue(arms[1]["unreachable"])
 
+    def test_a_non_string_supervisor_outcome_degrades_the_whole_row(self):
+        peer = json.dumps({"book": "quant", "supervisor_outcome": 1})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_an_unknown_supervisor_outcome_word_degrades_the_whole_row(self):
+        # Not just "is it a string" -- the vocabulary is fixed to
+        # ok/warn/fail by runner/supervise.py's own _STATUS_ORDER.
+        peer = json.dumps({"book": "quant", "supervisor_outcome": "critical"})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_non_string_supervisor_fails_degrades_the_whole_row(self):
+        peer = json.dumps({"book": "quant", "supervisor_fails": 24})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_non_list_supervisor_checks_degrades_the_whole_row(self):
+        for bad in (1, True, {"conids": 1}):
+            peer = json.dumps({"book": "quant", "supervisor_checks": bad})
+
+            def runner(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+            arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+            self.assertTrue(arms[1].get("unreachable"), f"supervisor_checks={bad!r}")
+
+    def test_a_bare_string_supervisor_checks_degrades_the_whole_row(self):
+        # The odd case: a str IS iterable, so unvalidated it would not
+        # raise here or in `scoreboard_section` -- `" ".join("notalist")`
+        # happily renders "n o t a l i s t" character by character
+        # rather than failing loudly. That silent wrong answer is its
+        # own kind of bad and must be rejected just as hard as a type
+        # that outright raises.
+        peer = json.dumps({"book": "quant", "supervisor_checks": "notalist"})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_supervisor_checks_list_with_a_non_string_element_degrades_the_whole_row(self):
+        peer = json.dumps({"book": "quant", "supervisor_checks": ["conids", 1]})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_malformed_supervisor_checks_degrades_only_that_peer(self):
+        """The blast radius this function exists to contain: one bad
+        peer's `supervisor_checks` must not take any other arm's row
+        down with it -- not even that peer's own `book` label."""
+        good = json.dumps({
+            "book": "momentum", "allocation": "100000", "equity": "99000",
+            "marked_on": "2026-12-21",
+        })
+        bad = json.dumps({"book": "quant", "supervisor_checks": "notalist"})
+
+        def runner(cmd, **kwargs):
+            stdout = good if "1.2.3.4" in cmd else bad
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        arms = daily_digest.collect_arms(
+            self.LOCAL, ["1.2.3.4:momentum", "5.6.7.8:quant"], runner=runner
+        )
+
+        self.assertEqual(len(arms), 3)
+        self.assertIs(arms[0], self.LOCAL)
+        self.assertNotIn("unreachable", arms[1])
+        self.assertEqual(arms[1]["book"], "momentum")
+        self.assertTrue(arms[2]["unreachable"])
+        self.assertEqual(arms[2]["book"], "quant")
+
+    def test_a_malformed_supervisor_checks_does_not_break_rendering_downstream(self):
+        # The exact chain the Important finding named: `scoreboard_section`
+        # feeds `supervisor_checks` straight into `" ".join(...)`, which
+        # raises `TypeError` on anything but a list of strings -- three
+        # functions past `collect_arms`, with no guard of its own.
+        peer = json.dumps({
+            "book": "quant", "supervisor_outcome": "fail",
+            "supervisor_checks": "notalist",
+        })
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        try:
+            daily_digest.scoreboard_section(arms, today="2026-12-21")
+        except Exception as exc:  # pragma: no cover - the failure this pins down
+            self.fail(f"downstream rendering raised {exc!r} instead of degrading")
+
     def test_a_non_finite_equity_does_not_break_rendering_downstream(self):
         # The exact chain the reviewer reproduced: _plausible_arm let a
         # NaN equity through, _since_allocation's `pct < 0` inside
@@ -1181,6 +1325,97 @@ class TestScoreboardSection(unittest.TestCase):
         )
         self.assertNotIn("run:", "\n".join(rows))
 
+    def test_a_failing_supervisor_shows_on_the_row(self):
+        """A peer's supervisor FAIL reaches this box nowhere else -- the
+        collector never pulls a peer's supervise.log, only its one-line
+        aggregate from arm_summary."""
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        out = "\n".join(rows)
+        self.assertIn("fail", out)
+        self.assertIn("1/24", out)
+
+    def test_a_warning_supervisor_also_shows(self):
+        # Rendered the same way `status` already is: any non-ok state is
+        # worth a line, even one not severe enough to mark the subject.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="warn", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        self.assertIn("warn", "\n".join(rows))
+
+    def test_an_ok_supervisor_says_nothing(self):
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="ok", supervisor_fails="0/24")],
+            today="2026-12-21",
+        )
+        self.assertNotIn("supervisor", "\n".join(rows))
+
+    def test_a_supervisor_that_has_not_run_says_nothing(self):
+        # None is this field's own "never ran" (see arm_summary.summary);
+        # it must read as silence, not as a dash or a `None` string.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome=None, supervisor_fails=None)],
+            today="2026-12-21",
+        )
+        out = "\n".join(rows)
+        self.assertNotIn("supervisor", out)
+        self.assertNotIn("None", out)
+
+    def test_a_non_ok_supervisor_names_the_check(self):
+        """A bare "warn" cannot tell the account's standing drawdown
+        warning apart from `fill_sources` newly crossing its threshold --
+        both render as the same word without the check's name."""
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="warn", supervisor_checks=["drawdown"],
+                       supervisor_fails="24/30")],
+            today="2026-12-21",
+        )
+        self.assertIn("supervisor: warn drawdown", "\n".join(rows))
+
+    def test_several_checks_render_worst_first(self):
+        # Short enough that both fit inside WIDTH whole -- the truncation
+        # case (where the second name does not survive at all) is its
+        # own test below.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail",
+                       supervisor_checks=["halt", "auth"],
+                       supervisor_fails="2/24")],
+            today="2026-12-21",
+        )
+        out = "\n".join(rows)
+        self.assertIn("halt", out)
+        self.assertIn("auth", out)
+        self.assertLess(out.index("halt"), out.index("auth"))
+
+    def test_a_long_check_list_is_truncated_without_dropping_the_worst_one(self):
+        # `supervisor_checks` already arrives worst-first (see
+        # arm_summary._nonok_check_names); the row must cut the tail of
+        # that joined string, not reorder or drop its head, so the most
+        # serious check is never the one that disappears.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail",
+                       supervisor_checks=["conids", "reconciliation"],
+                       supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        out = "\n".join(rows)
+        self.assertIn("supervisor: fail conids", out)
+        self.assertNotIn("reconciliation", out)
+        self.assertEqual([r for r in rows if len(r) > daily_digest.WIDTH], [])
+
+    def test_a_peer_without_check_names_falls_back_to_the_ratio(self):
+        # An arm-summary from mid-rollout carries supervisor_outcome and
+        # supervisor_fails but not yet supervisor_checks -- the row must
+        # still say something rather than nothing.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="2/24")],
+            today="2026-12-21",
+        )
+        self.assertIn("2/24", "\n".join(rows))
+
     def test_the_closed_day_count_is_rendered_and_labelled_by_what_it_counts(self):
         """`closed_dates` was computed, shipped over the wire, asserted
         in two test files and rendered in no email. It counts distinct
@@ -1243,6 +1478,13 @@ class TestScoreboardSection(unittest.TestCase):
     def test_the_scoreboard_states_what_since_is_measured_against(self):
         rows = daily_digest.scoreboard_section([self.arm()], today="2026-12-21")
         self.assertTrue(any("allocation" in r for r in rows))
+
+    def test_a_supervisor_row_fits_the_column_budget(self):
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="24/24")],
+            today="2026-12-21",
+        )
+        self.assertEqual([r for r in rows if len(r) > daily_digest.WIDTH], [])
 
     def test_four_arms_with_six_figure_equities_fit_the_column_budget(self):
         four_big_arms = [
@@ -1385,6 +1627,37 @@ class TestArmsAlarm(unittest.TestCase):
         )
         self.assertIn("PEERS UNSET", alarm)
         self.assertIn("1 ARM(S) STALE", alarm)
+
+    def test_a_supervisor_failure_marks_the_subject(self):
+        """The conids check is the project's own stated highest-value
+        check, and a peer's FAIL used to reach no email at all -- the gap
+        this field exists to close."""
+        alarm = daily_digest.arms_alarm(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        self.assertIn("1 ARM(S) SUPERVISOR FAIL", alarm)
+
+    def test_a_supervisor_warning_does_not_mark_the_subject(self):
+        # Measured on the live quant box's last 30 passes: 24 came back
+        # warn, only 6 fail -- and it is not episodic. check_drawdown
+        # warns at half its limit, and that book sits above half, so the
+        # warning is standing for the foreseeable future. Alarming on
+        # warn would put a marker in the subject on essentially every
+        # day; this bucket must only count a real fail.
+        alarm = daily_digest.arms_alarm(
+            [self.arm(supervisor_outcome="warn", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        self.assertNotIn("SUPERVISOR", alarm)
+
+    def test_a_supervisor_failure_is_not_miscounted_as_stale_or_degraded(self):
+        alarm = daily_digest.arms_alarm(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        self.assertNotIn("STALE", alarm)
+        self.assertNotIn("DEGRADED", alarm)
 
     def test_a_stale_or_unreachable_arm_marks_the_subject(self):
         """The subject is the only part read every day."""

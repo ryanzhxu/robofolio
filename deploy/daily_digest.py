@@ -288,6 +288,19 @@ def arms_alarm(arms: Sequence[dict], today: str) -> str:
     degraded = sum(1 for arm in rows if arm.get("status") == "degraded")
     if degraded:
         parts.append(f"{degraded} ARM(S) DEGRADED")
+    # Only "fail" counts, never "warn" -- measured, not assumed, so a
+    # future reader does not "fix" this into counting warn too. On the
+    # live quant box's last 30 passes, 24 came back warn and only 6
+    # fail. That is not episodic: `check_drawdown` warns at half its
+    # limit, and that book sits above half, so the warning is standing
+    # for the foreseeable future, not tied to any one event like
+    # check_auth's own (much rarer, 6-of-30) IBKR-maintenance warn.
+    # Counting warn into this alarm would put a marker in the subject on
+    # essentially every single day -- the cry-wolf failure a warn/fail
+    # split exists to prevent in the first place.
+    supervisor_failed = sum(1 for arm in rows if arm.get("supervisor_outcome") == "fail")
+    if supervisor_failed:
+        parts.append(f"{supervisor_failed} ARM(S) SUPERVISOR FAIL")
     return "".join(f"{part} \u00b7 " for part in parts)
 
 
@@ -436,6 +449,37 @@ def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
         status = arm.get("status")
         if status and status != "ok":
             out.append(f"    run: {status}"[:WIDTH])
+        # Peer's own supervisor state for the day -- the whole reason this
+        # field was added to the contract. Its hourly conids/reconciliation
+        # checks are box-local and this collector pulls no peer logs, so
+        # without this line a peer's supervisor FAIL reached no mail at
+        # all. Rendered on any non-ok outcome, same as `status` above;
+        # only "fail" marks the subject (see `arms_alarm`), so a `warn`
+        # earned only through IBKR's nightly maintenance window still
+        # shows here without crying wolf there.
+        #
+        # A bare outcome word is named which checks earned it, not just
+        # shown as a ratio: measured on the live quant box, `warn` is not
+        # episodic -- `check_drawdown` warns at half its limit and that
+        # book sits above half, so 24 of its last 30 passes warned for
+        # that one reason alone. Without the name, that standing warning
+        # is indistinguishable from `fill_sources` newly crossing its
+        # own threshold -- the exact silent drift the supervisor exists
+        # to catch -- and both would read as the same word every day,
+        # training the reader to stop looking at this row at all.
+        #
+        # `supervisor_checks` already arrives worst-first (fail before
+        # warn; see arm_summary._nonok_check_names), so the plain
+        # `[:WIDTH]` slice below truncates the *least* serious name off
+        # the end when both don't fit, never the most serious one off
+        # the front. Falls back to the bare ratio when a peer has not
+        # yet carried `supervisor_checks` at all, rather than that row
+        # going silent.
+        supervisor_outcome = arm.get("supervisor_outcome")
+        if supervisor_outcome and supervisor_outcome != "ok":
+            checks = arm.get("supervisor_checks")
+            detail = " ".join(checks) if checks else (arm.get("supervisor_fails") or "?")
+            out.append(f"    supervisor: {supervisor_outcome} {detail}"[:WIDTH])
         closed_dates = arm.get("closed_dates")
         if closed_dates is not None:
             out.append(f"    closed {closed_dates} day(s) to date"[:WIDTH])
@@ -1081,6 +1125,30 @@ def _plausible_arm(parsed) -> bool:
             # `InvalidOperation` regardless.
             if not number.is_finite():
                 return False
+    # `supervisor_outcome`/`supervisor_fails`/`supervisor_checks`: added
+    # when this box started collecting a peer's hourly supervisor
+    # standing. `scoreboard_section` feeds `supervisor_checks` straight
+    # into `" ".join(...)` -- a non-list raises `TypeError` there, and a
+    # bare string is the sneaky case: `str` is itself iterable, so
+    # `" ".join("notalist")` does not raise at all, it just silently
+    # renders "n o t a l i s t" character by character. Both have to be
+    # caught here, the same as a bad `equity` already is, so one peer's
+    # bad shape degrades only that row rather than raising three
+    # functions later and taking every arm in the mail down with it.
+    outcome = parsed.get("supervisor_outcome")
+    # The vocabulary is fixed by runner/supervise.py's own _STATUS_ORDER
+    # (mirrored, not imported, same as arm_summary._OUTCOME_ORDER's own
+    # reasoning for not reaching into that module's private constant).
+    if outcome is not None and outcome not in ("ok", "warn", "fail"):
+        return False
+    fails = parsed.get("supervisor_fails")
+    if fails is not None and not isinstance(fails, str):
+        return False
+    checks = parsed.get("supervisor_checks")
+    if checks is not None and (
+        not isinstance(checks, list) or not all(isinstance(c, str) for c in checks)
+    ):
+        return False
     return True
 
 
