@@ -948,6 +948,58 @@ class TestCollectArms(unittest.TestCase):
 
         self.assertTrue(arms[1]["unreachable"])
 
+    def test_a_non_finite_equity_degrades_the_whole_row(self):
+        # Python's json module accepts bare NaN/Infinity tokens by
+        # default (the same default `arm_summary.py`'s own `json.dumps`
+        # uses), and `Decimal` constructs NaN/Infinity without raising --
+        # so a peer whose own arm_summary ever computes an equity from
+        # something like 0/0 can emit this legitimately, not just a
+        # malicious one. `_plausible_arm`'s "did Decimal(value) raise"
+        # check let this straight through.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            peer = json.dumps({
+                "book": "quant", "allocation": "100000", "equity": bad,
+                "marked_on": "2026-12-21",
+            })
+
+            def runner(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+            arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+            self.assertTrue(arms[1].get("unreachable"), f"equity={bad!r}")
+
+    def test_a_non_finite_allocation_degrades_the_whole_row(self):
+        peer = json.dumps({
+            "book": "quant", "allocation": float("inf"), "equity": "98765.43",
+            "marked_on": "2026-12-21",
+        })
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_non_finite_equity_does_not_break_rendering_downstream(self):
+        # The exact chain the reviewer reproduced: _plausible_arm let a
+        # NaN equity through, _since_allocation's `pct < 0` inside
+        # `arrow_pct` raised `decimal.InvalidOperation`, and nothing in
+        # `main()` guarded `build_lines` -- no email at all.
+        peer = json.dumps({"book": "quant", "equity": float("nan"), "allocation": "100000"})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        try:
+            daily_digest.scoreboard_section(arms, today="2026-12-21")
+            daily_digest.arms_alarm(arms, today="2026-12-21")
+        except Exception as exc:  # pragma: no cover - the failure this pins down
+            self.fail(f"downstream rendering raised {exc!r} instead of degrading")
+
     def test_a_malformed_peer_does_not_break_rendering_downstream(self):
         # The actual failure this pins down: `collect_arms` not raising
         # is not the same as the mail sending -- scoreboard_section and
@@ -1125,3 +1177,89 @@ class TestArmsAlarm(unittest.TestCase):
             [healthy, stale, unreachable], today="2026-12-21"
         )
         self.assertIn("2 ARM(S) STALE", alarm)
+
+
+class TestSendDigest(unittest.TestCase):
+    """The second line of defence: a bad peer field was the first thing
+    that could take the whole mail down (finding 2); this is the guard
+    against the *next* one, whatever it turns out to be, because the
+    fix for one cause only ever covers that one cause.
+    """
+
+    def args(self, **overrides):
+        summary = daily_digest.summarise_run([])
+        summary["lines"] = []
+        base = dict(
+            now_et=datetime(2026, 12, 21, 16, 15, tzinfo=timezone.utc),
+            cfg=SimpleNamespace(
+                book="signal", allocation_usd=Decimal("10000"),
+                drawdown_limit=Decimal("0.10"), take_profit=Decimal("0.05"),
+                account_id="DUR1",
+            ),
+            date_stamp="2026-12-21",
+            summary=summary,
+            state={
+                "equity": None, "cash": None, "stock": None, "high_water": None,
+                "total": None, "unrealised": None, "positions": None, "reconciled": None,
+            },
+            trades=[], trade_count=0, probes=[], checks=["  all ok across 1 pass(es)"],
+            arms=[{
+                "book": "signal", "allocation": "10000", "equity": None,
+                "uninvested": None, "positions": None, "run_date": None,
+                "status": None, "halted": False, "closed_dates": 0, "marked_on": None,
+            }],
+            label=" signal", alarm="", arms_warning="", headline="equity unknown",
+        )
+        base.update(overrides)
+        return base
+
+    def test_a_rendering_bug_still_sends_a_mail_that_says_so(self):
+        """A digest that raises sends nothing, which is worse than a
+        mail that says it broke."""
+        def boom(*a, **k):
+            raise ValueError("boom: forced for the test")
+
+        sent_calls = []
+        def capture(subject, body, html=None):
+            sent_calls.append((subject, body))
+            return True
+
+        lines, sent = daily_digest.send_digest(
+            **self.args(), build=boom, sender=capture
+        )
+
+        self.assertTrue(sent)
+        self.assertEqual(len(sent_calls), 1)
+        subject, body = sent_calls[0]
+        # The subject is the only part read every day -- a failure has
+        # to show there, not only in a body nobody opens because the
+        # subject looked routine.
+        self.assertIn("FAILED", subject)
+        self.assertIn("boom", subject)
+        self.assertTrue(lines)
+
+    def test_a_failed_send_does_not_raise_either(self):
+        def boom(*a, **k):
+            raise ValueError("boom")
+
+        try:
+            lines, sent = daily_digest.send_digest(
+                **self.args(), build=boom, sender=lambda *a, **k: False
+            )
+        except Exception as exc:  # pragma: no cover - the failure this pins down
+            self.fail(f"send_digest raised {exc!r} instead of degrading")
+
+        self.assertFalse(sent)
+
+    def test_a_working_build_sends_normally_without_the_failure_marker(self):
+        sent_calls = []
+        def capture(subject, body, html=None):
+            sent_calls.append((subject, body, html))
+            return True
+
+        lines, sent = daily_digest.send_digest(**self.args(), sender=capture)
+
+        self.assertTrue(sent)
+        self.assertGreater(len(lines), 1)
+        subject = sent_calls[0][0]
+        self.assertNotIn("FAILED", subject)

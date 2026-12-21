@@ -984,8 +984,17 @@ def _plausible_arm(parsed) -> bool:
         value = parsed.get(key)
         if value is not None:
             try:
-                Decimal(value)
+                number = Decimal(value)
             except (TypeError, InvalidOperation):
+                return False
+            # `Decimal` constructs NaN/Infinity/-Infinity without
+            # raising, and `json` accepts the bare tokens for them by
+            # default -- the same default this file's own `arm_summary`
+            # uses to dump its JSON, so a peer whose own arithmetic ever
+            # divides by zero can emit this legitimately. "didn't raise"
+            # is not "usable": `arrow_pct`'s `pct < 0` on a NaN raises
+            # `InvalidOperation` regardless.
+            if not number.is_finite():
                 return False
     return True
 
@@ -1078,18 +1087,56 @@ def main() -> int:
     # filter on it still matches.
     alarm = f"{failed_checks} CHECK(S) FAILED \u00b7 " if failed_checks else ""
     arms_warning = arms_alarm(arms, date_stamp)
-    subject = (
-        f"robofolio{label} {date_stamp}: {arms_warning}{alarm}"
-        f"{trade_count_suffix(trade_count)} \u00b7 {headline}"
-    )
 
-    lines = build_lines(
-        now_et, cfg, summary, state, trades, trade_count, probes, checks, arms
+    lines, sent = send_digest(
+        now_et, cfg, date_stamp, summary, state, trades, trade_count, probes,
+        checks, arms, label, alarm, arms_warning, headline,
     )
-    body = "\n".join(lines) + "\n"
-    sent = notify.send(subject, body, html=to_html(lines, subject))
     print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
     return 0
+
+
+def send_digest(
+    now_et, cfg, date_stamp, summary, state, trades, trade_count, probes,
+    checks, arms, label, alarm, arms_warning, headline,
+    build=build_lines, sender=notify.send,
+) -> tuple[list[str], bool]:
+    """Assemble the message and send it, never letting a rendering bug
+    cost the whole mail.
+
+    This is the second time one bad value has threatened to take the
+    digest down entirely -- the first was a peer's untrusted JSON, fixed
+    at `collect_arms`. A guard scoped to that one cause only ever covers
+    that one cause; the next one will not look like it. So the guard is
+    here instead, around assembly itself: if anything from here to the
+    send raises -- a future arm, a future field, anything -- the mail
+    that goes out says so, rather than not going out. A digest that
+    raises sends nothing, and nothing is indistinguishable from a dead
+    box; a mail that says "I broke" is not.
+    """
+    try:
+        subject = (
+            f"robofolio{label} {date_stamp}: {arms_warning}{alarm}"
+            f"{trade_count_suffix(trade_count)} \u00b7 {headline}"
+        )
+        lines = build(
+            now_et, cfg, summary, state, trades, trade_count, probes, checks, arms
+        )
+        body = "\n".join(lines) + "\n"
+        sent = sender(subject, body, html=to_html(lines, subject))
+    except Exception as exc:
+        # Deliberately not folded into the subject built above: that
+        # subject's own construction is inside this same try, so it may
+        # be exactly what failed. A plain, separately-built fallback is
+        # what still has to reach the reader when everything else can't
+        # be trusted. "FAILED" is placed first so a mail filter watching
+        # for it cannot miss it behind a long exception message.
+        named = f"{type(exc).__name__}: {exc}"
+        lines = [f"  could not render: {named}"[:WIDTH]]
+        body = "\n".join(lines) + "\n"
+        subject = f"robofolio{label} {date_stamp}: DIGEST FAILED TO RENDER \u00b7 {named}"
+        sent = sender(subject, body)
+    return lines, sent
 
 
 if __name__ == "__main__":
