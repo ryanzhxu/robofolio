@@ -28,6 +28,22 @@ cohort together that approximates a holding period; for one that closes
 positions on staggered dates it does not, and counting positions instead
 would overstate it either way -- hence the name.
 
+On a market holiday the latest `runs` row is the outcome-only half: a
+status and no mark. Reporting that row's (null) equity as this arm's
+figure would make every arm read as STALE in the consuming task's email
+on every holiday, which is false and -- cried often enough -- is the kind
+of alarm that trains the reader to stop looking. So `equity`,
+`uninvested`, and `positions` come from the most recent row that actually
+carries a mark (equity is not null), not necessarily the latest row, and
+`marked_on` -- that row's `run_date` -- says which day they describe.
+`run_date` and `status` are unaffected: they still describe the latest
+run, whatever it did. `marked_on` is a key rather than a silent
+fall-back on purpose: showing an earlier day's figure without saying so
+is the failure this whole email exists to avoid. A book with no marked
+row at all (never ran, or marked only with a null equity) reports
+`marked_on: null` right alongside `equity: null`, so "no figure" and "an
+old figure" never look alike.
+
 Opens its own connection read-only (`mode=ro`), the same URI form
 `store.peer_positions` already uses to read a box-mate's book, because
 this script must never be the thing that writes to an arm's database.
@@ -51,12 +67,22 @@ def summary(conn: sqlite3.Connection, cfg: Config) -> dict:
     `equity` and `uninvested` are passed through as the TEXT strings the
     schema stores them as (see runner/store.py's rationale for never using
     REAL), not converted to a number here.
+
+    `run_date`/`status` and `equity`/`uninvested`/`positions`/`marked_on`
+    are read from two separate queries because they can come from two
+    different rows: the latest run describes what happened today, the
+    last *marked* run describes the figures that are actually known.
     """
-    row = conn.execute(
-        "SELECT run_date, status, equity, uninvested, positions"
-        " FROM runs ORDER BY run_date DESC LIMIT 1"
+    latest = conn.execute(
+        "SELECT run_date, status FROM runs ORDER BY run_date DESC LIMIT 1"
     ).fetchone()
-    run_date, status, equity, uninvested, positions = row or (None, None, None, None, None)
+    run_date, status = latest or (None, None)
+
+    marked = conn.execute(
+        "SELECT run_date, equity, uninvested, positions FROM runs"
+        " WHERE equity IS NOT NULL ORDER BY run_date DESC LIMIT 1"
+    ).fetchone()
+    marked_on, equity, uninvested, positions = marked or (None, None, None, None)
 
     closed_dates = conn.execute(
         "SELECT COUNT(DISTINCT run_date) FROM fills"
@@ -73,6 +99,7 @@ def summary(conn: sqlite3.Connection, cfg: Config) -> dict:
         "status": status,
         "halted": killswitch.is_halted(conn),
         "closed_dates": closed_dates,
+        "marked_on": marked_on,
     }
 
 

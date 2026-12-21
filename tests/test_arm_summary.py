@@ -27,7 +27,7 @@ from runner.config import load_config  # noqa: E402
 
 _SUMMARY_KEYS = {
     "book", "allocation", "equity", "uninvested", "positions",
-    "run_date", "status", "halted", "closed_dates",
+    "run_date", "status", "halted", "closed_dates", "marked_on",
 }
 
 
@@ -68,6 +68,47 @@ class TestSummary(ConnTest):
     def test_a_halted_book_says_so(self):
         killswitch.trip(self.conn, "drawdown")
         self.assertTrue(arm_summary.summary(self.conn, self.cfg_quant)["halted"])
+
+    def test_a_holiday_skip_falls_back_to_the_last_marked_run(self):
+        """A market holiday must read as last-marked, not as every field null."""
+        store.log_run_mark(
+            self.conn, "2026-11-25",
+            equity=Decimal("10500.00"), high_water_mark=Decimal("10500.00"),
+            uninvested=Decimal("600.00"), positions=4,
+        )
+        # Thanksgiving: the outcome half only, no mark -- the real shape a
+        # non-trading day leaves behind.
+        store.log_run_outcome(
+            self.conn, "2026-11-26", "skipped", 0, "not a US trading day",
+        )
+        s = arm_summary.summary(self.conn, self.cfg_quant)
+        self.assertEqual(s["run_date"], "2026-11-26")
+        self.assertEqual(s["status"], "skipped")
+        self.assertEqual(s["equity"], "10500.00")
+        self.assertEqual(s["uninvested"], "600.00")
+        self.assertEqual(s["positions"], 4)
+        self.assertEqual(s["marked_on"], "2026-11-25")
+
+    def test_a_book_never_marked_reports_marked_on_as_none(self):
+        """No marked row at all -- even with a run_date present from an
+        outcome-only row -- must leave equity and marked_on both null, so
+        "no figure" stays distinguishable from "an old figure"."""
+        store.log_run_outcome(self.conn, "2026-11-26", "skipped", 0, "holiday")
+        s = arm_summary.summary(self.conn, self.cfg_quant)
+        self.assertIsNone(s["equity"])
+        self.assertIsNone(s["marked_on"])
+        self.assertEqual(s["run_date"], "2026-11-26")
+
+    def test_marked_on_equals_run_date_on_an_ordinary_day(self):
+        store.log_run_mark(
+            self.conn, "2026-12-18",
+            equity=Decimal("10100.00"), high_water_mark=Decimal("10100.00"),
+            uninvested=Decimal("400.00"), positions=2,
+        )
+        store.log_run_outcome(self.conn, "2026-12-18", "ok", 1, "opened AAA")
+        s = arm_summary.summary(self.conn, self.cfg_quant)
+        self.assertEqual(s["marked_on"], s["run_date"])
+        self.assertEqual(s["marked_on"], "2026-12-18")
 
     def test_closed_dates_counts_dates_not_positions(self):
         """Two closes on one date is one date; a third on another date adds one."""
