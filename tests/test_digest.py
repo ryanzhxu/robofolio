@@ -687,6 +687,22 @@ class TestAssembledMessageWidth(unittest.TestCase):
         over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
         self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
 
+    def test_four_arms_naming_their_worst_two_checks_still_fit(self):
+        # The two longest real check names, combined with a non-ok
+        # `status` line on the same arm -- the stacked worst case this
+        # row's truncation has to survive at the assembled-message level,
+        # not just per-block.
+        named_arms = [
+            dict(a, status="degraded", supervisor_outcome="fail",
+                 supervisor_checks=["reconciliation", "fill_sources"])
+            for a in self.FOUR_BIG_ARMS
+        ]
+        lines = self.lines(arms=named_arms)
+        self.assertIn("supervisor: fail reconcilia", "\n".join(lines))
+        self.assertNotIn("fill_sources", "\n".join(lines))
+        over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
+        self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
+
     def test_the_budget_matches_the_narrowest_standard_phone(self):
         # 32 cols x 15px x 0.60 advance + 16 own padding + 32 Mail insets
         # = 336px, inside an iPhone SE's 375px. If WIDTH is raised, this
@@ -1234,6 +1250,58 @@ class TestScoreboardSection(unittest.TestCase):
         self.assertNotIn("supervisor", out)
         self.assertNotIn("None", out)
 
+    def test_a_non_ok_supervisor_names_the_check(self):
+        """A bare "warn" cannot tell the account's standing drawdown
+        warning apart from `fill_sources` newly crossing its threshold --
+        both render as the same word without the check's name."""
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="warn", supervisor_checks=["drawdown"],
+                       supervisor_fails="24/30")],
+            today="2026-12-21",
+        )
+        self.assertIn("supervisor: warn drawdown", "\n".join(rows))
+
+    def test_several_checks_render_worst_first(self):
+        # Short enough that both fit inside WIDTH whole -- the truncation
+        # case (where the second name does not survive at all) is its
+        # own test below.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail",
+                       supervisor_checks=["halt", "auth"],
+                       supervisor_fails="2/24")],
+            today="2026-12-21",
+        )
+        out = "\n".join(rows)
+        self.assertIn("halt", out)
+        self.assertIn("auth", out)
+        self.assertLess(out.index("halt"), out.index("auth"))
+
+    def test_a_long_check_list_is_truncated_without_dropping_the_worst_one(self):
+        # `supervisor_checks` already arrives worst-first (see
+        # arm_summary._nonok_check_names); the row must cut the tail of
+        # that joined string, not reorder or drop its head, so the most
+        # serious check is never the one that disappears.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail",
+                       supervisor_checks=["conids", "reconciliation"],
+                       supervisor_fails="1/24")],
+            today="2026-12-21",
+        )
+        out = "\n".join(rows)
+        self.assertIn("supervisor: fail conids", out)
+        self.assertNotIn("reconciliation", out)
+        self.assertEqual([r for r in rows if len(r) > daily_digest.WIDTH], [])
+
+    def test_a_peer_without_check_names_falls_back_to_the_ratio(self):
+        # An arm-summary from mid-rollout carries supervisor_outcome and
+        # supervisor_fails but not yet supervisor_checks -- the row must
+        # still say something rather than nothing.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(supervisor_outcome="fail", supervisor_fails="2/24")],
+            today="2026-12-21",
+        )
+        self.assertIn("2/24", "\n".join(rows))
+
     def test_the_closed_day_count_is_rendered_and_labelled_by_what_it_counts(self):
         """`closed_dates` was computed, shipped over the wire, asserted
         in two test files and rendered in no email. It counts distinct
@@ -1457,12 +1525,12 @@ class TestArmsAlarm(unittest.TestCase):
         self.assertIn("1 ARM(S) SUPERVISOR FAIL", alarm)
 
     def test_a_supervisor_warning_does_not_mark_the_subject(self):
-        # check_auth deliberately warns rather than fails through IBKR's
-        # nightly maintenance window, which the hourly supervisor runs
-        # through every night -- so a day's aggregate is "warn" on an
-        # entirely ordinary night. Alarming on that would cry wolf daily,
-        # exactly what check_auth's own warn-not-fail choice exists to
-        # avoid; this bucket must only count on a real fail.
+        # Measured on the live quant box's last 30 passes: 24 came back
+        # warn, only 6 fail -- and it is not episodic. check_drawdown
+        # warns at half its limit, and that book sits above half, so the
+        # warning is standing for the foreseeable future. Alarming on
+        # warn would put a marker in the subject on essentially every
+        # day; this bucket must only count a real fail.
         alarm = daily_digest.arms_alarm(
             [self.arm(supervisor_outcome="warn", supervisor_fails="1/24")],
             today="2026-12-21",

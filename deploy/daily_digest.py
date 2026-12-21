@@ -288,13 +288,16 @@ def arms_alarm(arms: Sequence[dict], today: str) -> str:
     degraded = sum(1 for arm in rows if arm.get("status") == "degraded")
     if degraded:
         parts.append(f"{degraded} ARM(S) DEGRADED")
-    # Only "fail" counts, never "warn". check_auth deliberately warns
-    # rather than fails through IBKR's nightly maintenance window
-    # (runner/supervise.py), which every hourly supervisor runs through
-    # every night -- so a day's worst outcome is "warn" on an entirely
-    # ordinary night. Alarming on that here would cry wolf daily, exactly
-    # what check_auth's own warn-not-fail choice exists to prevent one
-    # layer down.
+    # Only "fail" counts, never "warn" -- measured, not assumed, so a
+    # future reader does not "fix" this into counting warn too. On the
+    # live quant box's last 30 passes, 24 came back warn and only 6
+    # fail. That is not episodic: `check_drawdown` warns at half its
+    # limit, and that book sits above half, so the warning is standing
+    # for the foreseeable future, not tied to any one event like
+    # check_auth's own (much rarer, 6-of-30) IBKR-maintenance warn.
+    # Counting warn into this alarm would put a marker in the subject on
+    # essentially every single day -- the cry-wolf failure a warn/fail
+    # split exists to prevent in the first place.
     supervisor_failed = sum(1 for arm in rows if arm.get("supervisor_outcome") == "fail")
     if supervisor_failed:
         parts.append(f"{supervisor_failed} ARM(S) SUPERVISOR FAIL")
@@ -454,10 +457,29 @@ def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
         # only "fail" marks the subject (see `arms_alarm`), so a `warn`
         # earned only through IBKR's nightly maintenance window still
         # shows here without crying wolf there.
+        #
+        # A bare outcome word is named which checks earned it, not just
+        # shown as a ratio: measured on the live quant box, `warn` is not
+        # episodic -- `check_drawdown` warns at half its limit and that
+        # book sits above half, so 24 of its last 30 passes warned for
+        # that one reason alone. Without the name, that standing warning
+        # is indistinguishable from `fill_sources` newly crossing its
+        # own threshold -- the exact silent drift the supervisor exists
+        # to catch -- and both would read as the same word every day,
+        # training the reader to stop looking at this row at all.
+        #
+        # `supervisor_checks` already arrives worst-first (fail before
+        # warn; see arm_summary._nonok_check_names), so the plain
+        # `[:WIDTH]` slice below truncates the *least* serious name off
+        # the end when both don't fit, never the most serious one off
+        # the front. Falls back to the bare ratio when a peer has not
+        # yet carried `supervisor_checks` at all, rather than that row
+        # going silent.
         supervisor_outcome = arm.get("supervisor_outcome")
         if supervisor_outcome and supervisor_outcome != "ok":
-            fails = arm.get("supervisor_fails") or "?"
-            out.append(f"    supervisor: {supervisor_outcome} {fails}"[:WIDTH])
+            checks = arm.get("supervisor_checks")
+            detail = " ".join(checks) if checks else (arm.get("supervisor_fails") or "?")
+            out.append(f"    supervisor: {supervisor_outcome} {detail}"[:WIDTH])
         closed_dates = arm.get("closed_dates")
         if closed_dates is not None:
             out.append(f"    closed {closed_dates} day(s) to date"[:WIDTH])

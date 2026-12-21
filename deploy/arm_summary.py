@@ -84,20 +84,13 @@ SUPERVISOR_LOG = HOME / "supervise.log"
 _OUTCOME_ORDER = ("ok", "warn", "fail")
 
 
-def _supervisor_outcomes(log_path: Path, today: str) -> list[str]:
-    """Every "supervise finished" outcome logged today, oldest first.
+def _todays_supervisor_lines(log_path: Path, today: str) -> list[str]:
+    """Every line `log_path` wrote for `today`, or `[]` if it can't be read.
 
-    Reads only the one line each pass writes last -- "{stamp} supervise
-    finished: {outcome} ({n} checks)" -- not the per-check [FAIL]/[WARN]
-    lines above it. Naming which check failed is `daily_digest.
-    checks_section`'s job for the local arm; a peer's collector has no
-    access to that detail anyway, only the verdict this aggregates.
-
-    Degrades to an empty list -- "no pass has run today" -- on a missing
-    file, an unreadable one, or one with no matching line, rather than
-    raising: a box that has never run the supervisor is a normal state,
-    the same reasoning `summary` already applies to a book that never
-    ran (see `run_date`, above).
+    Shared by the outcome and check-name extraction below -- both need
+    the same day-filtered slice of the log, so the degrade-to-empty
+    behaviour (a missing file, an unreadable one, a decode error) lives
+    here once rather than in each caller.
 
     `today` is matched as a substring of the stamp, the same way
     `daily_digest.todays_entries` matches its own log lines -- the ET
@@ -109,15 +102,67 @@ def _supervisor_outcomes(log_path: Path, today: str) -> list[str]:
         lines = log_path.read_text(errors="replace").splitlines()
     except OSError:
         return []
+    return [line for line in lines if today in line]
+
+
+def _finished_outcomes(lines: list[str]) -> list[str]:
+    """Every "supervise finished" outcome among `lines`, oldest first.
+
+    Reads only the one line each pass writes last -- "{stamp} supervise
+    finished: {outcome} ({n} checks)" -- not the per-check [FAIL]/[WARN]
+    lines `_nonok_check_names` reads below. A pass still mid-flight when
+    the collector runs has no such line and so does not count as having
+    run at all, the same reasoning `checks_section` already applies.
+    """
     outcomes = []
     for line in lines:
-        if today not in line or "supervise finished:" not in line:
+        if "supervise finished:" not in line:
             continue
         tail = line.split("supervise finished:", 1)[1].strip()
         outcome = tail.split(" ", 1)[0] if tail else ""
         if outcome in _OUTCOME_ORDER:
             outcomes.append(outcome)
     return outcomes
+
+
+def _nonok_check_names(lines: list[str]) -> list[str]:
+    """Distinct check names with a [WARN] or [FAIL] line among `lines`,
+    worst-first.
+
+    `supervisor_outcome` already names the day's worst *severity* -- this
+    names *which check*, because a bare "warn" cannot be told apart from
+    another "warn". Measured on the live quant box's last 30 passes: 24
+    were `warn` and 6 were `fail`, and the warn is not episodic --
+    `check_drawdown` warns at half its limit and this book sits above
+    half, so it warns on essentially every pass for the foreseeable
+    future. Without the name, that standing drawdown warning is
+    indistinguishable from `fill_sources` newly crossing its 25%
+    limit-fallback threshold -- the exact silent cost drift the
+    supervisor's own docstring says cost $31.75 on the first live day --
+    and both would render as the same word, every day, which is the
+    "trains the reader to stop looking" failure `checks_section`'s own
+    docstring already warns about.
+
+    Ordered fail-before-warn so that when `daily_digest.scoreboard_section`
+    has to truncate this list to fit its column budget, the name it keeps
+    is always the most serious one -- never whichever happened to sort
+    first alphabetically or appear last in the log. Ties within a
+    severity break by how many of today's passes hit that check, most
+    first, then alphabetically for a stable order -- the same convention
+    `checks_section` already uses for its own per-check ratios.
+    """
+    counts: dict[str, int] = {}
+    fails: set[str] = set()
+    for line in lines:
+        if "[FAIL]" not in line and "[WARN]" not in line:
+            continue
+        # "<stamp> [FAIL] conids: 2 of 60 did not ..." -- the stamp
+        # carries no "]" of its own, so the first one ends the tag.
+        name = line.split("]", 1)[1].strip().partition(":")[0].strip()
+        counts[name] = counts.get(name, 0) + 1
+        if "[FAIL]" in line:
+            fails.add(name)
+    return sorted(counts, key=lambda n: (n not in fails, -counts[n], n))
 
 
 def summary(
@@ -149,13 +194,22 @@ def summary(
     is this field's own "never ran" -- a box that has never run the
     supervisor must not read as a clean bill of health.
 
+    `supervisor_checks` is which checks earned that outcome -- the
+    distinct non-ok check names seen today, worst-first. `warn` alone
+    does not say whether it is the account's standing drawdown warning
+    or something new (`_nonok_check_names` above has the measured
+    numbers); naming the check is what tells those apart. `[]` both when
+    no pass has run today and when every pass that did was clean --
+    `supervisor_outcome` is what tells those two apart.
+
     `supervisor_log` and `today` default to this box's real log and the
     real date so `main` needs no extra wiring; tests pass both explicitly
     to pin the aggregation without depending on the wall clock.
     """
     if today is None:
         today = calendar.now_et().date().isoformat()
-    outcomes = _supervisor_outcomes(supervisor_log, today)
+    lines = _todays_supervisor_lines(supervisor_log, today)
+    outcomes = _finished_outcomes(lines)
     if outcomes:
         supervisor_outcome = max(outcomes, key=_OUTCOME_ORDER.index)
         not_ok = sum(1 for o in outcomes if o != "ok")
@@ -163,6 +217,7 @@ def summary(
     else:
         supervisor_outcome = None
         supervisor_fails = None
+    supervisor_checks = _nonok_check_names(lines)
     latest = conn.execute(
         "SELECT run_date, status FROM runs ORDER BY run_date DESC LIMIT 1"
     ).fetchone()
@@ -192,6 +247,7 @@ def summary(
         "marked_on": marked_on,
         "supervisor_outcome": supervisor_outcome,
         "supervisor_fails": supervisor_fails,
+        "supervisor_checks": supervisor_checks,
     }
 
 
