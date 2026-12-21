@@ -31,6 +31,23 @@ being near highs together.
 
 `BRK-B` is spelled with the hyphen the data providers use;
 `broker.ibkr_symbol` translates it to `BRK B` for the gateway.
+
+**Tickers go stale, and a stale one is invisible rather than loud.** A
+renamed ticker fetches no bars, so the ranking silently drops the name,
+and resolves to no US contract, so nothing could be ordered against it
+anyway. Nothing fails; the universe just quietly gets smaller. The
+supervisor's `conids` check is the only thing that surfaces it, and it
+had been reporting these three for eleven days before anyone read it.
+Measured 2026-12-21 against Yahoo chart, Finnhub quote, and the live
+gateway's `secdef/search`:
+
+    BK   -> BNY    0 bars, no US contract; BNY Mellon's current ticker
+    MMC  -> MRSH   404, quote None; Marsh McLennan's current ticker
+    EQR  -> dropped 1 bar, and no US listing under any name form tried
+
+`EQR` has no successor in the search index, so it is removed rather than
+renamed. If it reappears it can go back in; a name the gateway cannot
+resolve is a name the strategy could never have traded.
 """
 
 UNIVERSE: tuple[str, ...] = (
@@ -48,9 +65,9 @@ UNIVERSE: tuple[str, ...] = (
     "KKR", "APO", "ARES", "AXP", "V", "MA", "COF", "DFS", "SYF", "USB",
     "PNC", "TFC", "MTB", "FITB", "HBAN", "RF", "KEY", "CFG", "ZION", "CMA",
     "ALLY", "AIG", "MET", "PRU", "AFL", "ALL", "PGR", "TRV", "CB", "HIG",
-    "CINF", "L", "WRB", "AON", "MMC", "AJG", "BRO", "ICE", "CME", "NDAQ",
+    "CINF", "L", "WRB", "AON", "MRSH", "AJG", "BRO", "ICE", "CME", "NDAQ",
     "CBOE", "SPGI", "MCO", "MSCI", "FDS", "TROW", "BEN", "IVZ", "AMP", "RJF",
-    "STT", "BK", "NTRS",
+    "STT", "BNY", "NTRS",
     # --- healthcare -------------------------------------------------------
     "JNJ", "PFE", "MRK", "ABBV", "LLY", "BMY", "AMGN", "GILD", "BIIB", "REGN",
     "VRTX", "MRNA", "ZTS", "TMO", "DHR", "ABT", "SYK", "BSX", "MDT", "EW",
@@ -88,7 +105,7 @@ UNIVERSE: tuple[str, ...] = (
     "AES", "SRE", "PCG", "FE", "ETR",
     # --- REITs ------------------------------------------------------------
     "AMT", "CCI", "SBAC", "EQIX", "DLR", "PLD", "SPG", "O", "WELL", "VTR",
-    "AVB", "EQR", "MAA", "ESS", "UDR", "CPT", "INVH", "AMH", "PSA", "EXR",
+    "AVB", "MAA", "ESS", "UDR", "CPT", "INVH", "AMH", "PSA", "EXR",
     "CUBE", "IRM", "VICI", "GLPI",
     # --- telecom, media ---------------------------------------------------
     "T", "VZ", "TMUS", "CMCSA", "CHTR", "DIS", "NFLX", "WBD", "PARA", "FOXA",
