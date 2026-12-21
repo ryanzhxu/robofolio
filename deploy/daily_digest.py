@@ -223,9 +223,19 @@ def _missed_a_trading_day(marked_on: str, today: str) -> bool:
     sees is small -- at most a long weekend plus one holiday -- and a
     calendar lookup per day is simpler to read than it would be to make
     exact.
+
+    A mark dated today or later is returned on before any arithmetic
+    happens. Nothing can have been missed strictly between two days that
+    are not strictly apart, and the early return is also what keeps
+    `date.max` -- which a peer can legitimately report, since
+    `_plausible_arm` can only check that `marked_on` parses -- from
+    raising `OverflowError` on the `+ timedelta(days=1)` below.
     """
-    day = date.fromisoformat(marked_on) + timedelta(days=1)
+    day = date.fromisoformat(marked_on)
     end = date.fromisoformat(today)
+    if day >= end:
+        return False
+    day += timedelta(days=1)
     while day <= end:
         if calendar.is_trading_day(day):
             return True
@@ -974,8 +984,18 @@ def collect_arms(
     which is the one outcome this email exists to prevent. The marker is
     a note about the list, not a row in it, which is why it carries no
     `book` and why the renderers exclude it from their counts.
+
+    `local` goes through `_plausible_arm` too. It was appended unchecked
+    on the reasoning that this box's own database is trustworthy, but
+    `runs.run_date` is TEXT with no CHECK constraint, so a non-ISO date
+    written there raises exactly where a bad peer field used to -- and
+    there is no reason this arm should be trusted more than a peer's.
     """
-    arms = [local]
+    local_book = local.get("book") if isinstance(local, dict) else None
+    arms = [
+        local if _plausible_arm(local)
+        else {"book": local_book or "robofolio", "unreachable": True}
+    ]
     if not peers:
         arms.append({"peers_unconfigured": True})
     for peer in peers:
@@ -1123,11 +1143,10 @@ def main() -> int:
     # sits after the date so the recognisable prefix is unchanged and a
     # filter on it still matches.
     alarm = f"{failed_checks} CHECK(S) FAILED \u00b7 " if failed_checks else ""
-    arms_warning = arms_alarm(arms, date_stamp)
 
     send_digest(
         now_et, cfg, date_stamp, summary, state, trades, trade_count, probes,
-        checks, arms, label, alarm, arms_warning, headline,
+        checks, arms, label, alarm, headline,
     )
     return 0
 
@@ -1140,7 +1159,7 @@ _SUBJECT_EXC_MAX = 120
 
 def send_digest(
     now_et, cfg, date_stamp, summary, state, trades, trade_count, probes,
-    checks, arms, label, alarm, arms_warning, headline,
+    checks, arms, label, alarm, headline,
     build=build_lines, sender=notify.send,
 ) -> tuple[list[str], bool]:
     """Assemble the message and send it, never letting a rendering bug
@@ -1165,8 +1184,17 @@ def send_digest(
     fallback and actually sent mail -- so the log has to say so before
     the exception leaves this function, or the dead-man fires a second,
     false alarm ("nothing ran") on top of the real one ("it failed").
+
+    The arms warning is computed here rather than by `main` for the same
+    reason: outside this `try` it was the one remaining path that could
+    send nothing at all. `_plausible_arm` can only check that a peer's
+    `marked_on` parses, so a peer reporting a date near `date.max` used
+    to raise `OverflowError` in `_missed_a_trading_day` -- escaping
+    `main()` with no email *and* no digest.log line, which leaves the
+    dead-man as the only thing that notices.
     """
     try:
+        arms_warning = arms_alarm(arms, date_stamp)
         subject = (
             f"robofolio{label} {date_stamp}: {arms_warning}{alarm}"
             f"{trade_count_suffix(trade_count)} \u00b7 {headline}"

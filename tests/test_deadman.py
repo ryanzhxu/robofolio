@@ -241,8 +241,9 @@ class TestDigestLogLineFormatPinned(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             daily_digest.send_digest(
-                None, None, "2026-12-20", None, None, None, None, None, None,
-                None, "", "", "", "ok",
+                now_et=None, cfg=None, date_stamp="2026-12-20", summary=None,
+                state=None, trades=None, trade_count=None, probes=None,
+                checks=None, arms=[], label="", alarm="", headline="ok",
                 build=lambda *a, **k: ["x"], sender=lambda *a, **k: True,
             )
         printed = buf.getvalue()
@@ -262,8 +263,9 @@ class TestDigestLogLineFormatPinned(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             daily_digest.send_digest(
-                None, None, "2026-12-20", None, None, None, None, None, None,
-                None, "", "", "", "ok",
+                now_et=None, cfg=None, date_stamp="2026-12-20", summary=None,
+                state=None, trades=None, trade_count=None, probes=None,
+                checks=None, arms=[], label="", alarm="", headline="ok",
                 build=explodes, sender=lambda *a, **k: True,
             )
         printed = buf.getvalue()

@@ -1061,6 +1061,26 @@ class TestCollectArms(unittest.TestCase):
             f"no unconfigured marker in {arms!r}",
         )
 
+    def test_an_unusable_local_arm_degrades_the_same_way_a_peer_does(self):
+        """The local arm was appended unchecked, so a non-ISO `run_date`
+        in the local `runs` table -- TEXT, with no CHECK constraint --
+        raised on the same line a bad peer field used to. There is no
+        reason this box's own book should be trusted more than a peer's.
+        """
+        arms = daily_digest.collect_arms(
+            {"book": "signal", "marked_on": "not-a-date"}, [],
+            runner=lambda *a, **k: None,
+        )
+
+        self.assertTrue(arms[0].get("unreachable"), arms[0])
+        self.assertEqual(arms[0].get("book"), "signal")
+
+    def test_a_usable_local_arm_is_passed_through_untouched(self):
+        arms = daily_digest.collect_arms(
+            self.LOCAL, [], runner=lambda *a, **k: None
+        )
+        self.assertEqual(arms[0], self.LOCAL)
+
     def test_a_configured_peer_adds_no_unconfigured_marker(self):
         def answers(cmd, **kwargs):
             return subprocess.CompletedProcess(
@@ -1251,6 +1271,24 @@ class TestArmsAlarm(unittest.TestCase):
         alarm = daily_digest.arms_alarm([never], today="2026-12-21")
         self.assertIn("1 ARM(S) STALE", alarm)
 
+    def test_a_mark_dated_in_the_future_does_not_raise(self):
+        # `_plausible_arm` only checks that `marked_on` *parses*, so a
+        # peer reporting "9999-12-31" passed it and then raised
+        # OverflowError on `date.fromisoformat(...) + timedelta(days=1)`
+        # -- escaping main() entirely, which meant no email and no
+        # digest.log line at all, the one outcome worse than a gap.
+        alarm = daily_digest.arms_alarm(
+            [self.arm(marked_on="9999-12-31")], today="2026-12-21"
+        )
+        self.assertEqual(alarm, "")
+
+    def test_a_mark_dated_today_or_later_cannot_have_missed_a_day(self):
+        for marked_on in ("2026-12-21", "2026-12-22", "9999-12-31"):
+            with self.subTest(marked_on=marked_on):
+                self.assertFalse(
+                    daily_digest._missed_a_trading_day(marked_on, "2026-12-21")
+                )
+
     def test_an_unconfigured_collector_marks_the_subject(self):
         """Nothing in this repo sets ROBOFOLIO_PEER_ARMS -- it lives in
         ~/.env.<arm>, outside git -- so an unconfigured collector is the
@@ -1319,7 +1357,7 @@ class TestSendDigest(unittest.TestCase):
                 "uninvested": None, "positions": None, "run_date": None,
                 "status": None, "halted": False, "closed_dates": 0, "marked_on": None,
             }],
-            label=" signal", alarm="", arms_warning="", headline="equity unknown",
+            label=" signal", alarm="", headline="equity unknown",
         )
         base.update(overrides)
         return base
@@ -1374,6 +1412,38 @@ class TestSendDigest(unittest.TestCase):
         self.assertGreater(len(lines), 1)
         subject = sent_calls[0][0]
         self.assertNotIn("FAILED", subject)
+
+    def test_the_arms_warning_is_derived_here_rather_than_passed_in(self):
+        """`arms_alarm` ran in `main`, ahead of this call and therefore
+        outside the guard that took three rounds to settle."""
+        stale = dict(self.args()["arms"][0], marked_on="2026-12-17")
+
+        sent_calls = []
+        def capture(subject, body, html=None):
+            sent_calls.append((subject, body))
+            return True
+
+        daily_digest.send_digest(**self.args(arms=[stale]), sender=capture)
+
+        self.assertIn("1 ARM(S) STALE", sent_calls[0][0])
+
+    def test_an_arms_list_that_cannot_be_read_still_sends_a_mail(self):
+        # Outside the guard, anything arms_alarm raised escaped main()
+        # and cost the whole mail *and* the digest.log line the dead-man
+        # reads -- so the operator got neither an email nor an alert
+        # about its absence. Inside it, the same failure mails.
+        sent_calls = []
+        def capture(subject, body, html=None):
+            sent_calls.append((subject, body))
+            return True
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            daily_digest.send_digest(**self.args(arms=[None]), sender=capture)
+
+        self.assertEqual(len(sent_calls), 1)
+        self.assertIn("FAILED", sent_calls[0][0])
+        self.assertIn("digest for 2026-12-21:", out.getvalue())
 
     def test_a_huge_multiline_exception_still_produces_one_bounded_subject(self):
         # "the subject is one line" is a real invariant even though
