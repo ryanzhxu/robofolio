@@ -1263,3 +1263,51 @@ class TestSendDigest(unittest.TestCase):
         self.assertGreater(len(lines), 1)
         subject = sent_calls[0][0]
         self.assertNotIn("FAILED", subject)
+
+    def test_a_huge_multiline_exception_still_produces_one_bounded_subject(self):
+        # "the subject is one line" is a real invariant even though
+        # nothing here enforces a mail header line length -- it can
+        # render oddly in a client, and a future line-based consumer of
+        # digest.log would break on an embedded newline. An exception's
+        # str() has no length limit of its own.
+        def boom(*a, **k):
+            raise ValueError("\n".join(f"line {i}" for i in range(2000)))
+
+        sent_calls = []
+        def capture(subject, body, html=None):
+            sent_calls.append((subject, body))
+            return True
+
+        lines, sent = daily_digest.send_digest(
+            **self.args(), build=boom, sender=capture
+        )
+
+        self.assertTrue(sent)
+        subject = sent_calls[0][0]
+        self.assertNotIn("\n", subject)
+        # Generous relative to any sane cap -- the point is "bounded",
+        # not pinned to one exact number that would make this test as
+        # brittle as the bug it is guarding against.
+        self.assertLess(len(subject), 300)
+        self.assertIn("FAILED", subject)
+
+    def test_a_system_exit_during_assembly_still_sends_and_still_propagates(self):
+        # The docstring promises "anything from here to the send"; a
+        # guard that only catches Exception leaves SystemExit able to
+        # walk straight out with no mail sent -- the exact gap this
+        # function exists to close, just for a narrower class. The fix
+        # must not simply swallow it either: SystemExit's own semantics
+        # (the process actually exiting) have to survive.
+        def boom(*a, **k):
+            raise SystemExit(3)
+
+        sent_calls = []
+        def capture(subject, body, html=None):
+            sent_calls.append((subject, body))
+            return True
+
+        with self.assertRaises(SystemExit):
+            daily_digest.send_digest(**self.args(), build=boom, sender=capture)
+
+        self.assertEqual(len(sent_calls), 1)
+        self.assertIn("FAILED", sent_calls[0][0])

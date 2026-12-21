@@ -1096,6 +1096,12 @@ def main() -> int:
     return 0
 
 
+# Generous for a one-line subject -- long enough that the exception's
+# own message is still legible, short enough that a 5,000-character
+# message (measured) cannot turn a subject line into the entire mail.
+_SUBJECT_EXC_MAX = 120
+
+
 def send_digest(
     now_et, cfg, date_stamp, summary, state, trades, trade_count, probes,
     checks, arms, label, alarm, arms_warning, headline,
@@ -1108,11 +1114,13 @@ def send_digest(
     digest down entirely -- the first was a peer's untrusted JSON, fixed
     at `collect_arms`. A guard scoped to that one cause only ever covers
     that one cause; the next one will not look like it. So the guard is
-    here instead, around assembly itself: if anything from here to the
-    send raises -- a future arm, a future field, anything -- the mail
-    that goes out says so, rather than not going out. A digest that
-    raises sends nothing, and nothing is indistinguishable from a dead
-    box; a mail that says "I broke" is not.
+    here instead, around assembly itself: anything from here to the
+    send that raises -- a future arm, a future field, anything, caught
+    as broadly as `BaseException` so even a `SystemExit` mid-assembly
+    does not slip past it -- gets a mail out before whatever it was is
+    allowed to finish having its say (see the `isinstance` check below).
+    A digest that raises sends nothing, and nothing is indistinguishable
+    from a dead box; a mail that says "I broke" is not.
     """
     try:
         subject = (
@@ -1124,18 +1132,34 @@ def send_digest(
         )
         body = "\n".join(lines) + "\n"
         sent = sender(subject, body, html=to_html(lines, subject))
-    except Exception as exc:
+    except BaseException as exc:
         # Deliberately not folded into the subject built above: that
         # subject's own construction is inside this same try, so it may
         # be exactly what failed. A plain, separately-built fallback is
         # what still has to reach the reader when everything else can't
         # be trusted. "FAILED" is placed first so a mail filter watching
         # for it cannot miss it behind a long exception message.
-        named = f"{type(exc).__name__}: {exc}"
+        #
+        # Collapsed to one line and capped before it ever reaches the
+        # subject: an exception's `str()` has no length or line-count
+        # limit of its own, and "the subject is one line" is a real
+        # invariant even though nothing enforces a mail header's length
+        # -- it can render oddly in a client, and a future line-based
+        # reader of digest.log would break on an embedded newline.
+        named = " ".join(f"{type(exc).__name__}: {exc}".split())[:_SUBJECT_EXC_MAX]
         lines = [f"  could not render: {named}"[:WIDTH]]
         body = "\n".join(lines) + "\n"
         subject = f"robofolio{label} {date_stamp}: DIGEST FAILED TO RENDER \u00b7 {named}"
         sent = sender(subject, body)
+        # `BaseException`, not `Exception`, so a `SystemExit` or
+        # `KeyboardInterrupt` during assembly still gets a mail out --
+        # the gap this whole function exists to close, just for a
+        # narrower class if left at `Exception`. But catching it is not
+        # the same as swallowing it: anything that is not an ordinary
+        # `Exception` keeps its own semantics and propagates once the
+        # mail is on its way.
+        if not isinstance(exc, Exception):
+            raise
     return lines, sent
 
 
