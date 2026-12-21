@@ -272,15 +272,22 @@ def arms_alarm(arms: Sequence[dict], today: str) -> str:
     omitted cannot be stale rows because they are not rows at all, so it
     gets its own phrase rather than being folded into the count.
     """
+    rows = [arm for arm in arms if not arm.get("peers_unconfigured")]
     parts = []
-    if any(arm.get("peers_unconfigured") for arm in arms):
+    if len(rows) != len(arms):
         parts.append("PEERS UNSET")
-    count = sum(
-        1 for arm in arms
-        if not arm.get("peers_unconfigured") and _needs_attention(arm, today)
-    )
-    if count:
-        parts.append(f"{count} ARM(S) STALE")
+    stale = sum(1 for arm in rows if _needs_attention(arm, today))
+    if stale:
+        parts.append(f"{stale} ARM(S) STALE")
+    # Separate from the stale count, not folded into it. A degraded run
+    # still writes its mark, so "STALE" is the wrong word for it, and
+    # the two send the reader to different evidence: a stale arm did not
+    # report, a degraded one reported that its own run went wrong.
+    # "skipped" is deliberately not here -- every arm reports it on
+    # every non-trading day.
+    degraded = sum(1 for arm in rows if arm.get("status") == "degraded")
+    if degraded:
+        parts.append(f"{degraded} ARM(S) DEGRADED")
     return "".join(f"{part} \u00b7 " for part in parts)
 
 
@@ -372,11 +379,20 @@ def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
     missing" failure this task exists to avoid, so every arm gets a row
     here whether or not it answered.
 
-    Deliberately terse: `status`, `positions` and `uninvested` already
-    have a home in the detail section below for the one arm this box
-    runs, and repeating all ten fields for every arm would blow the
-    column budget before the figure that matters -- the equity -- is
-    even on the line.
+    Deliberately terse: `positions` and `uninvested` already have a home
+    in the detail section below for the one arm this box runs, and
+    repeating all ten fields for every arm would blow the column budget
+    before the figure that matters -- the equity -- is even on the line.
+
+    `status` and `closed_dates` do not have that home, which is why both
+    are rendered here. A non-`ok` status is the whole reason `status` is
+    in the contract: a run that degraded at 10:00 still writes its mark,
+    so without this line the evening row is indistinguishable from a
+    healthy one -- and for a peer, whose runner log this box never
+    reads, nothing else in the mail would ever say so. `closed_dates` is
+    labelled "to date" because it counts distinct days with at least one
+    realised exit over the arm's whole life, which is a different
+    quantity from the detail section's `closed` (today's order count).
 
     `collect_arms`'s unconfigured marker is handled before the rows and
     excluded from the count: it says the list below may be incomplete,
@@ -417,6 +433,15 @@ def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
                 # below -- hiding this line exactly on the days that gap
                 # exists is what let the two numbers look like one.
                 out.append(f"    mark {marked_on}"[:WIDTH])
+        status = arm.get("status")
+        if status and status != "ok":
+            out.append(f"    run: {status}"[:WIDTH])
+        closed_dates = arm.get("closed_dates")
+        if closed_dates is not None:
+            out.append(f"    closed {closed_dates} day(s) to date"[:WIDTH])
+        # Kept distinct from the `run:` line above: `status` is what one
+        # run did, `halted` is the killswitch latched on this book until
+        # a human clears it.
         if arm.get("halted"):
             out.append("    HALTED"[:WIDTH])
     return out

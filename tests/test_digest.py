@@ -1156,6 +1156,49 @@ class TestScoreboardSection(unittest.TestCase):
         rows = daily_digest.scoreboard_section([self.arm(halted=True)], today="2026-12-21")
         self.assertIn("HALT", "\n".join(rows))
 
+    def test_a_degraded_arm_does_not_render_a_clean_row(self):
+        """`status` was in the contract deliberately and read nowhere.
+        A peer whose run degraded at 10:00 -- an unauthenticated gateway,
+        an unreachable screener, accumulated run failures -- still writes
+        its mark, so the evening row looked exactly like a healthy one.
+        The local arm's degradation surfaces through `problems_section`
+        from the runner log; the collector pulls no peer logs, so for a
+        peer it surfaced nowhere at all."""
+        rows = daily_digest.scoreboard_section(
+            [self.arm(status="degraded")], today="2026-12-21"
+        )
+        self.assertIn("degraded", "\n".join(rows))
+
+    def test_a_skipped_arm_also_states_its_status(self):
+        rows = daily_digest.scoreboard_section(
+            [self.arm(status="skipped")], today="2026-12-21"
+        )
+        self.assertIn("skipped", "\n".join(rows))
+
+    def test_an_ok_arm_says_nothing_about_its_status(self):
+        rows = daily_digest.scoreboard_section(
+            [self.arm(status="ok")], today="2026-12-21"
+        )
+        self.assertNotIn("run:", "\n".join(rows))
+
+    def test_the_closed_day_count_is_rendered_and_labelled_by_what_it_counts(self):
+        """`closed_dates` was computed, shipped over the wire, asserted
+        in two test files and rendered in no email. It counts distinct
+        days with at least one realised exit over the arm's whole life,
+        which is a different quantity from the detail section's `closed`
+        -- that one is today's order count."""
+        rows = daily_digest.scoreboard_section(
+            [self.arm(closed_dates=7)], today="2026-12-21"
+        )
+        self.assertIn("closed 7 day(s) to date", "\n".join(rows))
+
+    def test_a_four_digit_closed_day_count_still_fits(self):
+        rows = daily_digest.scoreboard_section(
+            [self.arm(closed_dates=1234)], today="2026-12-21"
+        )
+        self.assertIn("closed 1234 day(s) to date", "\n".join(rows))
+        self.assertEqual([r for r in rows if len(r) > daily_digest.WIDTH], [])
+
     def test_an_unconfigured_collector_says_so_rather_than_looking_complete(self):
         """A collector that was never told about its peers used to render
         a single clean row and nothing else -- a complete-looking digest
@@ -1270,6 +1313,34 @@ class TestArmsAlarm(unittest.TestCase):
         never = self.arm(equity=None, marked_on=None)
         alarm = daily_digest.arms_alarm([never], today="2026-12-21")
         self.assertIn("1 ARM(S) STALE", alarm)
+
+    def test_a_degraded_arm_marks_the_subject(self):
+        """A degraded run still writes its mark, so the stale/unreachable
+        test cannot see it -- but the arm it describes is exactly as
+        untrustworthy at face value, and for a peer nothing else in this
+        mail says so."""
+        alarm = daily_digest.arms_alarm(
+            [self.arm(status="degraded")], today="2026-12-21"
+        )
+        self.assertIn("1 ARM(S) DEGRADED", alarm)
+
+    def test_a_degraded_arm_is_not_miscounted_as_stale(self):
+        # Different words because they send the reader to different
+        # evidence: a stale arm did not report, a degraded one reported
+        # that its own run went wrong.
+        alarm = daily_digest.arms_alarm(
+            [self.arm(status="degraded")], today="2026-12-21"
+        )
+        self.assertNotIn("STALE", alarm)
+
+    def test_a_skipped_arm_is_not_an_alarm(self):
+        # Every arm reports status "skipped" on a non-trading day, and
+        # an alarm on every holiday is the cried-wolf failure this
+        # project already names.
+        self.assertEqual(
+            daily_digest.arms_alarm([self.arm(status="skipped")], today="2026-12-21"),
+            "",
+        )
 
     def test_a_mark_dated_in_the_future_does_not_raise(self):
         # `_plausible_arm` only checks that `marked_on` *parses*, so a
