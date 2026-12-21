@@ -52,6 +52,16 @@ a confirmed stale date would, rather than staying silent because the
 *cause* of the silence could not be determined. Silence is the one
 failure this script exists to catch, so silence must never be its own
 response to not knowing.
+
+An *unset* host is the one exception, and it is not an exception to that
+rule but a case outside it: with no `ROBOFOLIO_DEADMAN_HOST` there is no
+collector being watched, so "DIGEST NOT SEEN" is not a cautious reading
+of ambiguous evidence, it is a false claim about a box this script was
+never pointed at. Mailing it every weekday evening of the manual setup
+window -- while the digest arrives perfectly -- is the cried-wolf
+failure this codebase names explicitly. So an unset host logs and
+returns without mailing; the missing configuration surfaces in the
+collector's own email instead, which is where a setup error belongs.
 """
 
 import os
@@ -131,7 +141,14 @@ def check(host: str, today: str, runner=subprocess.run, sender=notify.send) -> b
     `today` is passed in rather than computed here so the comparison is
     exact and deterministic in a test; `main` supplies the real Eastern
     date for the real run.
+
+    An empty `host` returns without mailing and without an ssh: see the
+    module docstring -- there is no collector to call dead, and the
+    collector's own email is where a missing setting surfaces.
     """
+    if not host:
+        print("deadman: ROBOFOLIO_DEADMAN_HOST is unset; no collector to check")
+        return False
     seen = last_digest_date(host, runner=runner)
     if seen == today:
         return False

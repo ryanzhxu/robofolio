@@ -12,7 +12,8 @@ Four things this pins down, per the project's explicit ruling:
    this script exists to catch;
 4. anything that makes the marker unreadable (a dead ssh, a timeout, a
    nonzero exit, output that matches nothing) mails too, because
-   "cannot tell" and "dead" must read the same to the operator.
+   "cannot tell" and "dead" must read the same to the operator -- but an
+   *unset* host is neither, and stays silent.
 """
 
 import subprocess
@@ -158,6 +159,33 @@ class TestCheck(unittest.TestCase):
         self.assertTrue(mailed)
         self.assertEqual(len(sender.calls), 1)
         self.assertIn("2026-12-20", sender.calls[0][0])
+
+    def test_an_unset_host_says_so_rather_than_claiming_the_digest_is_dead(self):
+        # Mid-setup, ROBOFOLIO_DEADMAN_HOST is empty and `ssh ""` exits
+        # nonzero, which used to mail "DIGEST NOT SEEN" every weekday
+        # evening while the digest was arriving perfectly. A daily false
+        # alarm on the one trustworthy channel trains the reader to stop
+        # looking -- the exact failure this project already names.
+        sender = _Sender()
+
+        mailed = deadman.check("", "2026-12-20", runner=_ok(""), sender=sender)
+
+        self.assertFalse(mailed)
+        self.assertEqual(sender.calls, [])
+
+    def test_an_unset_host_never_even_reaches_ssh(self):
+        # `last_digest_date` collapses every ssh failure to None, so an
+        # assertion raised inside the runner would be swallowed -- the
+        # call has to be counted from outside instead.
+        attempts = []
+
+        def spy(cmd, **kwargs):
+            attempts.append(cmd)
+            return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="")
+
+        deadman.check("", "2026-12-20", runner=spy, sender=_Sender())
+
+        self.assertEqual(attempts, [])
 
     def test_it_mails_rather_than_raising_when_the_marker_is_unreadable(self):
         """An unreadable marker is indistinguishable from a dead
