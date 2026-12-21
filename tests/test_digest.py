@@ -8,6 +8,8 @@ account* rather than quoting a log back, so a silent failure here reads as
 two must never look alike, which is what most of this file pins down.
 """
 
+import contextlib
+import io
 import json
 import subprocess
 import tempfile
@@ -1311,3 +1313,51 @@ class TestSendDigest(unittest.TestCase):
 
         self.assertEqual(len(sent_calls), 1)
         self.assertIn("FAILED", sent_calls[0][0])
+
+    def test_a_system_exit_still_logs_before_propagating(self):
+        # `main()`'s print is what a later task's dead-man reads from
+        # digest.log to decide whether the digest ran. On this path it
+        # did -- a fallback mail actually went out -- so the log has to
+        # say so before the exception leaves `send_digest`, or the
+        # operator gets the FAILED-TO-RENDER mail *and* a dead-man alert
+        # claiming nothing ran at all, which is false: the process did
+        # its work.
+        def boom(*a, **k):
+            raise SystemExit(3)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                daily_digest.send_digest(
+                    **self.args(), build=boom, sender=lambda *a, **k: True
+                )
+
+        printed = out.getvalue()
+        self.assertIn("digest for 2026-12-21:", printed)
+        self.assertIn("sent=True", printed)
+
+    def test_the_fallback_body_carries_the_exception_across_multiple_lines(self):
+        # Round 2 left the body at one line -- "  could not render:
+        # ValueError:" -- which ran out of room before any of the
+        # actual message appeared, and never said FAILED at all (only
+        # the subject did). The body is decoration without the content
+        # a reader who opens the mail is there to act on.
+        message = "x" * 300
+        def boom(*a, **k):
+            raise ValueError(message)
+
+        sent_calls = []
+        def capture(subject, body, html=None):
+            sent_calls.append((subject, body))
+            return True
+
+        daily_digest.send_digest(**self.args(), build=boom, sender=capture)
+
+        body = sent_calls[0][1]
+        lines = body.splitlines()
+        self.assertGreater(len(lines), 1)
+        for line in lines:
+            self.assertLessEqual(len(line), daily_digest.WIDTH)
+        self.assertIn("FAILED", body)
+        # The capped exception text itself, not just a label naming it.
+        self.assertIn("x" * 20, body)

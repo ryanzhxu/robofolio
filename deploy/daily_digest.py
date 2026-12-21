@@ -1088,11 +1088,10 @@ def main() -> int:
     alarm = f"{failed_checks} CHECK(S) FAILED \u00b7 " if failed_checks else ""
     arms_warning = arms_alarm(arms, date_stamp)
 
-    lines, sent = send_digest(
+    send_digest(
         now_et, cfg, date_stamp, summary, state, trades, trade_count, probes,
         checks, arms, label, alarm, arms_warning, headline,
     )
-    print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
     return 0
 
 
@@ -1121,6 +1120,14 @@ def send_digest(
     allowed to finish having its say (see the `isinstance` check below).
     A digest that raises sends nothing, and nothing is indistinguishable
     from a dead box; a mail that says "I broke" is not.
+
+    Also owns the `digest for {date}: {n} line(s), sent={sent}` print a
+    later task's dead-man reads from `digest.log`, rather than leaving
+    it to `main`, specifically so it still runs on the path that
+    re-raises. On that path the process did do its work -- it built a
+    fallback and actually sent mail -- so the log has to say so before
+    the exception leaves this function, or the dead-man fires a second,
+    false alarm ("nothing ran") on top of the real one ("it failed").
     """
     try:
         subject = (
@@ -1141,25 +1148,36 @@ def send_digest(
         # for it cannot miss it behind a long exception message.
         #
         # Collapsed to one line and capped before it ever reaches the
-        # subject: an exception's `str()` has no length or line-count
-        # limit of its own, and "the subject is one line" is a real
-        # invariant even though nothing enforces a mail header's length
-        # -- it can render oddly in a client, and a future line-based
-        # reader of digest.log would break on an embedded newline.
+        # subject or the body: an exception's `str()` has no length or
+        # line-count limit of its own, and "the subject is one line" is
+        # a real invariant even though nothing enforces a mail header's
+        # length -- it can render oddly in a client, and a future
+        # line-based reader of digest.log would break on an embedded
+        # newline.
         named = " ".join(f"{type(exc).__name__}: {exc}".split())[:_SUBJECT_EXC_MAX]
-        lines = [f"  could not render: {named}"[:WIDTH]]
-        body = "\n".join(lines) + "\n"
         subject = f"robofolio{label} {date_stamp}: DIGEST FAILED TO RENDER \u00b7 {named}"
+        # The body carries the same capped text the subject does, not
+        # just a label naming it -- one line ("  could not render:
+        # ValueError:") ran out of room before any of the message
+        # itself appeared, which left the body pure decoration for a
+        # reader who opened the mail rather than reading the subject.
+        lines = ["  DIGEST FAILED TO RENDER"[:WIDTH]]
+        lines += [f"  {row}" for row in textwrap.wrap(named, WIDTH - 2)]
+        body = "\n".join(lines) + "\n"
         sent = sender(subject, body)
+        print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
         # `BaseException`, not `Exception`, so a `SystemExit` or
         # `KeyboardInterrupt` during assembly still gets a mail out --
         # the gap this whole function exists to close, just for a
         # narrower class if left at `Exception`. But catching it is not
         # the same as swallowing it: anything that is not an ordinary
         # `Exception` keeps its own semantics and propagates once the
-        # mail is on its way.
+        # mail -- and the log line above, which must precede it -- are
+        # both already done.
         if not isinstance(exc, Exception):
             raise
+        return lines, sent
+    print(f"digest for {date_stamp}: {len(lines)} line(s), sent={sent}")
     return lines, sent
 
 
