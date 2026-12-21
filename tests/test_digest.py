@@ -1516,6 +1516,30 @@ class TestSendDigest(unittest.TestCase):
         self.assertIn("FAILED", sent_calls[0][0])
         self.assertIn("digest for 2026-12-21:", out.getvalue())
 
+    def test_the_check_alarm_survives_a_phone_preview(self):
+        """Measured with the arms warning placed first: `CHECK(S) FAILED`
+        began at character 47, outside the ~40 characters of subject a
+        phone shows in a preview. The check alarm is the pre-existing
+        one and the one a filter already watches for, so it goes first.
+        """
+        stale = dict(self.args()["arms"][0], marked_on="2026-12-17")
+
+        sent_calls = []
+        def capture(subject, body, html=None):
+            sent_calls.append((subject, body))
+            return True
+
+        daily_digest.send_digest(
+            **self.args(arms=[stale], alarm="1 CHECK(S) FAILED · "),
+            sender=capture,
+        )
+
+        subject = sent_calls[0][0]
+        # Both markers still present -- the fix is the order, not
+        # dropping one of them.
+        self.assertIn("ARM(S) STALE", subject)
+        self.assertLess(subject.index("CHECK(S) FAILED"), 40, subject)
+
     def test_a_huge_multiline_exception_still_produces_one_bounded_subject(self):
         # "the subject is one line" is a real invariant even though
         # nothing here enforces a mail header line length -- it can

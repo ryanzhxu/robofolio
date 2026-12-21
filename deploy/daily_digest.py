@@ -1220,8 +1220,14 @@ def send_digest(
     """
     try:
         arms_warning = arms_alarm(arms, date_stamp)
+        # The check alarm goes ahead of the arms warning. Measured the
+        # other way round, `CHECK(S) FAILED` began at character 47 --
+        # outside the ~40 characters of subject a phone shows in a
+        # preview, which is where this alarm has to be read if it is
+        # going to be read at all. It is also the marker a mail filter
+        # already watches for.
         subject = (
-            f"robofolio{label} {date_stamp}: {arms_warning}{alarm}"
+            f"robofolio{label} {date_stamp}: {alarm}{arms_warning}"
             f"{trade_count_suffix(trade_count)} \u00b7 {headline}"
         )
         lines = build(
