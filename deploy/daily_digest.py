@@ -48,11 +48,14 @@ same reason the trade list does: a digest that fails to send reports
 nothing at all, which is worse than a digest with a gap in it.
 """
 
+import json
 import os
 import sqlite3
+import subprocess
 import sys
 import textwrap
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable
@@ -60,7 +63,8 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from runner import broker, finnhub, notify, store  # noqa: E402
+from deploy import arm_summary  # noqa: E402
+from runner import broker, calendar, finnhub, notify, store  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 HOME = Path.home() / "robofolio"
@@ -205,6 +209,60 @@ def trade_count_suffix(count: int | None) -> str:
     return f"{count} trade" if count == 1 else f"{count} trades"
 
 
+def _missed_a_trading_day(marked_on: str, today: str) -> bool:
+    """True if a trading day fell strictly between `marked_on` and `today`.
+
+    This is the line between a holiday and a dead arm. `arm_summary`
+    already carries the last real mark forward through a market holiday,
+    naming the day it is from in `marked_on` -- so a gap that spans only
+    weekend/holiday days is expected and must not alarm, or every holiday
+    would train the reader to ignore the subject. A gap that spans a real
+    trading day means the arm should have marked again and did not.
+
+    Walked day by day rather than computed, because the gap this ever
+    sees is small -- at most a long weekend plus one holiday -- and a
+    calendar lookup per day is simpler to read than it would be to make
+    exact.
+    """
+    day = date.fromisoformat(marked_on) + timedelta(days=1)
+    end = date.fromisoformat(today)
+    while day <= end:
+        if calendar.is_trading_day(day):
+            return True
+        day += timedelta(days=1)
+    return False
+
+
+def _needs_attention(arm: dict, today: str) -> bool:
+    """True if `arm`'s row is something other than an unremarkable day.
+
+    Three cases collapse into one: unreachable (the ssh failed), never
+    marked (no `marked_on` at all -- a book that has never once recorded
+    a figure), and marked but behind a trading day it should have caught
+    up to. All three are the same failure from the reader's point of
+    view -- "this row cannot be trusted at face value" -- so the subject
+    treats them alike even though the body explains which one it was.
+    """
+    if arm.get("unreachable"):
+        return True
+    marked_on = arm.get("marked_on")
+    if marked_on is None:
+        return True
+    return _missed_a_trading_day(marked_on, today)
+
+
+def arms_alarm(arms: Sequence[dict], today: str) -> str:
+    """The subject-line phrase for arms needing a look, or "" if none do.
+
+    The subject is the only part of this mail read every day -- a stale
+    or unreachable arm has to show there, not only in the scoreboard
+    below it, or an email that looks complete at a glance is exactly the
+    failure this task exists to avoid.
+    """
+    count = sum(1 for arm in arms if _needs_attention(arm, today))
+    return f"{count} ARM(S) STALE \u00b7 " if count else ""
+
+
 # 32 columns at 15px. The previous attempt said 36 at 16px and still
 # wrapped on an iPhone 13 Pro, because it budgeted for this layout's own
 # padding and forgot that iOS Mail adds its own message insets of about
@@ -267,6 +325,61 @@ def _fmt(value, places: int = 2, width: int = 0) -> str:
     if value is None:
         return "-".rjust(width)
     return f"{value:,.{places}f}".rjust(width)
+
+
+def _since_allocation(arm: dict) -> str:
+    """`arm`'s equity against its own allocation, as a signed percentage.
+
+    Against allocation, not a since-inception high-water mark, and that
+    has to be said rather than assumed: the quant book's allocation is
+    temporarily 110,000 rather than 100,000 while it rotates back down
+    from an overspend, so a figure measured against the wrong base would
+    read as a loss that is not actually one until that is restored.
+    """
+    equity, allocation = arm.get("equity"), arm.get("allocation")
+    if equity is None or not allocation:
+        return "-"
+    pct = (Decimal(equity) / Decimal(allocation) - 1) * 100
+    return arrow_pct(pct)
+
+
+def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
+    """One row per arm: its book, its equity, and its move since allocation.
+
+    Placed above the existing single-arm detail -- an email with four
+    arms and the body of one is the "looks complete when an arm is
+    missing" failure this task exists to avoid, so every arm gets a row
+    here whether or not it answered.
+
+    Deliberately terse: `status`, `positions`, `uninvested` and
+    `closed_dates` already have a home in the detail section below for
+    the one arm this box runs, and repeating all ten fields for every
+    arm would blow the column budget before the figure that matters --
+    the equity -- is even on the line.
+    """
+    out = heading("ARMS", len(arms), heavy=True)
+    out.append("  since % vs. own allocation"[:WIDTH])
+    for arm in arms:
+        label = (arm.get("book") or "?")[:8]
+        if arm.get("unreachable"):
+            out.append(f"  {label:<8} (unreachable)"[:WIDTH])
+            continue
+        equity = arm.get("equity")
+        if equity is None:
+            out.append(f"  {label:<8} (no data yet)"[:WIDTH])
+        else:
+            out.append((
+                f"  {label:<8}{_fmt(Decimal(equity), 2, 11)} "
+                f"{_since_allocation(arm)}%"
+            )[:WIDTH])
+            marked_on = arm.get("marked_on")
+            if marked_on and marked_on != today:
+                # Figures from a day other than today -- a market holiday
+                # most often -- must say so rather than pass as current.
+                out.append(f"    as of {marked_on}"[:WIDTH])
+        if arm.get("halted"):
+            out.append("    HALTED"[:WIDTH])
+    return out
 
 
 def portfolio_section(
@@ -765,8 +878,74 @@ def gather(cfg, date_stamp: str) -> dict:
     return out
 
 
+# A hung ssh has to become an unreachable arm within one digest run, not a
+# digest that never sends -- the same reasoning as the broker and Finnhub
+# timeouts already in this file, just for a transport that previously had
+# no reason to exist here.
+SSH_TIMEOUT = 10
+
+
+def local_arm(cfg) -> dict:
+    """This box's own standing, computed in-process rather than over SSH.
+
+    Reuses `arm_summary.summary` rather than reshaping `gather`'s output:
+    the scoreboard puts every arm's figure side by side, and deriving the
+    local row from `gather`'s live broker/Finnhub view while every peer's
+    row comes from its last *marked* run would leave two different
+    numbers both claiming to be "this arm's equity" on the same line.
+    One source for the row shape keeps the comparison honest.
+
+    Guarded like every other lookup in this file: an unreadable local
+    database renders the same unreachable shape a peer would, rather than
+    raising and losing the whole mail.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{cfg.db_path}?mode=ro", uri=True)
+    except Exception:
+        return {"book": cfg.book or "robofolio", "unreachable": True}
+    try:
+        return arm_summary.summary(conn, cfg)
+    except Exception:
+        return {"book": cfg.book or "robofolio", "unreachable": True}
+    finally:
+        conn.close()
+
+
+def collect_arms(
+    local: dict, peers: Sequence[str], runner=subprocess.run
+) -> list[dict]:
+    """Every arm's standing: `local` first, then each `host:arm` peer.
+
+    Transport is `ssh <host> arm-summary`, run against a key pinned in
+    the peer's authorized_keys with command="...", so a leaked credential
+    can do nothing but print that JSON. Never raises -- the same rule
+    `gather` already holds for its own lookups, because a digest that
+    raises sends nothing, and nothing is worse than a gap.
+
+    The `arm` half of `host:arm` is what labels an unreachable row: when
+    nothing comes back, the peer's own `book` field is exactly the thing
+    that did not arrive, so the only name left to show is the one the
+    operator gave it when wiring ROBOFOLIO_PEER_ARMS up.
+    """
+    arms = [local]
+    for peer in peers:
+        host, _, arm_name = peer.partition(":")
+        try:
+            result = runner(
+                ["ssh", host, "arm-summary"],
+                capture_output=True, text=True, timeout=SSH_TIMEOUT,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr or "ssh exited nonzero")
+            arms.append(json.loads(result.stdout))
+        except Exception:
+            arms.append({"book": arm_name or host, "unreachable": True})
+    return arms
+
+
 def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
-                trade_count, probes: list[str], checks: list[str]) -> list[str]:
+                trade_count, probes: list[str], checks: list[str],
+                arms: Sequence[dict]) -> list[str]:
     """The whole message as lines.
 
     Separate from `main` so the column budget can be asserted against the
@@ -786,6 +965,11 @@ def build_lines(now_et, cfg, summary: dict, state: dict, trades: list[str],
         f"{summary['verdict']}",
         "",
     ]
+    # Above the existing single-arm detail, not folded into it: the
+    # scoreboard is every arm accounted for, the detail below is still
+    # only this box's own.
+    lines += scoreboard_section(arms, now_et.date().isoformat())
+    lines += [""]
     lines += portfolio_section(
         state["equity"], state["cash"], state["stock"], state["high_water"],
         state["total"], state["unrealised"], cfg.allocation_usd,
@@ -824,6 +1008,14 @@ def main() -> int:
     for title, path in SOURCES[1:]:
         probes += probe_line(title, path, date_stamp)
     checks, failed_checks = checks_section(todays_entries(SUPERVISOR_LOG, date_stamp))
+    # Empty by default: a box whose ~/.env predates this still mails just
+    # its own arm, unchanged, the same fallback ROBOFOLIO_PEER_DB_PATHS
+    # already uses.
+    peers = [
+        p.strip() for p in (os.environ.get("ROBOFOLIO_PEER_ARMS") or "").split(",")
+        if p.strip()
+    ]
+    arms = collect_arms(local_arm(cfg), peers)
 
     equity = state["equity"]
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"
@@ -838,13 +1030,14 @@ def main() -> int:
     # sits after the date so the recognisable prefix is unchanged and a
     # filter on it still matches.
     alarm = f"{failed_checks} CHECK(S) FAILED \u00b7 " if failed_checks else ""
+    arms_warning = arms_alarm(arms, date_stamp)
     subject = (
-        f"robofolio{label} {date_stamp}: {alarm}"
+        f"robofolio{label} {date_stamp}: {arms_warning}{alarm}"
         f"{trade_count_suffix(trade_count)} \u00b7 {headline}"
     )
 
     lines = build_lines(
-        now_et, cfg, summary, state, trades, trade_count, probes, checks
+        now_et, cfg, summary, state, trades, trade_count, probes, checks, arms
     )
     body = "\n".join(lines) + "\n"
     sent = notify.send(subject, body, html=to_html(lines, subject))

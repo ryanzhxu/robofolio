@@ -8,6 +8,8 @@ account* rather than quoting a log back, so a silent failure here reads as
 two must never look alike, which is what most of this file pins down.
 """
 
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -570,7 +572,25 @@ class TestAssembledMessageWidth(unittest.TestCase):
     phone, which is why the assembly is now a function.
     """
 
-    def lines(self, book="", **overrides):
+    # Four arms, each with a six-figure equity near its own allocation --
+    # the shape `collect_arms` actually produces once the two arms coming
+    # after signal and quant exist.
+    FOUR_BIG_ARMS = [
+        {"book": "signal", "allocation": "100000", "equity": "103589.15",
+         "uninvested": "12000", "positions": 4, "run_date": "2026-11-19",
+         "status": "ok", "halted": False, "closed_dates": 3, "marked_on": "2026-11-19"},
+        {"book": "quant", "allocation": "110000", "equity": "108234.50",
+         "uninvested": "8000", "positions": 6, "run_date": "2026-11-19",
+         "status": "ok", "halted": False, "closed_dates": 9, "marked_on": "2026-11-19"},
+        {"book": "momentum", "allocation": "100000", "equity": "97654.32",
+         "uninvested": "5000", "positions": 2, "run_date": "2026-11-19",
+         "status": "ok", "halted": True, "closed_dates": 1, "marked_on": "2026-11-19"},
+        {"book": "swingx", "allocation": "100000", "equity": "102345.67",
+         "uninvested": "3000", "positions": 1, "run_date": "2026-11-19",
+         "status": "ok", "halted": False, "closed_dates": 0, "marked_on": "2026-11-17"},
+    ]
+
+    def lines(self, book="", arms=None, **overrides):
         label = book  # a class body cannot assign `book = book`
 
         class Cfg:
@@ -609,7 +629,7 @@ class TestAssembledMessageWidth(unittest.TestCase):
         return daily_digest.build_lines(
             datetime(2026, 11, 19, 16, 15, tzinfo=timezone.utc), Cfg(),
             summary, state, trades, 1, probes or ["  Probe          ran 1x"],
-            checks,
+            checks, self.FOUR_BIG_ARMS if arms is None else arms,
         )
 
     def test_the_book_label_does_not_overflow_the_budget(self):
@@ -737,3 +757,266 @@ class TestGatherReconciliation(unittest.TestCase):
         # must not look alike. The rest of the mail still sends.
         self.assertIsNone(state["reconciled"])
         self.assertEqual(state["cash"], Decimal("5000"))
+
+
+class TestLocalArm(unittest.TestCase):
+    """The local row, read in-process rather than over SSH.
+
+    `collect_arms` needs the local arm already in the ten-key shape
+    `arm_summary` defines, and this is what produces it -- by calling
+    straight into `arm_summary.summary` rather than re-deriving the same
+    shape from `gather`'s different, live-quoted view.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def cfg(self, db_path: str):
+        return SimpleNamespace(db_path=db_path, book="signal", allocation_usd=Decimal("100000"))
+
+    def test_a_readable_book_reports_its_own_standing(self):
+        path = str(Path(self.tmp.name) / "own.db")
+        conn = store.connect(path)
+        store.init_schema(conn)
+        store.log_run_mark(conn, "2026-12-21", "103589.15", "105000", "12000", 4)
+        store.log_run_outcome(conn, "2026-12-21", "ok", 3, "3 action(s)")
+        conn.close()
+
+        arm = daily_digest.local_arm(self.cfg(path))
+
+        self.assertEqual(arm["book"], "signal")
+        self.assertEqual(arm["equity"], "103589.15")
+        self.assertEqual(arm["marked_on"], "2026-12-21")
+        self.assertNotIn("unreachable", arm)
+
+    def test_a_missing_database_degrades_to_unreachable(self):
+        # A read-only connection to a path that has never been created,
+        # same failure class as a peer that never answers ssh.
+        absent = str(Path(self.tmp.name) / "never-created.db")
+
+        arm = daily_digest.local_arm(self.cfg(absent))
+
+        self.assertTrue(arm["unreachable"])
+        self.assertEqual(arm["book"], "signal")
+
+    def test_a_corrupt_database_degrades_rather_than_raising(self):
+        corrupt = Path(self.tmp.name) / "corrupt.db"
+        corrupt.write_bytes(b"this is not a database")
+
+        try:
+            arm = daily_digest.local_arm(self.cfg(str(corrupt)))
+        except Exception as exc:  # pragma: no cover - the failure this pins down
+            self.fail(f"local_arm raised {exc!r} instead of degrading")
+
+        self.assertTrue(arm["unreachable"])
+
+
+class TestCollectArms(unittest.TestCase):
+    """The peer half of the scoreboard: one ssh per `host:arm` in
+    ROBOFOLIO_PEER_ARMS, none of which may take the whole mail down.
+    """
+
+    LOCAL = {
+        "book": "signal", "allocation": "10000", "equity": "9720.16",
+        "uninvested": "1052.02", "positions": 5, "run_date": "2026-12-21",
+        "status": "ok", "halted": False, "closed_dates": 3, "marked_on": "2026-12-21",
+    }
+
+    def test_an_unreachable_peer_still_renders_a_row(self):
+        def refuses(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=refuses)
+
+        self.assertEqual(len(arms), 2)
+        self.assertIs(arms[0], self.LOCAL)
+        self.assertTrue(arms[1]["unreachable"])
+        # The label is ROBOFOLIO_PEER_ARMS's own, because nothing came
+        # back from the peer to name the row with.
+        self.assertEqual(arms[1]["book"], "quant")
+
+    def test_an_unreachable_peer_does_not_raise(self):
+        """A digest that raises sends nothing, which is worse than a gap."""
+        def boom(cmd, **kwargs):
+            raise OSError("no route to host")
+
+        try:
+            arms = daily_digest.collect_arms(
+                self.LOCAL, ["1.2.3.4:quant", "5.6.7.8:momentum"], runner=boom
+            )
+        except Exception as exc:  # pragma: no cover - the failure this pins down
+            self.fail(f"collect_arms raised {exc!r} instead of degrading")
+
+        self.assertEqual(len(arms), 3)
+        self.assertTrue(arms[1]["unreachable"])
+        self.assertTrue(arms[2]["unreachable"])
+
+    def test_a_reachable_peer_is_parsed_from_its_json(self):
+        peer = {
+            "book": "quant", "allocation": "110000", "equity": "98765.43",
+            "uninvested": "2200", "positions": 4, "run_date": "2026-12-21",
+            "status": "ok", "halted": False, "closed_dates": 1, "marked_on": "2026-12-21",
+        }
+
+        def ok(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(peer), stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=ok)
+
+        self.assertEqual(arms[1], peer)
+        self.assertNotIn("unreachable", arms[1])
+
+    def test_a_nonzero_exit_is_unreachable_too(self):
+        # The forced command can still fail on the remote end -- a dead
+        # db, a stale key -- without ssh itself hanging or erroring.
+        def denied(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="Permission denied")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=denied)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_unparseable_output_is_unreachable_too(self):
+        # arm_summary's own contract is that nothing but its one line of
+        # JSON ever reaches stdout; this is the collecting side of that
+        # contract, in case it is ever violated.
+        def noisy(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="not json", stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=noisy)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_ssh_is_given_a_timeout(self):
+        """A hung ssh must become an unreachable arm, not a digest that
+        never sends."""
+        seen = {}
+
+        def capture(cmd, **kwargs):
+            seen.update(kwargs)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"book": "quant"}), stderr=""
+            )
+
+        daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=capture)
+
+        self.assertIn("timeout", seen)
+        self.assertIsNotNone(seen["timeout"])
+
+    def test_no_peers_still_returns_just_the_local_arm(self):
+        arms = daily_digest.collect_arms(self.LOCAL, [], runner=lambda *a, **k: None)
+        self.assertEqual(arms, [self.LOCAL])
+
+
+class TestScoreboardSection(unittest.TestCase):
+    """Every arm as a row, placed above the single-arm detail."""
+
+    def arm(self, **kw):
+        base = dict(
+            book="signal", allocation="100000", equity="103589.15",
+            uninvested="12000", positions=3, run_date="2026-12-21",
+            status="ok", halted=False, closed_dates=2, marked_on="2026-12-21",
+        )
+        base.update(kw)
+        return base
+
+    def test_a_healthy_arm_shows_its_book_and_equity(self):
+        rows = daily_digest.scoreboard_section([self.arm()], today="2026-12-21")
+        out = "\n".join(rows)
+        self.assertIn("signal", out)
+        # "103,589.15 is ten characters before any label" -- the
+        # thousands separator and the two decimal places are the point.
+        self.assertIn("103,589.15", out)
+
+    def test_a_stale_arm_shows_its_run_date_instead_of_equity(self):
+        stale_arm = self.arm(marked_on="2026-12-19")
+        rows = daily_digest.scoreboard_section([stale_arm], today="2026-12-21")
+        self.assertTrue(any("2026-12-19" in r for r in rows))
+
+    def test_a_never_marked_arm_says_so_rather_than_a_null(self):
+        never = self.arm(equity=None, marked_on=None)
+        rows = daily_digest.scoreboard_section([never], today="2026-12-21")
+        out = "\n".join(rows)
+        self.assertNotIn("None", out)
+
+    def test_an_unreachable_arm_is_shown_as_unreachable(self):
+        rows = daily_digest.scoreboard_section(
+            [{"book": "quant", "unreachable": True}], today="2026-12-21"
+        )
+        self.assertIn("unreachable", "\n".join(rows))
+
+    def test_a_halted_arm_is_flagged(self):
+        rows = daily_digest.scoreboard_section([self.arm(halted=True)], today="2026-12-21")
+        self.assertIn("HALT", "\n".join(rows))
+
+    def test_the_scoreboard_states_what_since_is_measured_against(self):
+        rows = daily_digest.scoreboard_section([self.arm()], today="2026-12-21")
+        self.assertTrue(any("allocation" in r for r in rows))
+
+    def test_four_arms_with_six_figure_equities_fit_the_column_budget(self):
+        four_big_arms = [
+            self.arm(book="signal", equity="103589.15", allocation="100000"),
+            self.arm(book="quant", equity="108234.50", allocation="110000"),
+            self.arm(book="momentum", equity="97654.32", allocation="100000"),
+            self.arm(book="swingx", equity="102345.67", allocation="100000"),
+        ]
+        rows = daily_digest.scoreboard_section(four_big_arms, today="2026-12-21")
+        self.assertEqual([r for r in rows if len(r) > daily_digest.WIDTH], [])
+
+
+class TestArmsAlarm(unittest.TestCase):
+    """The subject-line phrase -- the only part of this mail read every
+    day, so a stale or unreachable arm has to show there.
+    """
+
+    def arm(self, **kw):
+        base = dict(
+            book="signal", allocation="100000", equity="103589.15",
+            uninvested="12000", positions=3, run_date="2026-12-21",
+            status="ok", halted=False, closed_dates=2, marked_on="2026-12-21",
+        )
+        base.update(kw)
+        return base
+
+    def test_a_healthy_day_raises_no_alarm(self):
+        self.assertEqual(daily_digest.arms_alarm([self.arm()], today="2026-12-21"), "")
+
+    def test_a_holiday_gap_is_not_an_alarm(self):
+        # 2026-12-25 is a market holiday; an arm marked on the trading
+        # day before it (the 24th) and not since is exactly the case
+        # arm_summary's `marked_on` exists to carry forward without
+        # crying STALE on every holiday.
+        holiday_arm = self.arm(marked_on="2026-12-24")
+        self.assertEqual(daily_digest.arms_alarm([holiday_arm], today="2026-12-25"), "")
+
+    def test_a_missed_trading_day_is_an_alarm(self):
+        # 2026-12-18 was a Friday the market was open. An arm last marked
+        # the 17th and still unmarked on Monday the 21st missed it -- a
+        # dead or stuck box, not a holiday.
+        stale_arm = self.arm(marked_on="2026-12-17")
+        alarm = daily_digest.arms_alarm([stale_arm], today="2026-12-21")
+        self.assertIn("1 ARM(S) STALE", alarm)
+
+    def test_an_unreachable_arm_is_also_an_alarm(self):
+        alarm = daily_digest.arms_alarm(
+            [self.arm(), {"book": "quant", "unreachable": True}], today="2026-12-21"
+        )
+        self.assertIn("1 ARM(S) STALE", alarm)
+
+    def test_a_never_marked_arm_is_also_an_alarm(self):
+        never = self.arm(equity=None, marked_on=None)
+        alarm = daily_digest.arms_alarm([never], today="2026-12-21")
+        self.assertIn("1 ARM(S) STALE", alarm)
+
+    def test_a_stale_or_unreachable_arm_marks_the_subject(self):
+        """The subject is the only part read every day."""
+        healthy = self.arm()
+        stale = self.arm(book="quant", marked_on="2026-12-17")
+        unreachable = {"book": "momentum", "unreachable": True}
+
+        self.assertEqual(daily_digest.arms_alarm([healthy], today="2026-12-21"), "")
+        alarm = daily_digest.arms_alarm(
+            [healthy, stale, unreachable], today="2026-12-21"
+        )
+        self.assertIn("2 ARM(S) STALE", alarm)
