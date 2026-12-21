@@ -1125,6 +1125,30 @@ def _plausible_arm(parsed) -> bool:
             # `InvalidOperation` regardless.
             if not number.is_finite():
                 return False
+    # `supervisor_outcome`/`supervisor_fails`/`supervisor_checks`: added
+    # when this box started collecting a peer's hourly supervisor
+    # standing. `scoreboard_section` feeds `supervisor_checks` straight
+    # into `" ".join(...)` -- a non-list raises `TypeError` there, and a
+    # bare string is the sneaky case: `str` is itself iterable, so
+    # `" ".join("notalist")` does not raise at all, it just silently
+    # renders "n o t a l i s t" character by character. Both have to be
+    # caught here, the same as a bad `equity` already is, so one peer's
+    # bad shape degrades only that row rather than raising three
+    # functions later and taking every arm in the mail down with it.
+    outcome = parsed.get("supervisor_outcome")
+    # The vocabulary is fixed by runner/supervise.py's own _STATUS_ORDER
+    # (mirrored, not imported, same as arm_summary._OUTCOME_ORDER's own
+    # reasoning for not reaching into that module's private constant).
+    if outcome is not None and outcome not in ("ok", "warn", "fail"):
+        return False
+    fails = parsed.get("supervisor_fails")
+    if fails is not None and not isinstance(fails, str):
+        return False
+    checks = parsed.get("supervisor_checks")
+    if checks is not None and (
+        not isinstance(checks, list) or not all(isinstance(c, str) for c in checks)
+    ):
+        return False
     return True
 
 

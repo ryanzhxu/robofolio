@@ -255,6 +255,23 @@ class TestSupervisorState(ConnTest):
         self.assertIsNone(s["supervisor_outcome"])
         self.assertIsNone(s["supervisor_fails"])
 
+    def test_an_unterminated_pass_with_a_fail_line_reports_no_check_names(self):
+        """`summary`'s own docstring says `[]` covers both "no pass ran"
+        and "every pass was clean" -- so a mid-flight pass that already
+        wrote a [FAIL] line but has not yet written its "finished" verdict
+        must not leak that check name while `supervisor_outcome` is still
+        null. Today the two disagreed: `supervisor_checks` was computed
+        from every [FAIL]/[WARN] line regardless of whether any pass had
+        actually finished."""
+        log = self.write_log([
+            "2026-12-21T10:40:01-05:00 [FAIL] conids: 2 of 60 did not resolve",
+        ])
+        s = arm_summary.summary(
+            self.conn, self.cfg_quant, supervisor_log=log, today="2026-12-21",
+        )
+        self.assertIsNone(s["supervisor_outcome"])
+        self.assertEqual(s["supervisor_checks"], [])
+
     def test_supervisor_checks_names_the_non_ok_check(self):
         """A bare "warn" cannot tell the account's standing drawdown
         warning apart from a new one -- naming the check is what does."""

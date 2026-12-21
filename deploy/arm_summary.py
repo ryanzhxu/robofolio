@@ -214,10 +214,15 @@ def summary(
         supervisor_outcome = max(outcomes, key=_OUTCOME_ORDER.index)
         not_ok = sum(1 for o in outcomes if o != "ok")
         supervisor_fails = f"{not_ok}/{len(outcomes)}"
+        # Gated on `outcomes`, not computed unconditionally: a pass still
+        # mid-flight can have already written a [FAIL]/[WARN] line with
+        # no "finished" verdict yet, which must not leak a check name
+        # while `supervisor_outcome` is still null for that same reason.
+        supervisor_checks = _nonok_check_names(lines)
     else:
         supervisor_outcome = None
         supervisor_fails = None
-    supervisor_checks = _nonok_check_names(lines)
+        supervisor_checks = []
     latest = conn.execute(
         "SELECT run_date, status FROM runs ORDER BY run_date DESC LIMIT 1"
     ).fetchone()

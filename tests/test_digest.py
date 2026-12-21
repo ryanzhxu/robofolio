@@ -1023,6 +1023,120 @@ class TestCollectArms(unittest.TestCase):
 
         self.assertTrue(arms[1]["unreachable"])
 
+    def test_a_non_string_supervisor_outcome_degrades_the_whole_row(self):
+        peer = json.dumps({"book": "quant", "supervisor_outcome": 1})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_an_unknown_supervisor_outcome_word_degrades_the_whole_row(self):
+        # Not just "is it a string" -- the vocabulary is fixed to
+        # ok/warn/fail by runner/supervise.py's own _STATUS_ORDER.
+        peer = json.dumps({"book": "quant", "supervisor_outcome": "critical"})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_non_string_supervisor_fails_degrades_the_whole_row(self):
+        peer = json.dumps({"book": "quant", "supervisor_fails": 24})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_non_list_supervisor_checks_degrades_the_whole_row(self):
+        for bad in (1, True, {"conids": 1}):
+            peer = json.dumps({"book": "quant", "supervisor_checks": bad})
+
+            def runner(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+            arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+            self.assertTrue(arms[1].get("unreachable"), f"supervisor_checks={bad!r}")
+
+    def test_a_bare_string_supervisor_checks_degrades_the_whole_row(self):
+        # The odd case: a str IS iterable, so unvalidated it would not
+        # raise here or in `scoreboard_section` -- `" ".join("notalist")`
+        # happily renders "n o t a l i s t" character by character
+        # rather than failing loudly. That silent wrong answer is its
+        # own kind of bad and must be rejected just as hard as a type
+        # that outright raises.
+        peer = json.dumps({"book": "quant", "supervisor_checks": "notalist"})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_supervisor_checks_list_with_a_non_string_element_degrades_the_whole_row(self):
+        peer = json.dumps({"book": "quant", "supervisor_checks": ["conids", 1]})
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        self.assertTrue(arms[1]["unreachable"])
+
+    def test_a_malformed_supervisor_checks_degrades_only_that_peer(self):
+        """The blast radius this function exists to contain: one bad
+        peer's `supervisor_checks` must not take any other arm's row
+        down with it -- not even that peer's own `book` label."""
+        good = json.dumps({
+            "book": "momentum", "allocation": "100000", "equity": "99000",
+            "marked_on": "2026-12-21",
+        })
+        bad = json.dumps({"book": "quant", "supervisor_checks": "notalist"})
+
+        def runner(cmd, **kwargs):
+            stdout = good if "1.2.3.4" in cmd else bad
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        arms = daily_digest.collect_arms(
+            self.LOCAL, ["1.2.3.4:momentum", "5.6.7.8:quant"], runner=runner
+        )
+
+        self.assertEqual(len(arms), 3)
+        self.assertIs(arms[0], self.LOCAL)
+        self.assertNotIn("unreachable", arms[1])
+        self.assertEqual(arms[1]["book"], "momentum")
+        self.assertTrue(arms[2]["unreachable"])
+        self.assertEqual(arms[2]["book"], "quant")
+
+    def test_a_malformed_supervisor_checks_does_not_break_rendering_downstream(self):
+        # The exact chain the Important finding named: `scoreboard_section`
+        # feeds `supervisor_checks` straight into `" ".join(...)`, which
+        # raises `TypeError` on anything but a list of strings -- three
+        # functions past `collect_arms`, with no guard of its own.
+        peer = json.dumps({
+            "book": "quant", "supervisor_outcome": "fail",
+            "supervisor_checks": "notalist",
+        })
+
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=peer, stderr="")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=runner)
+
+        try:
+            daily_digest.scoreboard_section(arms, today="2026-12-21")
+        except Exception as exc:  # pragma: no cover - the failure this pins down
+            self.fail(f"downstream rendering raised {exc!r} instead of degrading")
+
     def test_a_non_finite_equity_does_not_break_rendering_downstream(self):
         # The exact chain the reviewer reproduced: _plausible_arm let a
         # NaN equity through, _since_allocation's `pct < 0` inside
