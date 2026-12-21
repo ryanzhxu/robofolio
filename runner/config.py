@@ -69,6 +69,16 @@ class Config:
     # sharing the account. Empty by default: a single-arm box sees no
     # change.
     peer_db_paths: tuple[str, ...] = ()
+    # Scoreboard peers for the one email: comma-separated `host:arm`
+    # pairs the collector ssh's into for each peer's own arm-summary, so
+    # the single digest can render every arm as a row rather than just
+    # its own. Empty by default: a box that collects no peers mails only
+    # its own arm, unchanged.
+    peer_arms: tuple[str, ...] = ()
+    # The box whose digest.log this box's dead-man (deploy/deadman.py)
+    # checks for today's marker line. Empty by default: a box that does
+    # not run the dead-man never needs it.
+    deadman_host: str = ""
 
 
 def load_config(env: Mapping[str, str]) -> Config:
@@ -169,4 +179,12 @@ def load_config(env: Mapping[str, str]) -> Config:
             for p in (env.get("ROBOFOLIO_PEER_DB_PATHS") or "").split(",")
             if p.strip()
         ),
+        # Same "or" idiom again: an exported-but-empty variable must mean
+        # "no peers to collect," not one peer named "".
+        peer_arms=tuple(
+            p.strip()
+            for p in (env.get("ROBOFOLIO_PEER_ARMS") or "").split(",")
+            if p.strip()
+        ),
+        deadman_host=env.get("ROBOFOLIO_DEADMAN_HOST") or "",
     )

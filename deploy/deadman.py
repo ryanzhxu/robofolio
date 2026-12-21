@@ -62,6 +62,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from runner import notify  # noqa: E402
+from runner.config import load_config  # noqa: E402
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -140,7 +141,10 @@ def check(host: str, today: str, runner=subprocess.run, sender=notify.send) -> b
 
 
 def main() -> int:
-    host = os.environ.get("ROBOFOLIO_DEADMAN_HOST", "")
+    # load_config, not a direct os.environ read: tests/test_env_example.py
+    # asserts that every ROBOFOLIO_* name documented in env.arm.example is
+    # one load_config actually reads, and this is now that name's reader.
+    host = load_config(os.environ).deadman_host
     today = datetime.now(EASTERN).date().isoformat()
     check(host, today)
     return 0

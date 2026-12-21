@@ -1064,14 +1064,10 @@ def main() -> int:
     for title, path in SOURCES[1:]:
         probes += probe_line(title, path, date_stamp)
     checks, failed_checks = checks_section(todays_entries(SUPERVISOR_LOG, date_stamp))
-    # Empty by default: a box whose ~/.env predates this still mails just
-    # its own arm, unchanged, the same fallback ROBOFOLIO_PEER_DB_PATHS
-    # already uses.
-    peers = [
-        p.strip() for p in (os.environ.get("ROBOFOLIO_PEER_ARMS") or "").split(",")
-        if p.strip()
-    ]
-    arms = collect_arms(local_arm(cfg), peers)
+    # cfg.peer_arms already defaults to empty: a box whose ~/.env predates
+    # this still mails just its own arm, unchanged, the same fallback
+    # ROBOFOLIO_PEER_DB_PATHS already uses.
+    arms = collect_arms(local_arm(cfg), cfg.peer_arms)
 
     equity = state["equity"]
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"

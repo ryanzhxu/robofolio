@@ -204,6 +204,33 @@ class TestLoadConfig(unittest.TestCase):
         cfg = config.load_config({"ROBOFOLIO_PEER_DB_PATHS": "/a/x.db, /b/y.db"})
         self.assertEqual(cfg.peer_db_paths, ("/a/x.db", "/b/y.db"))
 
+    def test_peer_arms_defaults_to_empty(self):
+        self.assertEqual(config.load_config({}).peer_arms, ())
+
+    def test_peer_arms_splits_on_commas_and_strips(self):
+        cfg = config.load_config(
+            {"ROBOFOLIO_PEER_ARMS": "signal-host:signal, quant-host:quant"}
+        )
+        self.assertEqual(cfg.peer_arms, ("signal-host:signal", "quant-host:quant"))
+
+    def test_an_empty_peer_arms_falls_back_to_no_peers(self):
+        # Same "exported but empty" hazard as signals_base and
+        # peer_db_paths: a shell that exports the variable unconditionally
+        # must not be read as one peer named "".
+        cfg = config.load_config({"ROBOFOLIO_PEER_ARMS": ""})
+        self.assertEqual(cfg.peer_arms, ())
+
+    def test_deadman_host_defaults_to_empty(self):
+        self.assertEqual(config.load_config({}).deadman_host, "")
+
+    def test_deadman_host_is_read_from_the_environment(self):
+        cfg = config.load_config({"ROBOFOLIO_DEADMAN_HOST": "quant-host"})
+        self.assertEqual(cfg.deadman_host, "quant-host")
+
+    def test_an_empty_deadman_host_falls_back_to_unset(self):
+        cfg = config.load_config({"ROBOFOLIO_DEADMAN_HOST": ""})
+        self.assertEqual(cfg.deadman_host, "")
+
 
 if __name__ == "__main__":
     unittest.main()
