@@ -970,18 +970,20 @@ granting it safe.
 
 A consequence of the signal box no longer mailing, now half closed:
 its own hourly `runner.supervise` checks reached no mail at all until
-`arm_summary.summary()` started carrying the day's worst outcome and how
-many of today's passes were not `ok`, out of how many ran — aggregated
-over the whole day for the same reason `daily_digest.checks_section` is,
-since the conid check fails intermittently and heals before the day's
-last pass. `daily_digest` renders that on the signal arm's scoreboard row
-and counts a real `fail` (never a `warn`, to avoid crying wolf through
-IBKR's nightly maintenance window) into the subject as `SUPERVISOR FAIL`,
-the same as a degraded or stale arm. **What this does not do:** only the
-verdict crosses the wire, not which check failed or why — an operator who
-sees a non-`ok` supervisor row on the signal arm still has to go to that
-box and read `supervise.log` by hand for the detail. **The buy-zone
-probe's output is a separate thing and is still entirely unmailed** — the
+`arm_summary.summary()` started carrying the day's worst outcome, how
+many of today's passes were not `ok` out of how many ran, and which
+checks earned that outcome — aggregated over the whole day for the same
+reason `daily_digest.checks_section` is, since the conid check fails
+intermittently and heals before the day's last pass. `daily_digest`
+renders the check names on the signal arm's scoreboard row (e.g.
+`supervisor: warn drawdown`, worst-first when more than one fits) and
+counts a real `fail` (never a `warn`, to avoid crying wolf through IBKR's
+nightly maintenance window) into the subject as `SUPERVISOR FAIL`, the
+same as a degraded or stale arm. **What this does not do:** only the
+day's aggregate verdict crosses the wire, not per-check *detail* — a
+reader learns `drawdown` is warning, not what the headroom actually is,
+so the box is still where the numbers live. **The buy-zone probe's
+output is a separate thing and is still entirely unmailed** — the
 collector only ever pulls `arm-summary`, never the signal box's
 `buy_zone_probe.log`; that log is still written and readable by hand, just
 unread by default, and nothing in this change touches it. This was
@@ -1223,11 +1225,11 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
   rather than sampling the latest pass. Originally true only on the
   quant box since 2026-12-21's cutover, which left the signal box's own
   hourly checks in no mail at all; `arm_summary.summary()` now carries
-  the signal box's day-aggregate verdict (outcome and fail count, not
-  which check) to the quant box's scoreboard row and subject, closing
-  that half of the gap. The buy-zone probe's own output is unaffected
-  and still reaches no mail. See item 6 above and "The mail topology
-  changed" under Operating it.
+  the signal box's day-aggregate verdict -- outcome, fail count, and
+  which checks earned it, not their numeric detail -- to the quant
+  box's scoreboard row and subject, closing that half of the gap. The
+  buy-zone probe's own output is unaffected and still reaches no mail.
+  See item 6 above and "The mail topology changed" under Operating it.
 
 ### Known-failing, accepted for now
 
