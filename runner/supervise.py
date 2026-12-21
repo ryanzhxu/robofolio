@@ -357,7 +357,19 @@ def run_checks(
     book = {row[0]: int(row[1]) for row in store.load_positions(conn)}
     if auth.status == "ok":
         try:
-            live = live_positions()
+            # Drop the zero rows, exactly as `run._preflight` does. IBKR keeps
+            # reporting a symbol at quantity 0 after it is sold rather than
+            # omitting it, while `book.apply_sell` drops a position the moment
+            # it reaches zero -- so without this the two disagree on every
+            # symbol sold today and the check fails for hours, every hour,
+            # until the gateway finally drops the row. Measured 2026-12-21:
+            # AMAT and TSLA sold at 10:22 and four consecutive passes reported
+            # "AMAT book=None broker=0, TSLA book=None broker=0" while the run
+            # that made those sales reconciled fine, because it filters and
+            # this did not. A check that cries wolf after every sale is worse
+            # than no check: it puts CHECK(S) FAILED in the subject of every
+            # digest, and the next real mismatch arrives looking identical.
+            live = {s: q for s, q in live_positions().items() if q != 0}
         except Exception as exc:
             checks.append(Check("reconciliation", "fail", f"broker unreadable: {exc!r}"))
             live = None
