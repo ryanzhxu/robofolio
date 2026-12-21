@@ -893,7 +893,8 @@ username means a second gateway signs the first out.
 ssh ubuntu@40.233.110.191  'cd ~/robofolio && set -a && . ~/.env && . ~/.env.signal && set +a && python3 -m runner.run --once'
 ssh ubuntu@192.18.155.102 'cd ~/robofolio && set -a && . ~/.env && . ~/.env.quant && set +a && python3 -m runner.runquant --once'
 
-# the logs (same names on both boxes)
+# the logs -- digest.log only exists on the quant box now; the signal
+# box's own job is deadman.log (see "The mail topology" below)
 ~/robofolio/{runner,price_probe,latency_probe,digest}.log
 ```
 
@@ -934,10 +935,48 @@ default is the signal one and the quant box must be named explicitly.
 | | signal box | quant box |
 |---|---|---|
 | runner | 10:00 daily | 10:20 weekdays |
-| digest | 16:15 | 16:25 |
+| digest (the one email) | — (removed 2026-12-21) | 16:25 |
+| dead-man | 16:45 (added 2026-12-21) | — |
 | price probe | 09:35/10:05/12:00/15:55 | its own standalone block |
 | latency probe | 09:45/11:00/15:30 | not installed |
 | buy-zone probe | 10:45 | not installed — it queries the signals service |
+
+**The mail topology changed 2026-12-21: two digests became one.** Both
+boxes used to mail their own end-of-day digest; now only the quant box
+does. `deploy/arm_summary.py` lets each box print its own arm's standing
+as one line of JSON; the quant box's digest (`deploy/daily_digest.py`)
+SSHes into the signal box over a forced command that can only print that
+JSON, and renders both arms as rows in the single email the project now
+sends — which box to collect from is `ROBOFOLIO_PEER_ARMS` in
+`~/.env.quant`. The signal box sends nothing of its own any more; instead
+`deploy/deadman.py` SSHes into the quant box (`ROBOFOLIO_DEADMAN_HOST` in
+`~/.env.signal`) over a second forced command that can only print the
+digest's own last-completed date, and mails only if today's date never
+showed up.
+
+**The cost this buys: a dead quant box now costs the only email.**
+Before, a dead signal box still left the quant digest arriving, and vice
+versa — two independent mail paths. Now there is one, and the quant box
+is both the strategy's own runner and the sole collector for the mail
+that reports on it. The dead-man exists entirely to make that single
+point of failure *visible* rather than *silent* — a quant box that goes
+dark produces no digest, and 20 minutes later the signal box's dead-man
+mails to say so, on an independently-working channel. It cannot make the
+digest arrive; it can only make its absence loud. Both forced-command
+keys are pinned in the respective box's `authorized_keys` by hand — that
+is an operator step, not something either script or this repo performs —
+and each key can do nothing but print one line, which is what makes
+granting it safe.
+
+A consequence of the signal box no longer mailing, carried rather than
+fixed here: its own hourly `runner.supervise` checks and the buy-zone
+probe's output are no longer in *any* mail — the collector only pulls
+`arm-summary`, not the signal box's local logs. `supervise.log` and
+`buy_zone_probe.log` are still written and readable by hand; they are
+just unread by default now. This was already flagged as open before
+this cutover — see "Where the supervisor's output lands once the signal
+box stops mailing" in the design spec's Left to the builder — and this
+change is what makes it real rather than hypothetical.
 
 **Why the 20-minute stagger is load-bearing.** Both books price every
 order from Finnhub, because IBKR data is unentitled on the signal
@@ -976,7 +1015,9 @@ live (design step 6 requires exactly that for `trend`). The healthcheck
 URL because one dead-man check for two arms masks a silently dead arm
 behind its box-mate's OK ping, and a check's schedule can only match one
 of the two run times — the design pairs `signal` at 10:00 with `trend` at
-10:30.
+10:30. `ROBOFOLIO_PEER_ARMS` (quant box only) and `ROBOFOLIO_DEADMAN_HOST`
+(signal box only) live in the per-arm file for the same reason — see
+"The mail topology changed" above.
 
 `ROBOFOLIO_DRY_RUN` is **`false` on both boxes** — the quant box since
 2026-12-01 — so both place real paper orders. Only the exact string
@@ -1097,6 +1138,33 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
    Operating it), that dry run is what to read before anyone clears the
    halt flag.
 
+6. **The one-email cutover (2026-12-21) needs two `authorized_keys`
+   entries wired by hand before any of it actually works.** The code and
+   cron side are done — see "The mail topology changed" under Operating
+   it — but both forced-command keys are deliberately operator steps,
+   never generated or installed by this repo, and each one can do
+   nothing but print one line, which is what makes granting it safe:
+
+   - On the **signal** box, pin a key to a `command=` equivalent to
+     running `deploy/arm_summary.py` with `~/.env` and `~/.env.signal`
+     sourced. The quant box's collector calls it as `ssh <signal-host>
+     arm-summary` — the forced command ignores that argument and runs
+     the pinned one regardless, so the literal text the client sends
+     does not matter.
+   - On the **quant** box, pin a key to a `command=` equivalent to
+     `grep 'digest for ' ~/robofolio/digest.log | tail -n 1`. The signal
+     box's dead-man calls it as `ssh <quant-host> digest-marker`, same
+     forced-command rule.
+
+   Until both exist, the scoreboard's peer row reads "unreachable" and
+   the dead-man mails "cannot tell" every evening — loud, not silently
+   wrong, but not yet correct either. Before trusting any of this:
+   confirm a real email arrives with both arms as rows, and verify the
+   dead-man by actually suppressing a digest. A configured channel is
+   not proof, and this project has one alerting channel (healthchecks.io,
+   item 2 above) that has never once delivered — the whole reason this
+   dead-man exists is to not repeat that with the only remaining email.
+
 ### Settled in this pass, so nobody re-opens it
 
 - **`tif: DAY` means `CLOSE`** on this gateway — verified against a real
@@ -1109,7 +1177,10 @@ commit does now change the boxes. Nothing is mid-flight in the repo. Today is a 
   bracket straddling the no-stop case, and the optimistic end is known
   wrong. Section in `research/backtest.py`.
 - **The supervisor now reports through the digest**, aggregating the day
-  rather than sampling the latest pass.
+  rather than sampling the latest pass. True only on the quant box since
+  2026-12-21's cutover — the signal box's own hourly checks are no
+  longer in any mail; see item 6 above and "The mail topology changed"
+  under Operating it.
 
 ### Known-failing, accepted for now
 

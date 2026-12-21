@@ -1,15 +1,18 @@
 # >>> robofolio managed block >>>
-# robofolio: daily paper trading runner, diagnostic probes, one digest.
+# robofolio: daily paper trading runner, diagnostic probes, the dead-man.
 #
 # install.sh copies this file's content in verbatim between the markers and
 # uses them to find and replace the block on a re-run. Do not remove either
 # marker line.
 #
-# Jobs only write their logs. A single digest at the end of the session
-# emails the lot -- eight separate emails a day stopped being read, and an
-# alert nobody reads looks like coverage without being coverage.
-# healthchecks.io remains the alert for a run that never happened, which a
-# digest structurally cannot report.
+# Jobs only write their logs. This box no longer mails any of them itself
+# -- the quant box's digest collects this arm's own summary over SSH and
+# renders both arms as rows in the one email the project now sends (see
+# deploy/daily_digest.py and deploy/arm_summary.py). What this box does
+# instead is check that that email actually went out: healthchecks.io is
+# the alert for a run that never happened, and the dead-man below is the
+# alert for an email that never arrived -- two different failures a
+# single channel cannot tell apart.
 #
 # Times are UTC; the box's clock is UTC. ET offsets below are EST (UTC-5).
 # Under EDT each fires an hour later in ET, which is harmless: the runner
@@ -20,8 +23,8 @@
 # outside this file and outside git, so `crontab -l` never shows a secret.
 # What distinguishes this arm from another sharing the box or account --
 # ROBOFOLIO_BOOK, ROBOFOLIO_DB_PATH, ROBOFOLIO_PEER_DB_PATHS,
-# ROBOFOLIO_DRY_RUN, ROBOFOLIO_HEALTHCHECK_URL and the sizing knobs --
-# lives in ~/.env.signal instead; see deploy/env.arm.example.
+# ROBOFOLIO_DRY_RUN, ROBOFOLIO_HEALTHCHECK_URL and ROBOFOLIO_DEADMAN_HOST
+# -- lives in ~/.env.signal instead; see deploy/env.arm.example.
 
 # --- the strategy: 15:00 UTC = 10:00 ET, every day ---------------------
 #
@@ -59,8 +62,11 @@
 # removed is the schedule.
 #
 # The BUY ZONE probe is deliberately kept below. It still measures a
-# live rate for the signal book's entry rule, and the digest surfaces it
-# as the `near-sup` line, so unlike these two it is still being read.
+# live rate for the signal book's entry rule, so unlike these two it is
+# still worth running -- but since this box stopped mailing (see the
+# dead-man section below), nothing collects buy_zone_probe.log into the
+# one remaining email any more. The log is still there to read by hand;
+# see HANDOFF.md for this as a carried, known gap rather than a silent one.
 
 # --- buy zone probe: would a corrected near-support rule find anything? -
 # 15:45=10:45 ET, clear of the runner (which finishes ~10:02) and in a
@@ -84,8 +90,20 @@
 # duplicates anyway -- but that was luck. A one-shot that shares a day
 # with the scheduled run needs a gap wider than the run takes.
 
-# --- the one email: 21:15 UTC = 16:15 ET, after the last probe ----------
-15 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.signal && set +a && python3 deploy/daily_digest.py >> $HOME/robofolio/digest.log 2>&1
+# --- the one email moved to the quant box; this box checks it arrived --
+#
+# The collector (deploy/daily_digest.py) now runs only on the quant box,
+# at 21:25 UTC = 16:25 ET -- see deploy/robofolio-quant.cron. This box's
+# own digest line is gone; sourcing ~/.env.signal no longer runs a mailer
+# at all.
+#
+# 21:45 UTC = 16:45 ET, 20 minutes after the collector, is deliberately
+# not a tight margin: the collector's own SSH round-trip to this box can
+# be slow, and a dead-man that fires while the collector is merely still
+# running would be a false alarm on the one channel that must stay
+# trustworthy. deploy/deadman.py reads ROBOFOLIO_DEADMAN_HOST (the quant
+# box) and mails only if today's completion marker never showed up.
+45 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.signal && set +a && python3 deploy/deadman.py >> $HOME/robofolio/deadman.log 2>&1
 # --- the one-shot order path test has been REMOVED -------------------
 # It bought one AAPL share at 10:30 ET to verify what the positions
 # endpoint actually returns. Removed before it ever ran, because the
@@ -105,19 +123,25 @@
 # wrong instrument, a book that disagrees with the broker, a fill rate
 # degrading into limit fallbacks, drawdown approaching the kill switch.
 #
-# :40 stays clear of both runners (:00 and :20) and of the digests. It is
-# hourly rather than daily because IBKR secdef/search hit ordering is not
-# stable -- MCD resolved to a CME futures contract in one audit and to
-# NYSE McDonald's an hour later -- so a single daily pass would miss it.
+# :40 stays clear of both runners (:00 and :20) and of the quant box's
+# digest. It is hourly rather than daily because IBKR secdef/search hit
+# ordering is not stable -- MCD resolved to a CME futures contract in one
+# audit and to NYSE McDonald's an hour later -- so a single daily pass
+# would miss it.
 #
 # It reads only. It cannot place an order, write a book, set state or
 # clear a halt; tests/test_supervise.py asserts that by reading the
 # module source. Exit code 1 on any FAIL.
 #
-# Nothing reads that exit code -- cron discards it. The digest is what
-# surfaces the result, and it aggregates the whole day rather than
-# sampling the latest pass: 8 of the first 34 passes failed and the last
-# pass of each day was clean, so a latest-pass report would have shown
-# "all ok" on both days.
+# Nothing reads that exit code -- cron discards it, and this box no
+# longer mails its own log either: since this box stopped sending a
+# digest, nothing collects *this* arm's hourly checks into the one
+# remaining email. supervise.log is still the record, readable by hand;
+# this is a carried, known gap (see HANDOFF.md), not a silent one. Before
+# the cutover the digest aggregated the whole day rather than sampling
+# the latest pass -- 8 of the first 34 passes failed and the last pass
+# of each day was clean, so a latest-pass report would have shown "all
+# ok" on both days -- which is why a fix, if one comes, should keep that
+# shape rather than just the last line.
 40 * * * * cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.signal && set +a && python3 -m runner.supervise --once >> $HOME/robofolio/supervise.log 2>&1
 # <<< robofolio managed block <<<
