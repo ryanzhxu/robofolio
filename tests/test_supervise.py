@@ -250,6 +250,32 @@ class TestNightlyMaintenance(unittest.TestCase):
 
         self.assertEqual(supervise.check_auth(boom).status, "warn")
 
+    def test_a_symbol_sold_today_does_not_fail_reconciliation(self):
+        """IBKR reports a sold symbol at 0 rather than omitting it.
+
+        `book.apply_sell` drops a position the moment it reaches zero, so
+        without the same `q != 0` filter `run._preflight` applies, the two
+        disagree on every symbol sold that day. Measured 2026-12-21: AMAT
+        and TSLA sold at 10:22 and four consecutive passes reported
+        `AMAT book=None broker=0` while the run that made the sales
+        reconciled fine.
+        """
+        conn = store.connect(":memory:")
+        self.addCleanup(conn.close)
+        store.init_schema(conn)
+        store.save_book(conn, [("AAPL", 10, "100.00", None, "2026-12-14")], "500.00")
+
+        checks = supervise.run_checks(
+            cfg(), conn,
+            authenticated=lambda: True,
+            # AAPL still held; AMAT and TSLA sold today and still reported flat.
+            live_positions=lambda: {"AAPL": 10, "AMAT": 0, "TSLA": 0},
+            resolve=lambda _symbol: 1,
+            slice_index=0,
+        )
+        reconciliation = next(c for c in checks if c.name == "reconciliation")
+        self.assertEqual(reconciliation.status, "ok")
+
     def test_broker_checks_are_skipped_when_unauthenticated(self):
         # Reconciliation and conid resolution both need the gateway.
         # Running them against a dead session produces noise, not news.
