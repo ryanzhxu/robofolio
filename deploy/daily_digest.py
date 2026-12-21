@@ -257,10 +257,21 @@ def arms_alarm(arms: Sequence[dict], today: str) -> str:
     The subject is the only part of this mail read every day -- a stale
     or unreachable arm has to show there, not only in the scoreboard
     below it, or an email that looks complete at a glance is exactly the
-    failure this task exists to avoid.
+    failure this task exists to avoid. A collector that was never told
+    about its peers is the same failure one step earlier: the arms it
+    omitted cannot be stale rows because they are not rows at all, so it
+    gets its own phrase rather than being folded into the count.
     """
-    count = sum(1 for arm in arms if _needs_attention(arm, today))
-    return f"{count} ARM(S) STALE \u00b7 " if count else ""
+    parts = []
+    if any(arm.get("peers_unconfigured") for arm in arms):
+        parts.append("PEERS UNSET")
+    count = sum(
+        1 for arm in arms
+        if not arm.get("peers_unconfigured") and _needs_attention(arm, today)
+    )
+    if count:
+        parts.append(f"{count} ARM(S) STALE")
+    return "".join(f"{part} \u00b7 " for part in parts)
 
 
 # 32 columns at 15px. The previous attempt said 36 at 16px and still
@@ -351,15 +362,30 @@ def scoreboard_section(arms: Sequence[dict], today: str) -> list[str]:
     missing" failure this task exists to avoid, so every arm gets a row
     here whether or not it answered.
 
-    Deliberately terse: `status`, `positions`, `uninvested` and
-    `closed_dates` already have a home in the detail section below for
-    the one arm this box runs, and repeating all ten fields for every
-    arm would blow the column budget before the figure that matters --
-    the equity -- is even on the line.
+    Deliberately terse: `status`, `positions` and `uninvested` already
+    have a home in the detail section below for the one arm this box
+    runs, and repeating all ten fields for every arm would blow the
+    column budget before the figure that matters -- the equity -- is
+    even on the line.
+
+    `collect_arms`'s unconfigured marker is handled before the rows and
+    excluded from the count: it says the list below may be incomplete,
+    so it cannot be one of the things the list counts. Its wording is
+    deliberately not "unreachable" -- a peer that was named and did not
+    answer is a dead box, a peer that was never named is a setting
+    missing from `~/.env.<arm>`, and the operator fixes those two on
+    different machines.
     """
-    out = heading("ARMS", len(arms), heavy=True)
+    rows = [arm for arm in arms if not arm.get("peers_unconfigured")]
+    out = heading("ARMS", len(rows), heavy=True)
+    if len(rows) != len(arms):
+        out += [
+            "  PEERS NOT CONFIGURED"[:WIDTH],
+            "  no ROBOFOLIO_PEER_ARMS set:"[:WIDTH],
+            "  arms may be missing below"[:WIDTH],
+        ]
     out.append("  since % vs. own allocation"[:WIDTH])
-    for arm in arms:
+    for arm in rows:
         label = (arm.get("book") or "?")[:8]
         if arm.get("unreachable"):
             out.append(f"  {label:<8} (unreachable)"[:WIDTH])
@@ -936,8 +962,22 @@ def collect_arms(
     nothing comes back, the peer's own `book` field is exactly the thing
     that did not arrive, so the only name left to show is the one the
     operator gave it when wiring ROBOFOLIO_PEER_ARMS up.
+
+    An empty `peers` is reported as its own state rather than silently
+    meaning "this box has no peers". Nothing in this repo sets
+    ROBOFOLIO_PEER_ARMS -- it lives in `~/.env.<arm>`, outside git -- so
+    an unconfigured collector is what a freshly deployed box *is*, and
+    since the signal box stopped mailing its own digest there is no
+    longer any such thing as a legitimately peerless collector. Left
+    indistinguishable, the two produced a clean, complete-looking email
+    with a whole live arm absent from it and nothing in the subject,
+    which is the one outcome this email exists to prevent. The marker is
+    a note about the list, not a row in it, which is why it carries no
+    `book` and why the renderers exclude it from their counts.
     """
     arms = [local]
+    if not peers:
+        arms.append({"peers_unconfigured": True})
     for peer in peers:
         host, _, arm_name = peer.partition(":")
         try:
@@ -1064,9 +1104,10 @@ def main() -> int:
     for title, path in SOURCES[1:]:
         probes += probe_line(title, path, date_stamp)
     checks, failed_checks = checks_section(todays_entries(SUPERVISOR_LOG, date_stamp))
-    # cfg.peer_arms already defaults to empty: a box whose ~/.env predates
-    # this still mails just its own arm, unchanged, the same fallback
-    # ROBOFOLIO_PEER_DB_PATHS already uses.
+    # cfg.peer_arms defaults to empty and nothing in this repo sets it --
+    # it is an operator step in ~/.env.<arm>. `collect_arms` reports that
+    # state rather than quietly mailing a single-arm digest that looks
+    # complete; see its docstring.
     arms = collect_arms(local_arm(cfg), cfg.peer_arms)
 
     equity = state["equity"]

@@ -72,8 +72,11 @@ class Config:
     # Scoreboard peers for the one email: comma-separated `host:arm`
     # pairs the collector ssh's into for each peer's own arm-summary, so
     # the single digest can render every arm as a row rather than just
-    # its own. Empty by default: a box that collects no peers mails only
-    # its own arm, unchanged.
+    # its own. Empty by default, and an empty value is NOT a quiet
+    # single-arm fallback: since the signal box stopped mailing its own
+    # digest there is no legitimately peerless collector, so
+    # `daily_digest.collect_arms` reports the empty case as a setup error
+    # in the body and the subject.
     peer_arms: tuple[str, ...] = ()
     # The box whose digest.log this box's dead-man (deploy/deadman.py)
     # checks for today's marker line. Empty by default: a box that does

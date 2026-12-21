@@ -664,6 +664,15 @@ class TestAssembledMessageWidth(unittest.TestCase):
         over = [(len(l), l) for l in self.lines(**unknown) if len(l) > daily_digest.WIDTH]
         self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
 
+    def test_an_unconfigured_collector_warns_in_the_assembled_message(self):
+        # Asserted against the whole message, not the block: the warning
+        # only does its job if a reader opening the mail meets it, and
+        # it must not be the line that wraps on a phone.
+        lines = self.lines(arms=[self.FOUR_BIG_ARMS[0], {"peers_unconfigured": True}])
+        self.assertIn("PEERS NOT CONFIGURED", "\n".join(lines))
+        over = [(len(l), l) for l in lines if len(l) > daily_digest.WIDTH]
+        self.assertEqual(over, [], f"over {daily_digest.WIDTH} columns: {over}")
+
     def test_the_budget_matches_the_narrowest_standard_phone(self):
         # 32 cols x 15px x 0.60 advance + 16 own padding + 32 Mail insets
         # = 336px, inside an iPhone SE's 375px. If WIDTH is raised, this
@@ -1037,9 +1046,42 @@ class TestCollectArms(unittest.TestCase):
         self.assertIn("timeout", seen)
         self.assertIsNotNone(seen["timeout"])
 
-    def test_no_peers_still_returns_just_the_local_arm(self):
+    def test_no_peers_configured_is_reported_as_its_own_state(self):
+        """Nothing in this repo sets ROBOFOLIO_PEER_ARMS -- it lives in
+        ~/.env.<arm>, outside git -- so an empty peer list is the default
+        state of a freshly deployed collector, not a box that genuinely
+        has no peers. Returning just the local arm made those two look
+        alike and mailed a complete-looking digest with a whole live arm
+        silently absent from it."""
         arms = daily_digest.collect_arms(self.LOCAL, [], runner=lambda *a, **k: None)
-        self.assertEqual(arms, [self.LOCAL])
+
+        self.assertIn(self.LOCAL, arms)
+        self.assertTrue(
+            any(a.get("peers_unconfigured") for a in arms),
+            f"no unconfigured marker in {arms!r}",
+        )
+
+    def test_a_configured_peer_adds_no_unconfigured_marker(self):
+        def answers(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"book": "quant"}), stderr=""
+            )
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=answers)
+
+        self.assertEqual([a for a in arms if a.get("peers_unconfigured")], [])
+
+    def test_an_unreachable_configured_peer_is_still_not_unconfigured(self):
+        # A peer that was named and did not answer is a dead box; a peer
+        # that was never named is a setup error. The operator fixes them
+        # on different machines, so they must never collapse into one.
+        def dead(cmd, **kwargs):
+            raise OSError("no route to host")
+
+        arms = daily_digest.collect_arms(self.LOCAL, ["1.2.3.4:quant"], runner=dead)
+
+        self.assertEqual([a for a in arms if a.get("peers_unconfigured")], [])
+        self.assertTrue(any(a.get("unreachable") for a in arms))
 
 
 class TestScoreboardSection(unittest.TestCase):
@@ -1093,6 +1135,47 @@ class TestScoreboardSection(unittest.TestCase):
     def test_a_halted_arm_is_flagged(self):
         rows = daily_digest.scoreboard_section([self.arm(halted=True)], today="2026-12-21")
         self.assertIn("HALT", "\n".join(rows))
+
+    def test_an_unconfigured_collector_says_so_rather_than_looking_complete(self):
+        """A collector that was never told about its peers used to render
+        a single clean row and nothing else -- a complete-looking digest
+        with a whole live arm silently absent from it, which is the
+        explicit anti-goal of this email."""
+        rows = daily_digest.scoreboard_section(
+            [self.arm(), {"peers_unconfigured": True}], today="2026-12-21"
+        )
+        out = "\n".join(rows)
+        self.assertIn("ROBOFOLIO_PEER_ARMS", out)
+        self.assertIn("PEERS NOT CONFIGURED", out)
+
+    def test_an_unconfigured_collector_is_not_worded_as_a_dead_peer(self):
+        # "not configured" is a setup error the operator fixes in
+        # ~/.env.<arm>; "unreachable" is a box that stopped answering.
+        # Reading the first as the second sends the reader to the wrong
+        # machine.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(), {"peers_unconfigured": True}], today="2026-12-21"
+        )
+        self.assertNotIn("unreachable", "\n".join(rows))
+
+    def test_the_unconfigured_marker_is_not_counted_as_an_arm(self):
+        # It is a note about the list, not a row in it -- counting it
+        # would overstate how many arms this mail actually covers, which
+        # is the same lie in the other direction.
+        rows = daily_digest.scoreboard_section(
+            [self.arm(), {"peers_unconfigured": True}], today="2026-12-21"
+        )
+        self.assertIn("ARMS (1)", "\n".join(rows))
+
+    def test_a_configured_collector_carries_no_setup_warning(self):
+        rows = daily_digest.scoreboard_section([self.arm()], today="2026-12-21")
+        self.assertNotIn("PEER_ARMS", "\n".join(rows))
+
+    def test_the_setup_warning_fits_the_column_budget(self):
+        rows = daily_digest.scoreboard_section(
+            [self.arm(), {"peers_unconfigured": True}], today="2026-12-21"
+        )
+        self.assertEqual([r for r in rows if len(r) > daily_digest.WIDTH], [])
 
     def test_the_scoreboard_states_what_since_is_measured_against(self):
         rows = daily_digest.scoreboard_section([self.arm()], today="2026-12-21")
@@ -1166,6 +1249,32 @@ class TestArmsAlarm(unittest.TestCase):
     def test_a_never_marked_arm_is_also_an_alarm(self):
         never = self.arm(equity=None, marked_on=None)
         alarm = daily_digest.arms_alarm([never], today="2026-12-21")
+        self.assertIn("1 ARM(S) STALE", alarm)
+
+    def test_an_unconfigured_collector_marks_the_subject(self):
+        """Nothing in this repo sets ROBOFOLIO_PEER_ARMS -- it lives in
+        ~/.env.<arm>, outside git -- so an unconfigured collector is the
+        default state of a freshly deployed box, and its subject must
+        not read as a clean single-arm day."""
+        alarm = daily_digest.arms_alarm(
+            [self.arm(), {"peers_unconfigured": True}], today="2026-12-21"
+        )
+        self.assertIn("PEERS UNSET", alarm)
+
+    def test_the_unconfigured_marker_is_not_counted_as_a_stale_arm(self):
+        # Two different things, named separately: an arm that cannot be
+        # trusted, and arms that are not in this mail at all.
+        alarm = daily_digest.arms_alarm(
+            [self.arm(), {"peers_unconfigured": True}], today="2026-12-21"
+        )
+        self.assertNotIn("ARM(S) STALE", alarm)
+
+    def test_an_unconfigured_collector_with_a_stale_arm_says_both(self):
+        alarm = daily_digest.arms_alarm(
+            [self.arm(marked_on="2026-12-17"), {"peers_unconfigured": True}],
+            today="2026-12-21",
+        )
+        self.assertIn("PEERS UNSET", alarm)
         self.assertIn("1 ARM(S) STALE", alarm)
 
     def test_a_stale_or_unreachable_arm_marks_the_subject(self):
