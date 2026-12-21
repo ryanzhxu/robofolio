@@ -1,12 +1,16 @@
 """The signal box's independent check that the only email actually went
 out today.
 
-Three things this pins down, per the project's explicit ruling:
-1. absence of today's line in the collector's digest.log mails;
-2. presence of today's line -- whatever it says past the date -- stays
-   silent, because a render failure already mailed its own notice and a
-   second alarm on top of it would be false;
-3. anything that makes the marker unreadable (a dead ssh, a timeout, a
+Four things this pins down, per the project's explicit ruling:
+1. absence of a delivered line for today in the collector's digest.log
+   mails;
+2. a delivered line for today -- `sent=True`, whatever the rest of the
+   mail said -- stays silent, because the collector's own notice already
+   reached the operator and a second alarm on top of it would be false;
+3. `sent=False` mails, because `notify.send` returns False on any
+   transport failure and no mail was delivered at all -- the one state
+   this script exists to catch;
+4. anything that makes the marker unreadable (a dead ssh, a timeout, a
    nonzero exit, output that matches nothing) mails too, because
    "cannot tell" and "dead" must read the same to the operator.
 """
@@ -39,11 +43,30 @@ class TestLastDigestDate(unittest.TestCase):
         runner = _ok("digest for 2026-12-20: 45 line(s), sent=True\n")
         self.assertEqual(deadman.last_digest_date("quant-host", runner=runner), "2026-12-20")
 
-    def test_a_failed_render_line_still_yields_its_date(self):
+    def test_a_delivered_failed_render_line_still_yields_its_date(self):
         # The "DIGEST FAILED TO RENDER" fallback path prints the exact
-        # same marker line -- this script must not care which branch
-        # produced it, only that it exists.
-        runner = _ok("digest for 2026-12-20: 2 line(s), sent=False\n")
+        # same marker line, and when its own send succeeded a mail did
+        # reach the operator -- this script must not care which branch
+        # produced the line, only that something was delivered.
+        runner = _ok("digest for 2026-12-20: 2 line(s), sent=True\n")
+        self.assertEqual(deadman.last_digest_date("quant-host", runner=runner), "2026-12-20")
+
+    def test_an_undelivered_line_does_not_count_as_a_digest(self):
+        # `notify.send` returns False on *any* transport failure -- a
+        # Resend 5xx, a rejected key, a timeout, missing config -- so
+        # sent=False means no mail was delivered. Counting it as seen
+        # made the one state this script exists to catch indistinguishable
+        # from a market holiday.
+        runner = _ok("digest for 2026-12-20: 45 line(s), sent=False\n")
+        self.assertIsNone(deadman.last_digest_date("quant-host", runner=runner))
+
+    def test_the_last_delivered_line_wins_over_a_later_failed_one(self):
+        # A retry that failed does not undo the mail that did arrive,
+        # and a failed send after a good one must not blank the day out.
+        runner = _ok(
+            "digest for 2026-12-20: 45 line(s), sent=True\n"
+            "digest for 2026-12-20: 2 line(s), sent=False\n"
+        )
         self.assertEqual(deadman.last_digest_date("quant-host", runner=runner), "2026-12-20")
 
     def test_a_nonzero_exit_yields_none(self):
@@ -108,20 +131,33 @@ class TestCheck(unittest.TestCase):
         self.assertFalse(mailed)
         self.assertEqual(sender.calls, [])
 
-    def test_a_render_failure_today_still_counts_as_seen(self):
+    def test_a_delivered_render_failure_today_still_counts_as_seen(self):
         # The collector already mailed "DIGEST FAILED TO RENDER" for this
-        # day. A second alarm here, on the premise that nothing came
-        # through, would be false -- the operator already has a mail
-        # about it. sent=False (the mail itself failed to go out) is
-        # deliberately treated the same: this script keys on whether the
-        # collector RAN, never on what it reported past the date.
-        runner = _ok("digest for 2026-12-20: 3 line(s), sent=False\n")
+        # day and the send succeeded. A second alarm here, on the premise
+        # that nothing came through, would be false -- the operator
+        # already has a mail about it.
+        runner = _ok("digest for 2026-12-20: 3 line(s), sent=True\n")
         sender = _Sender()
 
         mailed = deadman.check("quant-host", "2026-12-20", runner=runner, sender=sender)
 
         self.assertFalse(mailed)
         self.assertEqual(sender.calls, [])
+
+    def test_a_transport_failure_today_mails_rather_than_counting_as_seen(self):
+        # The case this script exists for: the collector ran, built a
+        # perfectly good digest, and the send itself failed -- so the
+        # inbox is empty and nothing else will ever say so. Treating
+        # this as "seen" left it indistinguishable from a market
+        # holiday, on the only channel this project has that works.
+        runner = _ok("digest for 2026-12-20: 45 line(s), sent=False\n")
+        sender = _Sender()
+
+        mailed = deadman.check("quant-host", "2026-12-20", runner=runner, sender=sender)
+
+        self.assertTrue(mailed)
+        self.assertEqual(len(sender.calls), 1)
+        self.assertIn("2026-12-20", sender.calls[0][0])
 
     def test_it_mails_rather_than_raising_when_the_marker_is_unreadable(self):
         """An unreadable marker is indistinguishable from a dead

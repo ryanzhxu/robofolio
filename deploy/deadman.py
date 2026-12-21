@@ -15,20 +15,23 @@ How it knows: it reads the exact line `deploy/daily_digest.py`'s
 sent={sent}` -- which the collector's cron appends to
 `~/robofolio/digest.log`. That line is printed exactly once per run, on
 every path the digest can take: a successful render, and a render that
-failed and mailed a "DIGEST FAILED TO RENDER" notice instead. So its
-presence for today means the collector ran, whatever it had to report;
-its absence means the collector did not run at all. This invents no
-second marker of its own -- a second source of the same truth is a second
-thing that can drift out of step with the first, which is worse than no
-second source.
+failed and mailed a "DIGEST FAILED TO RENDER" notice instead. This
+invents no second marker of its own -- a second source of the same truth
+is a second thing that can drift out of step with the first, which is
+worse than no second source.
 
-A day where the digest ran and reported its own failure must NOT trigger
-this alert: the operator already got a mail about it, and a second alarm
-on the premise that nothing came through would be false. So `check` only
-ever asks whether today's line exists, never what it says past the date
--- `sent=False` (the collector tried to mail and the transport itself
-failed) counts as "seen" exactly like `sent=True` does, for the same
-reason.
+What the line has to be read for is `sent`, not just the date. A day
+where the digest ran and reported its own failure must NOT trigger this
+alert: `sent=True` means a mail was delivered, whatever it said, and a
+second alarm on the premise that nothing came through would be false.
+But `notify.send` returns False on *any* transport failure -- a Resend
+5xx, a Cloudflare 403, an expired key, a timeout, missing config -- so
+`sent=False` means no mail was delivered at all. Counting that as "seen"
+made the single most likely cause of an empty inbox indistinguishable
+from a market holiday, which is the exact indistinguishability this
+script exists to remove. So `check` asks whether a digest was
+*delivered* for today, and `sent=False` reads the same as no line at
+all.
 
 Transport mirrors `daily_digest.collect_arms`: one `ssh <host>
 digest-marker`, against a key pinned in the quant box's authorized_keys
@@ -75,26 +78,29 @@ FORCED_COMMAND = "digest-marker"
 
 # Pins the exact line `deploy/daily_digest.py`'s `send_digest` prints --
 # `digest for {date}: {n} line(s), sent={sent}` -- which is the only
-# thing on the wire this script ever reads. `tests/test_deadman.py`
-# drives the real `send_digest` to produce that line and runs it through
-# this regex, so a format change there fails loudly here in CI, rather
-# than leaving this script quietly unable to match anything in
-# production.
+# thing on the wire this script ever reads. Both the date and the `sent`
+# flag are captured, because a line that says `sent=False` records a
+# digest that was built and never delivered, which is not a digest the
+# operator ever saw. `tests/test_deadman.py` drives the real
+# `send_digest` to produce that line and runs it through this regex, so a
+# format change there fails loudly here in CI, rather than leaving this
+# script quietly unable to match anything in production.
 DIGEST_LOG_LINE_RE = re.compile(
-    r"digest for (\d{4}-\d{2}-\d{2}): \d+ line\(s\), sent=(?:True|False)"
+    r"digest for (\d{4}-\d{2}-\d{2}): \d+ line\(s\), sent=(True|False)"
 )
 
 
 def last_digest_date(host: str, runner=subprocess.run) -> str | None:
-    """The most recent date `host`'s digest.log recorded a run for, or
-    None if that cannot be determined at all.
+    """The most recent date `host`'s digest.log recorded a *delivered*
+    digest for, or None if that cannot be determined at all.
 
     `runner` is injected the same way `daily_digest.collect_arms` injects
     `subprocess.run`, so a dead ssh can be simulated in a test without a
     real network. Every failure mode collapses to None here -- a
     timeout, a rejected key, a nonzero exit, output with no matching
-    line -- because none of them can be told apart from here, and
-    `check` treats None exactly like "not today".
+    line, a line whose send failed -- because none of them put a mail in
+    the operator's inbox, and `check` treats None exactly like "not
+    today".
     """
     try:
         result = runner(
@@ -105,10 +111,15 @@ def last_digest_date(host: str, runner=subprocess.run) -> str | None:
         return None
     if result.returncode != 0:
         return None
-    matches = DIGEST_LOG_LINE_RE.findall(result.stdout)
-    if not matches:
+    delivered = [
+        day for day, sent in DIGEST_LOG_LINE_RE.findall(result.stdout)
+        if sent == "True"
+    ]
+    if not delivered:
         return None
-    return matches[-1]  # the latest date, in case more than one line came back
+    # The latest delivered date, in case more than one line came back --
+    # a retry whose send failed does not undo the mail that did arrive.
+    return delivered[-1]
 
 
 def check(host: str, today: str, runner=subprocess.run, sender=notify.send) -> bool:
@@ -127,11 +138,12 @@ def check(host: str, today: str, runner=subprocess.run, sender=notify.send) -> b
     subject = f"robofolio deadman {today}: DIGEST NOT SEEN"
     if seen is None:
         body = (
-            "  could not read the quant box's digest.log today\n"
-            "  (ssh failed, timed out, or nothing matched)\n"
+            "  no digest delivered today\n"
+            "  (ssh failed, timed out, nothing matched,\n"
+            "  or the collector's own send failed)\n"
         )
     else:
-        body = f"  last seen: {seen}\n"
+        body = f"  last delivered: {seen}\n"
     # notify.send never raises and returns a bool; a failed send must
     # not fail this script, so this call is deliberately unguarded --
     # the same choice daily_digest.send_digest makes for its own
