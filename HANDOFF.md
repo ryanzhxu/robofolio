@@ -1052,6 +1052,23 @@ Fine for a personal experiment; it does not follow this code if monetised.
 
 ---
 
+### The BTC paper books
+
+`runner/crypto.py`, on the quant box, 00:10 and 18:10 UTC every day. Three
+$10,000 books on Kraken's paper engine: the 200-day trend rule, a 20-day
+breakout, and buy-and-hold as the bar for both. Simulated money, no Kraken
+account and no key; fees 0.8% and slippage 0.1% per fill. Each has a row in
+the daily email.
+
+- **Install once per box:** `~/robofolio/deploy/install_kraken_cli.sh`
+  (version and checksum pinned).
+- **Holdings:** Kraken's workspace under `~/robofolio/crypto/kraken-home`
+  is the only record. The `.db` files beside it hold marks and fills.
+- **Loss limit:** 60% from the peak, sticky, sells to cash; buy-and-hold has
+  none. To clear one, delete `halt_flag` and `halt_reason` from that book's
+  `state` table and lower `high_water_mark` to current equity.
+- **Log:** `~/robofolio/crypto.log`.
+
 ## The throwaway bits
 
 `deploy/price_probe.py`, `deploy/latency_probe.py` and

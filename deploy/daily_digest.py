@@ -64,7 +64,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from deploy import arm_summary  # noqa: E402
-from runner import broker, calendar, finnhub, notify, store  # noqa: E402
+from runner import broker, calendar, crypto, finnhub, notify, store  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 HOME = Path.home() / "robofolio"
@@ -372,10 +372,9 @@ def _since_allocation(arm: dict) -> str:
     """`arm`'s equity against its own allocation, as a signed percentage.
 
     Against allocation, not a since-inception high-water mark, and that
-    has to be said rather than assumed: the quant book's allocation is
-    temporarily 110,000 rather than 100,000 while it rotates back down
-    from an overspend, so a figure measured against the wrong base would
-    read as a loss that is not actually one until that is restored.
+    has to be said rather than assumed: the arms are funded differently,
+    and a figure measured against the wrong base would read as a gain or
+    loss that is not actually one.
     """
     equity, allocation = arm.get("equity"), arm.get("allocation")
     if equity is None or not allocation:
@@ -1026,6 +1025,28 @@ def local_arm(cfg) -> dict:
         conn.close()
 
 
+def crypto_arms(root: Path = crypto.ROOT) -> list[dict]:
+    """The BTC paper books, which run on this box beside the quant book.
+
+    Same row shape and same guards as `local_arm`. The supervisor log is
+    withheld because its verdict is about the quant book: passing it
+    through would print another book's FAIL against each of these.
+    """
+    rows = []
+    for book in crypto.BOOKS:
+        try:
+            conn = sqlite3.connect(f"file:{book.db_path(root)}?mode=ro", uri=True)
+            try:
+                rows.append(
+                    arm_summary.summary(conn, book, supervisor_log=Path(os.devnull))
+                )
+            finally:
+                conn.close()
+        except Exception:
+            rows.append({"book": book.book, "unreachable": True})
+    return rows
+
+
 def collect_arms(
     local: dict, peers: Sequence[str], runner=subprocess.run
 ) -> list[dict]:
@@ -1221,7 +1242,7 @@ def main() -> int:
     # it is an operator step in ~/.env.<arm>. `collect_arms` reports that
     # state rather than quietly mailing a single-arm digest that looks
     # complete; see its docstring.
-    arms = collect_arms(local_arm(cfg), cfg.peer_arms)
+    arms = collect_arms(local_arm(cfg), cfg.peer_arms) + crypto_arms()
 
     equity = state["equity"]
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"

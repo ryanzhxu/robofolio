@@ -116,4 +116,12 @@
 # pass of each day was clean, so a latest-pass report would have shown
 # "all ok" on both days.
 40 * * * * cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 -m runner.supervise --once >> $HOME/robofolio/supervise.log 2>&1
+
+# --- the BTC paper books: 00:10 and 18:10 UTC, every day ----------------
+#
+# Simulated money on Kraken's paper engine; see runner/crypto.py. 00:10 is
+# just after the daily candle closes. 18:10 retries a failed run and
+# freshens the mark before the email. Neither ~/.env is sourced: this
+# needs no credential, so it is given none.
+10 0,18 * * * cd $HOME/robofolio && python3 -m runner.crypto >> $HOME/robofolio/crypto.log 2>&1
 # <<< robofolio quant managed block <<<
