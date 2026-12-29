@@ -25,7 +25,6 @@ def cfg(**overrides) -> Config:
         account_id="DUR349510",
         allocation_usd=Decimal("100000"),
         per_position_usd=Decimal("5000"),
-        max_positions=20,
         drawdown_limit=Decimal("0.10"),
         gateway_base="https://localhost:5000/v1/api",
         signals_base="https://api.stock.ryanxu.dev",
@@ -47,13 +46,10 @@ class TestConfigInvariants(unittest.TestCase):
     def test_a_sane_config_passes(self):
         self.assertEqual(supervise.check_config(cfg()).status, "ok")
 
-    def test_a_book_that_could_outspend_its_allocation_fails(self):
-        # 20 x 10,000 = 200,000 against a 100,000 allocation. Nothing in
-        # IBKR enforces the difference; the allocation is a strategy
-        # fiction defended only by this arithmetic.
-        check = supervise.check_config(cfg(per_position_usd=Decimal("10000")))
+    def test_a_position_larger_than_the_whole_allocation_fails(self):
+        check = supervise.check_config(cfg(per_position_usd=Decimal("100001")))
         self.assertEqual(check.status, "fail")
-        self.assertIn("200000", check.detail)
+        self.assertIn("100001", check.detail)
 
     def test_a_missing_healthcheck_url_warns(self):
         # Not fatal, but it means a run that never fires is invisible --

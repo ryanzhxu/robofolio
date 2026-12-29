@@ -97,18 +97,17 @@ def check_config(cfg: Config) -> Check:
 
     The allocation one is the point. The strategy's allocation is a
     fiction it maintains itself -- the account holds roughly a hundred
-    times it and IBKR enforces nothing -- so `per_position * cap` not
-    exceeding it is the only thing standing between a typo and trading
-    the account's unallocated capital.
+    times it and IBKR enforces nothing. The runners never spend past the
+    cash in their own book; this catches the typo that would make a single
+    position larger than the whole of it.
     """
     if not cfg.db_path:
         return Check("config", "fail", "ROBOFOLIO_DB_PATH is not set")
-    exposure = cfg.per_position_usd * cfg.max_positions
-    if exposure > cfg.allocation_usd:
+    if cfg.per_position_usd > cfg.allocation_usd:
         return Check(
             "config", "fail",
-            f"per-position {cfg.per_position_usd} x cap {cfg.max_positions} = "
-            f"{exposure} exceeds the {cfg.allocation_usd} allocation",
+            f"per-position {cfg.per_position_usd} exceeds the "
+            f"{cfg.allocation_usd} allocation",
         )
     # A peer list that includes this arm's own database sums its positions
     # into themselves: the reconciliation check would then compare the
@@ -142,7 +141,7 @@ def check_config(cfg: Config) -> Check:
             "config", "warn",
             "ROBOFOLIO_HEALTHCHECK_URL is unset, so a run that never fires is invisible",
         )
-    return Check("config", "ok", f"allocation {cfg.allocation_usd}, exposure {exposure}")
+    return Check("config", "ok", f"allocation {cfg.allocation_usd}, per-position {cfg.per_position_usd}")
 
 
 def check_halt(conn: sqlite3.Connection) -> Check:

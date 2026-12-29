@@ -206,7 +206,6 @@ class RunTest(unittest.TestCase):
             account_id=ACCOUNT,
             allocation_usd=Decimal("10000"),
             per_position_usd=Decimal("2000"),
-            max_positions=5,
             drawdown_limit=Decimal("0.10"),
             gateway_base="https://localhost:5000/v1/api",
             signals_base="https://finance-api.rxlab.workers.dev",
@@ -736,11 +735,11 @@ class TestDryRun(RunTest):
         self.assertEqual(self.uninvested_in_db(), Decimal("10100"))
 
     def test_an_open_the_allocation_cannot_cover_is_skipped(self):
-        # The position cap alone does not bound spending: after losses the
+        # Nothing but cash bounds spending: after losses the
         # book holds less than the allocation while every open is still
         # sized at the full per-position amount. Spending cash it does not
         # hold would mean trading on the account's other capital.
-        store.set_state(self.conn, store.UNINVESTED_KEY, "1000")
+        store.set_state(self.conn, store.UNINVESTED_KEY, "999")
         self.candidate("AAPL", "buy_now", Decimal("100"))
 
         out = run.execute(
@@ -749,8 +748,24 @@ class TestDryRun(RunTest):
 
         self.assertEqual(out.status, "ok")
         self.assertEqual(self.held_symbols_in_db(), ())
-        self.assertEqual(self.uninvested_in_db(), Decimal("1000"))
+        self.assertEqual(self.uninvested_in_db(), Decimal("999"))
         self.assertLogged("insufficient uninvested allocation")
+
+    def test_left_over_cash_buys_a_smaller_sixth_position(self):
+        # The live book on 2026-12-29: five held, 1,071.73 idle, eight
+        # names at buy_now. One smaller open, then the rest is too little.
+        self.hold_many([(s, 4, Decimal("100"), None) for s in
+                        ("AAPL", "AVGO", "COST", "META", "MSFT")],
+                       uninvested=Decimal("1071.73"))
+        for symbol in ("NVDA", "JPM"):
+            self.candidate(symbol, "buy_now", Decimal("100"))
+
+        out = run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+
+        self.assertEqual(out.status, "ok")
+        self.assertEqual(len(self.held_symbols_in_db()), 6)
+        self.assertEqual(self.position_quantity_in_db("NVDA"), 10)
+        self.assertEqual(self.uninvested_in_db(), Decimal("71.73"))
 
     def test_a_run_never_commits_more_cash_than_the_book_holds(self):
         store.set_state(self.conn, store.UNINVESTED_KEY, "8000")
@@ -1090,9 +1105,9 @@ class TestCandidateRanking(RunTest):
         for symbol in self.RANKED:
             self.candidate(symbol, "buy_now", Decimal("100"))
 
-    def test_the_cap_takes_the_top_ranked_names_not_the_alphabetical_ones(self):
-        # Finding 4. 10 candidates, 5 slots, 2000 each against a 10000
-        # allocation: the cap and the cash guard both bind, so the order
+    def test_the_cash_takes_the_top_ranked_names_not_the_alphabetical_ones(self):
+        # Finding 4. 10 candidates, 2000 each against a 10000
+        # allocation: the cash guard binds, so the order
         # of the assessed set is the selection rule. Alphabetical order
         # would have taken AAPL, AVGO, GOOGL, JPM and META.
         self.rank_all_buyable()
@@ -1176,48 +1191,6 @@ class TestBookPersistence(RunTest):
 
         self.assertEqual(out.status, "ok")
         self.assertEqual(self.uninvested_in_db(), Decimal("8000"))  # 10000 - 20*100
-
-
-class TestPositionCap(RunTest):
-    FULL_BOOK = [
-        ("AAPL", 4, Decimal("100"), None),
-        ("AVGO", 4, Decimal("100"), None),
-        ("COST", 4, Decimal("100"), None),
-        ("META", 4, Decimal("100"), None),
-        ("MSFT", 4, Decimal("100"), None),
-    ]
-
-    def test_an_unfilled_close_beside_a_filled_open_reports_the_cap_breach(self):
-        # Finding 7. The projection in `_decide_all` frees a slot when it
-        # decides the close, but both orders are DAY limits priced off the
-        # last daily close: the sell can miss while the buy fills. Cash
-        # discipline still holds, so the allocation is not breached -- but
-        # "maximum 5 concurrent positions" is a design constraint, and
-        # nothing else would notice, because the next reconciliation
-        # passes with the broker holding six too.
-        self.hold_many(self.FULL_BOOK, uninvested=Decimal("2000"))
-        self.candidate("AAPL", "avoid", Decimal("100"))
-        self.candidate("NVDA", "buy_now", Decimal("100"))
-        # The sell does not fill; the buy does.
-        self.world.order_hook = lambda: self.world.positions.update({"NVDA": 20})
-
-        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
-
-        self.assertEqual(self.world.sides_placed, [("AAPL", "SELL"), ("NVDA", "BUY")])
-        self.assertEqual(len(self.held_symbols_in_db()), 6)
-        self.assertEqual(self.uninvested_in_db(), Decimal("0"))  # allocation intact
-        self.assertEqual(out.status, "degraded")
-        self.assertIn("position cap exceeded", out.detail)
-        self.assertLogged("POSITION CAP EXCEEDED")
-
-    def test_a_book_exactly_at_the_cap_is_not_reported(self):
-        self.hold_many(self.FULL_BOOK, uninvested=Decimal("2000"))
-        self.candidate("AAPL", "wait_for_pullback", Decimal("100"))
-
-        out = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
-
-        self.assertEqual(len(self.held_symbols_in_db()), 5)
-        self.assertEqual(out.status, "ok")
 
 
 class TestLogging(RunTest):

@@ -20,7 +20,7 @@ is the honest v1.
 **This is also meant to be replaced**, by a server-side near-support
 screen once `buy_zone_probe.py` has established the real hit rate. Until
 then the list is deliberately plain: no ranking, no weighting, no
-cleverness. The position cap and the settled-cash guard decide what gets
+cleverness. The settled-cash guard decides what gets
 taken, in iteration order.
 
 Breadth, not conviction, is the point: a near-support rule fires on

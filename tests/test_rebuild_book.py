@@ -70,7 +70,6 @@ def config(**overrides) -> Config:
         "account_id": "DU000000",
         "allocation_usd": Decimal("10000"),
         "per_position_usd": Decimal("2000"),
-        "max_positions": 5,
         "drawdown_limit": Decimal("0.10"),
         "gateway_base": "https://localhost:5000/v1/api",
         "signals_base": "https://signals.invalid",
