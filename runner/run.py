@@ -202,20 +202,20 @@ def save_book(conn: sqlite3.Connection, bk: Book) -> None:
     """Persist cash and positions together. `store.save_book` is one
     transaction, so a death mid-write leaves the previous book intact
     rather than new positions beside the old, pre-trade cash figure."""
-    store.save_book(
-        conn,
-        [
-            (
-                p.symbol,
-                p.quantity,
-                str(p.entry_price),
-                None if p.invalidation_level is None else str(p.invalidation_level),
-                p.opened_at,
-            )
-            for p in bk.positions
-        ],
-        str(bk.uninvested),
-    )
+    store.save_book(conn, _position_rows(bk), str(bk.uninvested))
+
+
+def _position_rows(bk: Book) -> list[tuple]:
+    return [
+        (
+            p.symbol,
+            p.quantity,
+            str(p.entry_price),
+            None if p.invalidation_level is None else str(p.invalidation_level),
+            p.opened_at,
+        )
+        for p in bk.positions
+    ]
 
 
 def execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
@@ -257,6 +257,7 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     # 4 and 5 are live-only. In dry-run the broker holds nothing by
     # definition, so asserting against it would halt on day two.
     if not cfg.dry_run:
+        bk = _settle_late_fills(deps, bk)
         outcome = _preflight(deps, cfg, bk, today)
         if outcome is not None:
             return outcome
@@ -494,6 +495,78 @@ def _peer_positions(paths: Iterable[str]) -> tuple[dict[str, int], str | None]:
         for symbol, quantity in found.items():
             peers[symbol] = peers.get(symbol, 0) + quantity
     return peers, None
+
+
+def _settle_late_fills(deps: Deps, bk: Book) -> Book:
+    """Book what filled after an earlier run stopped looking.
+
+    A DAY limit order can fill at any point in the session, and the run
+    that placed it is long gone. On 2026-12-24 two closes filled 43 and 49
+    seconds after polling ended: the book kept the shares, never saw the
+    cash, and halted on reconciliation every day afterwards, because
+    nothing ever asked the broker about those orders again.
+
+    So ask, before reconciling. A row whose quantity the broker disagrees
+    with, or that was priced at its limit for want of an execution, is
+    replaced by the execution, and the book moves by the *difference* from
+    what that row already booked. Rewriting the row is what makes this safe
+    to repeat, so row and book are saved in one transaction.
+
+    This cannot hide a real mismatch. Only this arm's own refs count, a
+    correction the book cannot absorb is refused, and `_preflight` still
+    compares the result with the broker's positions.
+    """
+    executions = broker.fills_by_ref(
+        _safely(deps, "broker executions before reconciling", deps.fills, [])
+    )
+    recorded = store.recorded_fills(deps.conn)
+    corrections = []
+    for ref, fill in sorted(executions.items()):
+        if ref not in recorded:
+            continue
+        symbol, side, quantity, price, source, commission, entry = recorded[ref]
+        late = int(fill.quantity) - quantity
+        if source == "simulated" or (late == 0 and source != "limit_fallback"):
+            continue
+        paid = fill.commission or Decimal(commission or 0)
+        sign = 1 if side == "SELL" else -1
+        cash = (sign * fill.quantity * fill.price - paid) - (
+            sign * quantity * Decimal(price or 0) - Decimal(commission or 0)
+        )
+        held = next((p for p in bk.positions if p.symbol == symbol), None)
+        remaining = (0 if held is None else held.quantity) - sign * late
+        if remaining < 0 or (late and held is None):
+            deps.log(
+                f"{symbol}: cannot settle {ref}, the broker filled {fill.quantity} against "
+                f"{quantity} booked but the book holds {0 if held is None else held.quantity}"
+            )
+            continue
+        if held is not None:
+            # The entry price is this order's only if it bought the whole
+            # position; otherwise it belongs to more than one order.
+            whole = side == "BUY" and held.quantity == quantity
+            moved = replace(
+                held, quantity=remaining, entry_price=fill.price if whole else held.entry_price
+            )
+            bk = replace(bk, positions=tuple(
+                moved if p is held else p for p in bk.positions if p is not held or remaining
+            ))
+        bk = replace(bk, uninvested=bk.uninvested + cash)
+        realized = None
+        if side == "SELL" and entry is not None:
+            realized = (fill.price - Decimal(entry)) * fill.quantity - paid
+        corrections.append(store.FillCorrection(
+            ref, int(fill.quantity), fill.price, paid, "broker", realized
+        ))
+        deps.log(
+            f"{symbol}: settled {ref}, booked {quantity} @ {price}, "
+            f"broker {fill.quantity} @ {fill.price}; cash {cash:+}"
+        )
+    if corrections:
+        store.save_settlement(
+            deps.conn, corrections, _position_rows(bk), str(bk.uninvested)
+        )
+    return bk
 
 
 def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOutcome | None:
@@ -974,12 +1047,15 @@ def _confirm_fills(
 # is submitted. Measured in production on 2026-11-17: MSFT was submitted
 # and the executions read back in the same second, found nothing, and the
 # book fell back to the limit price -- which is exactly the drift that
-# reading executions was added to remove. Five attempts two seconds apart
-# gives the endpoint ten seconds, which is ample next to a daily run and
-# is the same remedy `broker.quote` already uses for the snapshot
-# endpoint's identical lag.
-_EXECUTION_POLL_ATTEMPTS = 5
-_EXECUTION_POLL_WAIT_SECONDS = 2.0
+# reading executions was added to remove. The first budget, about eight
+# seconds, covered that lag but not an order that rests before it fills:
+# on 2026-12-24 two filled 51 and 57 seconds after the rest. Two minutes is
+# nothing to a daily run, and `_settle_late_fills` picks up what it misses.
+#
+# Five seconds is IBKR's documented pacing for this endpoint. Asking
+# faster risks a 429 and a lockout of the whole session.
+_EXECUTION_POLL_ATTEMPTS = 25
+_EXECUTION_POLL_WAIT_SECONDS = 5.0
 
 
 def _await_executions(deps: Deps, refs: list[str]) -> dict[str, broker.Fill]:
@@ -1284,7 +1360,9 @@ def _wire(conn: sqlite3.Connection, cfg: Config) -> Deps:
         authenticated=lambda: broker.is_authenticated(cfg.gateway_base),
         accounts=lambda: broker.list_accounts(cfg.gateway_base),
         live_positions=lambda: broker.live_positions(cfg.gateway_base, cfg.account_id),
-        fills=lambda: broker.trades(cfg.gateway_base, cfg.account_id),
+        fills=lambda: broker.trades(
+            cfg.gateway_base, cfg.account_id, days=broker.MAX_TRADE_DAYS
+        ),
         screen=lambda: list(universe.UNIVERSE),
         entry=lambda symbol: signals.fetch_entry(cfg.signals_base, symbol),
         quote=quote,

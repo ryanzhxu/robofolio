@@ -171,6 +171,23 @@ class TestGates(HarnessCase):
         self.assertEqual(reloaded.positions, ())
 
 
+class TestLateFillsAreSettledBeforeReconciliation(HarnessCase):
+    def test_a_close_that_filled_after_the_last_run_does_not_halt_this_one(self):
+        harness = self._harness()
+        run.save_book(harness.conn, Book(
+            Decimal("5000"), (Position("MRNA", 21, Decimal("231.92"), None, "2026-11-10"),)))
+        ref = "2026-11-19-quant-MRNA-SELL"
+        store.log_fill(harness.conn, "2026-11-19", "MRNA", "SELL", ref, None, "245.64",
+                       "245.64", "limit_fallback", 0, "0", "231.92", None)
+        deps = dataclasses.replace(harness.deps, fills=lambda: [broker.Trade(
+            symbol="MRNA", side="SELL", quantity=Decimal("21"), price=Decimal("245.65"),
+            time="20261119-15:23:27", exchange="BATS", commission=Decimal("1.11"),
+            order_ref=ref)])
+        outcome = runquant.execute(deps, cfg(dry_run=False), TRADING_DAY)
+        self.assertNotIn("reconciliation", outcome.detail)
+        self.assertNotIn("MRNA", [row[0] for row in store.load_positions(harness.conn)])
+
+
 class TestDryRun(HarnessCase):
     def _run(self, harness, config):
         original = runquant.sectors.load

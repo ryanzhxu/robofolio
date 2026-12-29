@@ -16,14 +16,16 @@ commits would let a process death between the commits leave new positions
 durable alongside the old, pre-trade cash figure -- an error in the
 opposite direction from the solvency invariant, which the negative-cash
 guard therefore cannot see, and which no later run can detect because
-reconciliation compares positions only. `save_book` is deliberately the
-only writer of the positions table, so that split cannot be reintroduced
-by calling a lower-level helper.
+reconciliation compares positions only. `save_book` and the
+`save_settlement` it calls are deliberately the only writers of the
+positions table, so that split cannot be reintroduced by calling a
+lower-level helper.
 """
 
 import os
 import sqlite3
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 # The state key holding the strategy's uninvested cash. It lives here
@@ -313,6 +315,39 @@ def peer_positions(paths: Iterable[str]) -> dict[str, int]:
     return totals
 
 
+@dataclass(frozen=True)
+class FillCorrection:
+    """What a `fills` row should have said, now that the broker has."""
+
+    ref: str
+    quantity: int
+    price: Any
+    commission: Any
+    source: str
+    realized_pnl: Any
+
+
+def recorded_fills(conn: sqlite3.Connection) -> dict[str, tuple]:
+    """{ref: (symbol, side, quantity, fill_price, fill_source, commission,
+    entry_price)} for every order this book has a row for."""
+    rows = conn.execute(
+        "SELECT ref, symbol, side, quantity, fill_price, fill_source, commission,"
+        " entry_price FROM fills WHERE ref IS NOT NULL"
+    ).fetchall()
+    return {row[0]: tuple(row[1:]) for row in rows}
+
+
+def correct_fill(conn: sqlite3.Connection, fix: FillCorrection) -> None:
+    """Rewrite one `fills` row. Does not commit: a corrected row and the cash
+    it accounts for must land together, so the caller owns the transaction."""
+    conn.execute(
+        "UPDATE fills SET quantity = ?, fill_price = ?, commission = ?,"
+        " fill_source = ?, realized_pnl = ? WHERE ref = ?",
+        (fix.quantity, _text(fix.price), _text(fix.commission), fix.source,
+         _text(fix.realized_pnl), fix.ref),
+    )
+
+
 def save_book(
     conn: sqlite3.Connection, position_rows: Iterable[Sequence], uninvested: str
 ) -> None:
@@ -328,7 +363,24 @@ def save_book(
     exception propagates -- the caller must never be told the book was
     saved when only half of it landed.
     """
+    save_settlement(conn, (), position_rows, uninvested)
+
+
+def save_settlement(
+    conn: sqlite3.Connection,
+    corrections: Iterable[FillCorrection],
+    position_rows: Iterable[Sequence],
+    uninvested: str,
+) -> None:
+    """`save_book`, plus the `fills` rows that explain the change.
+
+    One transaction, because a settlement is found by comparing those rows
+    with the broker: cash saved beside an uncorrected row would be credited
+    again on the next run.
+    """
     try:
+        for fix in corrections:
+            correct_fill(conn, fix)
         conn.execute("DELETE FROM positions")
         conn.executemany(
             """

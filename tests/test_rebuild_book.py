@@ -736,6 +736,97 @@ class TestMainMergesBothSources(unittest.TestCase):
         self.assertNotEqual(Decimal(match.group(1)), Decimal("9160.00"))
 
 
+class TestAnEarlierUnknownSellSurvivesARebuild(unittest.TestCase):
+    """2026-12-29: the live dry run proposed cash 9,109.82 short.
+
+    SWKS and PNR were sold on 2026-12-14 with an unconfirmed quantity. The
+    2026-12-20 rebuild removed both from `positions`, so differencing the
+    current book against the broker read each as a sale of nothing.
+    """
+
+    FILLS = [
+        ("SWKS", "BUY", "2026-12-02-SWKS-BUY", 63, "78.00", "broker"),
+        ("SWKS", "SELL", "2026-12-14-SWKS-SELL", 0, "80.00", "limit_fallback"),
+    ]
+
+    def run_with(self, *, positions=(), fills=None, account=None, trades=(), argv=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(db_path, positions=positions, fills=self.FILLS if fills is None else fills)
+            result = run_main(config(db_path=db_path), account=account or {}, trades=trades,
+                              argv=("rebuild_book.py", *argv))
+            conn = sqlite3.connect(db_path)
+            rows = dict((r[0], r[1:]) for r in conn.execute(
+                "select ref, quantity, fill_price, fill_source from fills"))
+            cash = conn.execute("select value from state where key='uninvested'").fetchone()
+            conn.close()
+        return (*result, rows, cash)
+
+    def test_the_quantity_comes_from_what_was_bought(self):
+        code, printed, err, _rows, _cash = self.run_with()
+        self.assertEqual(code, 0, err)
+        # 10000 - (63*78 + 1) + (63*80 - 1)
+        self.assertIn("-> 10124.00", printed)
+        self.assertNotIn("do not match the holding", printed)
+
+    def test_an_unfilled_order_retried_later_resolves_to_nothing(self):
+        # AMAT: the 14th's sell never filled and the 21st's did.
+        code, printed, err, _rows, _cash = self.run_with(fills=[
+            ("AMAT", "BUY", "2026-12-02-AMAT-BUY", 15, "300.00", "broker"),
+            ("AMAT", "SELL", "2026-12-14-AMAT-SELL", 0, "306.00", "limit_fallback"),
+            ("AMAT", "SELL", "2026-12-21-AMAT-SELL", 15, "312.00", "broker"),
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 buys, 1 sells", printed)
+        self.assertIn("-> 10178.00", printed)
+
+    def test_a_retry_only_the_broker_can_quantify_is_not_counted_twice(self):
+        code, printed, err, _rows, _cash = self.run_with(
+            positions=[("AMAT", 15, "300.00")],
+            fills=[
+                ("AMAT", "BUY", "2026-12-02-AMAT-BUY", 15, "300.00", "broker"),
+                ("AMAT", "SELL", "2026-12-14-AMAT-SELL", 0, "306.00", "limit_fallback"),
+                ("AMAT", "SELL", "2026-12-21-AMAT-SELL", 0, "312.00", "limit_fallback"),
+            ],
+            trades=[trade("AMAT", "2026-12-21-AMAT-SELL", "15", "312.00", side="SELL")],
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("-> 10178.00", printed)
+
+    def test_two_unknown_sells_of_one_symbol_are_named_not_guessed(self):
+        _code, printed, _err, _rows, _cash = self.run_with(fills=[
+            ("SWKS", "BUY", "2026-12-02-SWKS-BUY", 63, "78.00", "broker"),
+            ("SWKS", "SELL", "2026-12-14-SWKS-SELL", 0, "80.00", "limit_fallback"),
+            ("SWKS", "SELL", "2026-12-15-SWKS-SELL", 0, "81.00", "limit_fallback"),
+        ])
+        self.assertIn("missing from the replay: SWKS, SWKS", printed)
+
+    def test_apply_refuses_while_the_shares_do_not_add_up(self):
+        # CE: 100 bought on record, 117 sold. Cash is wrong by 17 shares.
+        fills = [
+            ("CE", "BUY", "2026-12-14-CE-BUY", 100, "42.51", "broker"),
+            ("CE", "SELL", "2026-12-24-CE-SELL", 117, "44.13", "broker"),
+        ]
+        code, _printed, err, _rows, cash = self.run_with(fills=fills, argv=("--apply",))
+        self.assertEqual(code, 1)
+        self.assertIn("CE -17/0", err)
+        self.assertIsNone(cash)
+        code, _printed, err, _rows, cash = self.run_with(
+            fills=fills, argv=("--apply", "--accept-drift"))
+        self.assertEqual(code, 0, err)
+        self.assertIsNotNone(cash)
+
+    def test_apply_corrects_the_fill_rows_it_replayed(self):
+        """Otherwise the next run finds the broker disagreeing with a stale
+        row and settles the same sale into cash a second time."""
+        code, _printed, err, rows, _cash = self.run_with(
+            trades=[trade("SWKS", "2026-12-14-SWKS-SELL", "63", "80.05", side="SELL")],
+            argv=("--apply",))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(rows["2026-12-14-SWKS-SELL"], (63, "80.05", "broker"))
+        self.assertEqual(rows["2026-12-02-SWKS-BUY"], (63, "78.00", "broker"))
+
+
 class TestMainKeepsThisArmsOwnRows(unittest.TestCase):
     """A ref in this book's own `fills` table is this arm's, whatever the
     broker calls the symbol.
@@ -1171,8 +1262,7 @@ class TestMainTrustsTheUnresolvableSellWarning(unittest.TestCase):
 
     def book(self, db_path: str) -> None:
         """A symbol sold and re-bought in one session: the book held 50, the
-        sell recorded an unknown quantity, this arm now holds 60. The
-        difference is negative, so the local table cannot say what filled."""
+        sell recorded an unknown quantity, this arm now holds 60."""
         book_db(
             db_path,
             positions=[("ACN", 50, "100.00")],
@@ -1199,7 +1289,9 @@ class TestMainTrustsTheUnresolvableSellWarning(unittest.TestCase):
         self.assertEqual(exit_code, 0, err)
         self.assertNotIn("missing from the replay", printed)
 
-    def test_the_warning_still_fires_where_neither_source_can_say(self):
+    def test_a_rebuy_is_resolved_from_what_was_bought(self):
+        """110 bought and 60 still held is 50 sold, whatever the broker's
+        window reaches. The positions table alone cannot say that."""
         with tempfile.TemporaryDirectory() as tmp:
             db_path = str(Path(tmp) / "book.db")
             self.book(db_path)
@@ -1209,8 +1301,27 @@ class TestMainTrustsTheUnresolvableSellWarning(unittest.TestCase):
             )
 
         self.assertEqual(exit_code, 0, err)
-        self.assertIn("missing from the replay", printed)
-        self.assertIn("ACN", printed)
+        self.assertNotIn("missing from the replay", printed)
+        # 20000 - 5001 + 5499 - 6301
+        self.assertIn("-> 14197.00", printed)
+
+    def test_the_warning_still_fires_where_neither_source_can_say(self):
+        """No BUY row: the position is older than the `fills` table."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "book.db")
+            book_db(
+                db_path,
+                positions=[("ACN", 50, "100.00")],
+                fills=[
+                    ("ACN", "SELL", "2026-12-14-ACN-SELL", 0, "110.00", "broker"),
+                    ("MSFT", "BUY", "2026-12-14-MSFT-BUY", 1, "400.00", "broker"),
+                ],
+            )
+            _code, printed, _err = run_main(
+                config(db_path=db_path), account={"ACN": 60, "MSFT": 1}, trades=[],
+            )
+
+        self.assertIn("missing from the replay: ACN", printed)
 
 
 if __name__ == "__main__":

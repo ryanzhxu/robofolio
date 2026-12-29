@@ -138,6 +138,10 @@ class Fill:
     commission: Decimal
 
 
+# The furthest back the gateway will report executions.
+MAX_TRADE_DAYS = 7
+
+
 def fills_by_ref(executions: Iterable[Trade]) -> dict[str, Fill]:
     """Executions aggregated by the `cOID` the order was placed with.
 
@@ -200,9 +204,16 @@ def _trade_decimal(value: Any) -> Decimal | None:
 
 
 def trades(
-    base: str, account_id: str, *, getter: Callable[..., Any] = http.get_json
+    base: str,
+    account_id: str,
+    *,
+    days: int | None = None,
+    getter: Callable[..., Any] = http.get_json,
 ) -> list[Trade]:
     """Executions the gateway reports for `account_id`, newest-first as given.
+
+    `days` is how far back to look, at most `MAX_TRADE_DAYS`. Without it the
+    gateway chooses, and is documented to return the current day only.
 
     This is the authoritative record of what actually happened to the
     account, which is a different and stronger claim than what the strategy
@@ -220,7 +231,8 @@ def trades(
     malformed row is skipped instead of failing the batch, and an
     unparseable number becomes None meaning *unknown*.
     """
-    body = getter(f"{base}/iserver/account/trades")
+    query = "" if days is None else f"?days={days}"
+    body = getter(f"{base}/iserver/account/trades{query}")
     if not isinstance(body, list):
         return []
     out: list[Trade] = []
