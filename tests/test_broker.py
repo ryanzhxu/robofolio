@@ -585,6 +585,15 @@ FILL_ROW = {
 
 
 class TestTrades(unittest.TestCase):
+    def test_a_lookback_is_sent_only_when_asked_for(self):
+        # Without `days` the gateway decides, and what it returns is not
+        # enough to find a fill that landed after an earlier session.
+        urls = []
+        for days in (None, 7):
+            broker.trades("u", "DUR304183", days=days, getter=lambda url, **k: urls.append(url))
+        self.assertEqual(
+            urls, ["u/iserver/account/trades", "u/iserver/account/trades?days=7"])
+
     def test_a_fill_row_is_parsed(self):
         [trade] = broker.trades("u", "DUR304183", getter=lambda *a, **k: [FILL_ROW])
         self.assertEqual(trade.symbol, "AAPL")

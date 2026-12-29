@@ -32,8 +32,8 @@ day. But its trade list does not reach back far: run against the live
 quant box on 2026-12-20 it returned 44 rows covering only the 2026-12-14
 session, not the 2026-12-02 opens and not the 11th. How far it reaches
 is unmeasured -- one session fits that observation as well as any number
-of days, and `broker.trades` sends no `days` parameter, so what was seen
-is the gateway's default rather than its limit.
+of days, and that call sent no `days` parameter, so what was seen was the
+gateway's default. It now asks for the documented maximum of seven.
 
 The book's own `fills` table, written when each order was placed, is the
 only record that covers the whole history. It is authoritative for
@@ -86,6 +86,7 @@ import shutil
 import sqlite3
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -167,8 +168,36 @@ class LocalFills:
     unresolvable_sells: tuple[tuple[str, str], ...]
 
 
+def held_before_unknown_sells(
+    rows: list[tuple], reported: dict[str, broker.Fill], held_before: dict[str, int]
+) -> dict[str, int]:
+    """What this arm would still hold had no unknown-quantity SELL filled.
+
+    Bought less sold, from this book's own rows, for every symbol it has a
+    BUY for. `held_before` -- the current `positions` table -- answers that
+    only until the book is next rewritten: once a rebuild drops a sold
+    symbol, differencing against it reads the sale as nothing at all. That
+    left 9,109.82 out of the proposal on 2026-12-29, for two 2026-12-14
+    sales a rebuild had already accounted for once. It is kept for a symbol
+    with no BUY row, whose position predates the `fills` table.
+    """
+    net: dict[str, int] = {}
+    bought = set()
+    for symbol, side, ref, _price, source, quantity, _commission in rows:
+        if source == "simulated":
+            continue
+        shares = int(reported[ref].quantity) if ref in reported else int(quantity or 0)
+        net[symbol] = net.get(symbol, 0) + (shares if side == "BUY" else -shares)
+        if side == "BUY":
+            bought.add(symbol)
+    return held_before | {symbol: net[symbol] for symbol in bought}
+
+
 def store_executions(
-    conn: sqlite3.Connection, held_before: dict[str, int], arm_share: dict[str, int]
+    conn: sqlite3.Connection,
+    held_before: dict[str, int],
+    arm_share: dict[str, int],
+    reported: dict[str, broker.Fill] = {},
 ) -> LocalFills:
     """This book's own `fills` table as executions -- the base the broker's
     trade list is overlaid on, because this is the only record that covers
@@ -176,9 +205,11 @@ def store_executions(
 
     `executions` has the same dict shape as `broker.fills_by_ref`, so
     `arm_executions`, `replay_cash` and `entry_prices` consume it
-    unchanged. A SELL of quantity 0 or NULL goes through
+    unchanged. A SELL of quantity 0 or NULL takes the broker's quantity if
+    `reported` has its ref, and otherwise goes through
     `resolve_unknown_sell` -- see that function for what `arm_share` must
-    already have had subtracted from it.
+    already have had subtracted from it. Two of those for one symbol cannot
+    be told apart, so unless neither sold anything both are unresolvable.
 
     `simulated` rows are excluded outright. `run.py` writes one for every
     dry-run order, at the submitted quantity with the limit as the fill
@@ -201,6 +232,12 @@ def store_executions(
     rows = conn.execute(
         "select symbol, side, ref, fill_price, fill_source, quantity, commission from fills"
     ).fetchall()
+    held_before = held_before_unknown_sells(rows, reported, held_before)
+    unknown = Counter(
+        symbol for symbol, side, ref, _price, source, quantity, _commission in rows
+        if side == "SELL" and not quantity and ref and ref not in reported
+        and source != "simulated"
+    )
     executions: dict[str, broker.Fill] = {}
     fallback_refs: set[str] = set()
     unresolvable: list[tuple[str, str]] = []
@@ -219,7 +256,12 @@ def store_executions(
         if fill_source == "limit_fallback":
             fallback_refs.add(ref)
         if side == "SELL" and not quantity:
-            quantity = resolve_unknown_sell(symbol, held_before, arm_share)
+            if ref in reported:
+                quantity = int(reported[ref].quantity)
+            else:
+                quantity = resolve_unknown_sell(symbol, held_before, arm_share)
+                if quantity and unknown[symbol] > 1:
+                    quantity = None
             if quantity is None:
                 unresolvable.append((ref, symbol))
                 continue
@@ -484,6 +526,10 @@ def net_shares(executions: dict, book: str) -> dict[str, int]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--apply", action="store_true", help="write (default is a dry run)")
+    parser.add_argument(
+        "--accept-drift", action="store_true",
+        help="write even though the replayed shares do not match the holding",
+    )
     args = parser.parse_args()
 
     cfg = load_config(os.environ)
@@ -506,7 +552,7 @@ def main() -> int:
         return 1
 
     account = broker.live_positions(cfg.gateway_base, cfg.account_id)
-    trades = broker.trades(cfg.gateway_base, cfg.account_id)
+    trades = broker.trades(cfg.gateway_base, cfg.account_id, days=broker.MAX_TRADE_DAYS)
     conn = sqlite3.connect(cfg.db_path)
     # The book's current positions -- not yet overwritten, since --apply
     # hasn't run -- which is exactly the pre-halt state a locally-sourced
@@ -535,7 +581,6 @@ def main() -> int:
         return 1
 
     broker_fills = broker.fills_by_ref(trades)
-    local = store_executions(conn, before, positions)
     local_symbols = {ref: symbol for ref, symbol in conn.execute("select ref, symbol from fills")}
     broker_symbols = {t.order_ref: t.symbol for t in trades if t.order_ref}
 
@@ -558,6 +603,7 @@ def main() -> int:
         if broker.ibkr_symbol(local_symbols[ref]) != broker.ibkr_symbol(broker_symbols[ref])
     }
     reported = {ref: f for ref, f in broker_fills.items() if ref not in contradicted}
+    local = store_executions(conn, before, positions, reported)
     merged = merge_executions(local.executions, reported)
     # This arm's own table wins on *symbol*, unlike on price. The
     # cross-check in `arm_executions` exists to reject a box-mate's ref, and
@@ -703,9 +749,9 @@ def main() -> int:
         for symbol, net in sorted(net_shares(executions, cfg.book).items())
         if net != positions.get(symbol, 0)
     }
+    drifted = ", ".join(f"{s} {n}/{h}" for s, (n, h) in drift.items())
     if drift:
-        print("  replayed net shares that do not match the holding (net, held): "
-              + ", ".join(f"{s} {n}/{h}" for s, (n, h) in drift.items()))
+        print(f"  replayed net shares that do not match the holding (net, held): {drifted}")
     print(f"  cash   {before_cash[0] if before_cash else '?':>18} -> {cash}")
     print(f"  book   {before}")
     print(f"  broker {account}")
@@ -758,6 +804,18 @@ def main() -> int:
         print("\ndry run; pass --apply to write")
         return 0
 
+    # A replay whose shares do not add up is a cash figure wrong by their
+    # notional. Overridable rather than fatal, because a position older
+    # than the `fills` table drifts by construction.
+    if drift and not args.accept_drift:
+        print(
+            f"refusing to write: the replayed shares do not match the holding "
+            f"(net, held): {drifted}. The cash above is wrong by those shares unless they "
+            "predate this book's fills table; correct the rows, or pass --accept-drift",
+            file=sys.stderr,
+        )
+        return 1
+
     backup = f"{cfg.db_path}.bak-before-rebuild"
     shutil.copy2(cfg.db_path, backup)
     print(f"\nbackup {backup}")
@@ -766,6 +824,21 @@ def main() -> int:
         "insert into positions(symbol,quantity,entry_price,invalidation_level,opened_at)"
         " values(?,?,?,?,?)", rows,
     )
+    # Left stale, a row the broker still disagrees with would be settled into
+    # the new cash figure a second time by the next run.
+    for ref, (_symbol, side, _qty, _price, source, _comm, entry) in (
+        store.recorded_fills(conn).items()
+    ):
+        fill = executions.get(ref)
+        if fill is None or source == "simulated":
+            continue
+        realized = None
+        if side == "SELL" and entry is not None:
+            realized = (fill.price - Decimal(entry)) * fill.quantity - fill.commission
+        store.correct_fill(conn, store.FillCorrection(
+            ref, int(fill.quantity), fill.price, fill.commission,
+            "broker" if ref in reported else source, realized,
+        ))
     conn.execute("insert into state(key,value) values('uninvested',?)"
                  " on conflict(key) do update set value=excluded.value", (str(cash),))
     conn.commit()

@@ -1732,6 +1732,136 @@ class TestAwaitExecutions(RunTest):
         self.assertTrue(any("executions reported after" in line for line in self.logs))
 
 
+class TestSettleLateFills(RunTest):
+    """2026-12-24: two closes filled 43 and 49 seconds after the run stopped
+    polling. The book kept the shares and never saw the cash, so every later
+    session halted on reconciliation with nothing able to clear it."""
+
+    def record(self, symbol, side, quantity, price, source, *, commission="0", entry=None):
+        ref = f"2026-11-11-{symbol}-{side}"
+        store.log_fill(
+            self.conn, "2026-11-11", symbol, side, ref, None, price, price,
+            source, quantity, commission, entry, None,
+        )
+        return ref
+
+    def execution(self, ref, symbol, side, quantity, price, commission="1.00"):
+        self.world.executions.append(broker.Trade(
+            symbol=symbol, side=side, quantity=Decimal(quantity), price=Decimal(price),
+            time="20261111-15:23:27", exchange="BATS",
+            commission=Decimal(commission), order_ref=ref,
+        ))
+
+    def settle(self):
+        cfg = self.cfg(dry_run=False)
+        return run._settle_late_fills(self.deps(), run.load_book(self.conn, cfg))
+
+    def fill_row(self, ref):
+        return self.conn.execute(
+            "SELECT quantity, fill_price, fill_source, commission, realized_pnl"
+            " FROM fills WHERE ref = ?", (ref,)
+        ).fetchone()
+
+    def test_a_close_that_filled_after_the_run_is_booked_and_the_run_proceeds(self):
+        self.hold("MRNA", 21, "231.92", uninvested="5000")
+        ref = self.record("MRNA", "SELL", 0, "245.64772", "limit_fallback", entry="231.92")
+        self.execution(ref, "MRNA", "SELL", "21", "245.65", "1.11")
+        self.world.positions = {}
+        self.candidate("AAPL", "wait_for_pullback", Decimal("100"))
+
+        outcome = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+
+        self.assertEqual(outcome.status, "ok", outcome.detail)
+        self.assertEqual(self.held_symbols_in_db(), ())
+        self.assertEqual(self.uninvested_in_db(), Decimal("10157.54"))
+        self.assertEqual(self.fill_row(ref), (21, "245.65", "broker", "1.11", "287.22"))
+
+    def test_settling_twice_moves_cash_once(self):
+        self.hold("MRNA", 21, "231.92", uninvested="5000")
+        ref = self.record("MRNA", "SELL", 0, "245.64772", "limit_fallback", entry="231.92")
+        self.execution(ref, "MRNA", "SELL", "21", "245.65", "1.11")
+        first = self.settle()
+        self.assertEqual(self.settle(), first)
+        self.assertEqual(self.uninvested_in_db(), Decimal("10157.54"))
+
+    def test_an_open_whose_remainder_filled_late_is_topped_up(self):
+        # CE, 2026-12-14: 100 of 117 were reported when the run looked.
+        self.hold("CE", 100, "42.51", uninvested="5000")
+        ref = self.record("CE", "BUY", 100, "42.51", "broker", commission="1.00")
+        self.execution(ref, "CE", "BUY", "100", "42.51")
+        self.execution(ref, "CE", "BUY", "17", "42.51", "0")
+        bk = self.settle()
+        self.assertEqual(bk.positions[0].quantity, 117)
+        self.assertEqual(bk.uninvested, Decimal("4277.33"))
+
+    def test_an_open_booked_at_its_limit_is_repriced(self):
+        self.hold("SHAK", 73, "67.57488", uninvested="5000")
+        ref = self.record("SHAK", "BUY", 73, "67.57488", "limit_fallback")
+        self.execution(ref, "SHAK", "BUY", "73", "67.50")
+        bk = self.settle()
+        self.assertEqual(bk.positions[0].entry_price, Decimal("67.50"))
+        self.assertEqual(bk.uninvested, Decimal("5004.46624"))
+
+    def test_a_fill_already_booked_correctly_is_left_alone(self):
+        self.hold("ALK", 141, "35.23", uninvested="5000")
+        ref = self.record("ALK", "BUY", 141, "35.23", "broker", commission="1.00")
+        self.execution(ref, "ALK", "BUY", "141", "35.23")
+        self.assertEqual(self.settle().uninvested, Decimal("5000"))
+
+    def test_a_box_mates_execution_is_ignored(self):
+        self.hold("ACN", 10, "100", uninvested="5000")
+        self.execution("2026-11-11-value-ACN-SELL", "ACN", "SELL", "10", "110")
+        self.assertEqual(self.settle().positions[0].quantity, 10)
+
+    def test_a_sale_of_more_than_the_book_holds_is_refused_and_still_halts(self):
+        self.hold("ACN", 5, "100", uninvested="5000")
+        ref = self.record("ACN", "SELL", 0, "110", "limit_fallback")
+        self.execution(ref, "ACN", "SELL", "10", "110")
+        self.world.positions = {}
+        outcome = run.execute(self.deps(), self.cfg(dry_run=False), TODAY)
+        self.assertEqual(outcome.status, "halted")
+        self.assertEqual(self.uninvested_in_db(), Decimal("5000"))
+        self.assertLogged("cannot settle")
+
+    def test_an_unavailable_trade_list_changes_nothing(self):
+        self.hold("MRNA", 21, "231.92", uninvested="5000")
+        self.record("MRNA", "SELL", 0, "245.64772", "limit_fallback")
+
+        def boom():
+            raise OSError("connection reset")
+
+        cfg = self.cfg(dry_run=False)
+        bk = run._settle_late_fills(self.deps(fills=boom), run.load_book(self.conn, cfg))
+        self.assertEqual(bk.positions[0].quantity, 21)
+
+    def test_a_dry_run_never_settles(self):
+        self.hold("MRNA", 21, "231.92", uninvested="5000")
+        ref = self.record("MRNA", "SELL", 0, "245.64772", "limit_fallback")
+        self.execution(ref, "MRNA", "SELL", "21", "245.65")
+        run.execute(self.deps(), self.cfg(dry_run=True), TODAY)
+        self.assertEqual(self.held_symbols_in_db(), ("MRNA",))
+
+    def test_the_book_and_the_fill_rows_are_written_together(self):
+        """Cash without the corrected row would be credited again next run."""
+        self.hold("MRNA", 21, "231.92", uninvested="5000")
+        bad = store.FillCorrection("r", 21, None, None, "broker", None)
+        with self.assertRaises(Exception):
+            store.save_settlement(self.conn, [bad], [("X", 1)], "9999")
+        self.assertEqual(self.uninvested_in_db(), Decimal("5000"))
+        self.assertEqual(self.held_symbols_in_db(), ("MRNA",))
+
+
+class TestExecutionPollRespectsTheBroker(unittest.TestCase):
+    def test_the_poll_is_no_faster_than_the_documented_pacing(self):
+        # IBKR allows /iserver/account/trades once per five seconds and
+        # locks the address out for minutes on a breach.
+        self.assertGreaterEqual(run._EXECUTION_POLL_WAIT_SECONDS, 5)
+
+    def test_the_budget_covers_the_late_fills_that_were_measured(self):
+        budget = (run._EXECUTION_POLL_ATTEMPTS - 1) * run._EXECUTION_POLL_WAIT_SECONDS
+        self.assertGreaterEqual(budget, 60)
+
+
 class TestNeverConcludeZeroFillOnAnOpen(RunTest):
     """A stale positions snapshot must not read as "the order missed".
 
