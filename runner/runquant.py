@@ -218,7 +218,7 @@ def _execute(deps: run.Deps, cfg: Config, today: datetime.date) -> run.RunOutcom
     attempted = len(quant.quote_targets(bk, candidates, cfg))
     deps.log(f"ranked {len(candidates)} candidates; "
              f"quoted {len(prices)} of {attempted}; {len(actions)} actions")
-    for candidate in candidates[:cfg.max_positions]:
+    for candidate in candidates[:20]:
         deps.log(f"  {candidate.symbol}: {candidate.raw_return:+.4f} raw, "
                  f"{candidate.score:+.4f} vs {candidate.sector}")
 

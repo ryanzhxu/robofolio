@@ -426,7 +426,7 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
         return RunOutcome("halted", flattened, reason)
 
     # 8. Decide, then place. Decisions are made against a projection of the
-    #    book so the position cap and "already held" hold within one run;
+    #    book so "already held" holds within one run;
     #    the real book only moves on a fill.
     actions = _decide_all(deps, cfg, bk, entries, prices, symbols, ranks, today, blind_held)
     if blind_held:
@@ -682,7 +682,7 @@ def _resolve_price(
 def _rank_label(symbol: str, ranks: dict[str, int]) -> str:
     """How today's screen ranked `symbol`, for the decision log.
 
-    There are four times as many candidates as the position cap allows, so
+    There are more candidates than the cash can buy, so
     a log that does not say which names were preferred cannot be used to
     reconstruct why a day opened what it opened -- and reconstructable
     decisions are the experiment's actual output.
@@ -715,7 +715,7 @@ def _decide_all(
     the point.
 
     `projected` carries each accepted decision so the next symbol sees the
-    position cap and the holdings this run would create. It is never
+    holdings this run would create. It is never
     persisted -- the book itself only changes on a fill.
 
     `available` is cash **actually on hand**: `bk.uninvested` decremented by
@@ -727,10 +727,9 @@ def _decide_all(
     which means borrowing the account's unallocated ~990,000 -- trading
     beyond the allocation, the failure the design says voids the experiment.
 
-    An open is dropped when `available` will not cover it. The 5-position
-    cap alone does not bound spending: after realised losses the book holds
-    less than its allocation while `size_position` still sizes every open at
-    the full per-position amount.
+    There is no limit on how many positions a book holds, so this is the
+    only thing that stops buying: an open is cut to what `available` covers,
+    and dropped when under half the usual size is left.
     """
     projected = bk
     available = bk.uninvested
@@ -761,6 +760,17 @@ def _decide_all(
         action = decide.decide(signal, projected, cfg, prices.get(symbol), today)
         if action.kind == "open":
             cost = action.limit_price * action.quantity
+            # What is left buys a smaller position rather than nothing, while
+            # it is at least half the usual size: below that the $1.00
+            # commission minimum starts to outweigh the trade. 1% is kept
+            # back for that commission, because a book that ends below zero
+            # cash trips the kill switch.
+            affordable = decide.size_position(
+                available * Decimal("0.99"), action.limit_price
+            )
+            if cost > available >= cfg.per_position_usd / 2 and affordable:
+                action = replace(action, quantity=affordable)
+                cost = action.limit_price * affordable
             if cost > available:
                 reason = (
                     f"insufficient uninvested allocation: {cost} needed, "
@@ -905,24 +915,6 @@ def _place_actions(
             deps, cfg, bk, stops, submitted, held_before, provisional, opened_at, today,
             quotes,
         )
-
-    # "Maximum 5 concurrent positions" is a design constraint, and the
-    # projection in `_decide_all` cannot guarantee it: a close that frees a
-    # slot in the projection may not fill while a later open does, since
-    # both are DAY limit orders priced off the last daily close. Cash
-    # discipline still holds, so the allocation is not breached -- but a
-    # silently violated constraint is worse than a noisy one, and nothing
-    # else would ever notice: the next reconciliation passes because the
-    # broker holds the extra position too.
-    if len(bk.positions) > cfg.max_positions:
-        breach = (
-            f"position cap exceeded: the book now holds {len(bk.positions)} positions "
-            f"({', '.join(book.held_symbols(bk))}) against a cap of {cfg.max_positions}. "
-            "A close decided today did not fill while an open did; no new position can "
-            "be opened until the book is back under the cap"
-        )
-        deps.log(f"POSITION CAP EXCEEDED: {breach}")
-        errors.append(breach)
 
     # The solvency invariant, checked on the finished book rather than on a
     # projection, because a broker-confirmed quantity can differ from

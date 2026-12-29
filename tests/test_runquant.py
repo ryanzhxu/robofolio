@@ -26,7 +26,6 @@ def cfg(**overrides) -> Config:
         account_id="U1",
         allocation_usd=Decimal("40000"),
         per_position_usd=Decimal("2000"),
-        max_positions=20,
         drawdown_limit=Decimal("0.10"),
         gateway_base="https://localhost:5000/v1/api",
         signals_base="https://api.stock.ryanxu.dev",
@@ -197,12 +196,12 @@ class TestDryRun(HarnessCase):
         finally:
             runquant.sectors.load = original
 
-    def test_a_clean_dry_run_fills_the_book_to_the_cap(self):
+    def test_a_clean_dry_run_spends_the_cash(self):
         harness = self._harness()
-        outcome = self._run(harness, cfg(max_positions=20))
+        outcome = self._run(harness, cfg())
         self.assertEqual(outcome.status, "ok")
         bk = run.load_book(harness.conn, cfg())
-        self.assertEqual(len(bk.positions), 20)
+        self.assertEqual(len(bk.positions), 21)  # 40,000 at 1,903.80 each
         # Dry-run simulates rather than sending anything to the broker.
         self.assertEqual(harness.orders, [])
 
@@ -230,13 +229,13 @@ class TestDryRun(HarnessCase):
         # but it is the book that flips live first and opens 20 positions
         # in a single session, so "for free" is worth asserting.
         harness = self._harness()
-        self._run(harness, cfg(max_positions=20))
+        self._run(harness, cfg())
 
         rows = harness.conn.execute(
             "SELECT side, quoted_price, limit_price, fill_price, fill_source,"
             " quantity FROM fills"
         ).fetchall()
-        self.assertEqual(len(rows), 20)
+        self.assertEqual(len(rows), 21)
         for side, quoted, limit, fill, source, quantity in rows:
             self.assertEqual((side, source), ("BUY", "simulated"))
             self.assertEqual(Decimal(quoted), Decimal("100"))
@@ -246,7 +245,7 @@ class TestDryRun(HarnessCase):
         [(status, actions, equity, positions)] = harness.conn.execute(
             "SELECT status, actions_taken, equity, positions FROM runs"
         ).fetchall()
-        self.assertEqual((status, actions), ("ok", 20))
+        self.assertEqual((status, actions), ("ok", 21))
         # The harness allocates 40,000, not the box's 100,000.
         self.assertEqual(Decimal(equity), Decimal("40000"))
         self.assertEqual(positions, 0)  # pre-trade mark, as on the signal book
@@ -258,7 +257,7 @@ class TestDryRun(HarnessCase):
         # line readable: with an empty book M is the shortlist, and the
         # documented 60 only ever held on the very first session.
         harness = self._harness()
-        self._run(harness, cfg(max_positions=20))
+        self._run(harness, cfg())
         [line] = [one for one in harness.logs if "ranked" in one]
         self.assertIn("quoted 60 of 60", line)
 
@@ -273,7 +272,7 @@ class TestDryRun(HarnessCase):
             return None if len(asked) % 4 == 0 else Decimal("100")
 
         harness.deps = dataclasses.replace(harness.deps, live_quote=flaky)
-        self._run(harness, cfg(max_positions=20))
+        self._run(harness, cfg())
         [line] = [one for one in harness.logs if "ranked" in one]
         self.assertIn("quoted 45 of 60", line)
 

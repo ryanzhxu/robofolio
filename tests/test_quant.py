@@ -24,7 +24,6 @@ def cfg(**overrides) -> Config:
         account_id="U1",
         allocation_usd=Decimal("40000"),
         per_position_usd=Decimal("2000"),
-        max_positions=20,
         drawdown_limit=Decimal("0.10"),
         gateway_base="https://localhost:5000/v1/api",
         signals_base="https://api.stock.ryanxu.dev",
@@ -209,44 +208,35 @@ class TestEntries(unittest.TestCase):
     def _prices(self, count: int) -> dict:
         return {f"C{index:02d}": Decimal("100") for index in range(count)}
 
-    def test_fills_up_to_the_position_cap(self):
-        actions = quant.entries(Book(Decimal("100000"), ()), self._candidates(30),
-                                cfg(max_positions=20), self._prices(30))
-        self.assertEqual(len(actions), 20)
+    def test_buys_down_the_ranking_until_the_cash_runs_out(self):
+        actions = quant.entries(Book(Decimal("60000"), ()), self._candidates(40),
+                                cfg(), self._prices(40))
+        spent = sum(a.limit_price * a.quantity for a in actions)
+        self.assertGreater(len(actions), 20)
+        self.assertLess(len(actions), 40)
+        self.assertLess(Decimal("60000") - spent, Decimal("2000"))
         self.assertEqual(actions[0].symbol, "C00")
 
-    def test_a_full_book_opens_nothing(self):
+    def test_the_number_already_held_does_not_stop_a_buy(self):
         positions = tuple(
             Position(f"H{index:02d}", 1, Decimal("100"), None, "2026-11-19")
-            for index in range(20)
+            for index in range(30)
         )
         actions = quant.entries(Book(Decimal("100000"), positions),
-                                self._candidates(5), cfg(max_positions=20),
-                                self._prices(5))
-        self.assertEqual(actions, [])
-
-    def test_exiting_positions_free_their_slots(self):
-        positions = tuple(
-            Position(f"H{index:02d}", 1, Decimal("100"), None, "2026-11-19")
-            for index in range(20)
-        )
-        closing = [f"H{index:02d}" for index in range(5)]
-        actions = quant.entries(Book(Decimal("100000"), positions),
-                                self._candidates(10), cfg(max_positions=20),
-                                self._prices(10), closing)
+                                self._candidates(5), cfg(), self._prices(5))
         self.assertEqual(len(actions), 5)
 
     def test_a_name_being_sold_today_is_not_bought_back(self):
         positions = (Position("C00", 1, Decimal("100"), None, "2026-11-01"),)
         actions = quant.entries(Book(Decimal("100000"), positions),
-                                self._candidates(3), cfg(max_positions=20),
+                                self._candidates(3), cfg(),
                                 self._prices(3), ["C00"])
         self.assertNotIn("C00", [a.symbol for a in actions])
 
     def test_already_held_names_are_skipped(self):
         positions = (Position("C00", 1, Decimal("100"), None, "2026-11-19"),)
         actions = quant.entries(Book(Decimal("100000"), positions),
-                                self._candidates(3), cfg(max_positions=20),
+                                self._candidates(3), cfg(),
                                 self._prices(3))
         self.assertNotIn("C00", [a.symbol for a in actions])
 
@@ -284,7 +274,7 @@ class TestEntries(unittest.TestCase):
         # not the full per-position allocation times the number of slots.
         actions = quant.entries(
             Book(Decimal("1888.46"), ()), self._candidates(19),
-            cfg(max_positions=20, per_position_usd=Decimal("5000")),
+            cfg(per_position_usd=Decimal("5000")),
             self._prices(19),
         )
         spent = sum(a.limit_price * a.quantity for a in actions)
@@ -293,7 +283,7 @@ class TestEntries(unittest.TestCase):
     def test_a_later_candidate_is_skipped_once_cash_runs_out(self):
         actions = quant.entries(
             Book(Decimal("150"), ()), self._candidates(3),
-            cfg(max_positions=20, per_position_usd=Decimal("200")),
+            cfg(per_position_usd=Decimal("200")),
             self._prices(3),
         )
         # Each candidate costs ~$100.20 (one share, priced through the
@@ -332,8 +322,8 @@ class TestDecideAll(unittest.TestCase):
             return Decimal("100")
 
         quant.decide_all(Book(Decimal("50000"), ()), bars, labels,
-                         cfg(max_positions=20), TODAY, quote)
-        self.assertLessEqual(len(asked), 20 * quant.SHORTLIST_FACTOR)
+                         cfg(), TODAY, quote)
+        self.assertLessEqual(len(asked), quant.SHORTLIST)
         self.assertLess(len(asked), len(bars))
 
     def test_held_names_are_always_quoted_even_outside_the_shortlist(self):
@@ -351,7 +341,7 @@ class TestDecideAll(unittest.TestCase):
             asked.append(symbol)
             return Decimal("100")
 
-        quant.decide_all(bk, bars, labels, cfg(max_positions=5), TODAY, quote)
+        quant.decide_all(bk, bars, labels, cfg(), TODAY, quote)
         self.assertIn("S00", asked)
 
     def test_the_quote_target_count_is_the_denominator_for_the_log(self):
@@ -379,9 +369,9 @@ class TestDecideAll(unittest.TestCase):
             return None if len(asked) % 3 == 0 else Decimal("100")
 
         _actions, candidates, prices = quant.decide_all(
-            bk, bars, labels, cfg(max_positions=20), TODAY, quote
+            bk, bars, labels, cfg(), TODAY, quote
         )
-        targets = quant.quote_targets(bk, candidates, cfg(max_positions=20))
+        targets = quant.quote_targets(bk, candidates, cfg())
         self.assertEqual(len(targets), len(asked))
         self.assertLess(len(prices), len(targets))
         self.assertIn("S000", targets)
@@ -406,9 +396,9 @@ class TestDecideAll(unittest.TestCase):
             return Decimal("100")
 
         _actions, candidates, _prices = quant.decide_all(
-            bk, bars, labels, cfg(max_positions=5), TODAY, quote
+            bk, bars, labels, cfg(), TODAY, quote
         )
-        targets = quant.quote_targets(bk, candidates, cfg(max_positions=5))
+        targets = quant.quote_targets(bk, candidates, cfg())
         self.assertEqual(len(targets), len(set(targets)))
         self.assertEqual(len(targets), len(asked))
 

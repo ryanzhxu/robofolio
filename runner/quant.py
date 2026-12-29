@@ -33,7 +33,8 @@ reading a good month here should re-read the paragraph above.
 
 1. Rank the liquid universe by its `lookback`-session return, minus the
    median return of the name's own sector.
-2. Buy the bottom `max_positions` that are not already held.
+2. Buy from the bottom up, skipping names already held, until the cash
+   on hand runs out. Nothing limits how many positions that is.
 3. Exit on three conditions, all ahead of any entry: a stop, the
    holding period, and the book-level drawdown halt in
    `killswitch.py` which is shared with the signal book.
@@ -75,8 +76,9 @@ from runner.decide import Action, buy_limit, held_days, sell_limit, size_positio
 # A sector median over fewer peers than this is mostly the stock itself,
 # so subtracting it would remove the signal rather than the sector.
 MIN_SECTOR_PEERS = 8
-# How many candidates to quote per free slot. See `decide_all`.
-SHORTLIST_FACTOR = 3
+# How many candidates to quote. See `decide_all`. Cash runs out long before
+# this does at 5,000 a position; it bounds Finnhub calls, not the book.
+SHORTLIST = 60
 
 
 @dataclass(frozen=True)
@@ -216,7 +218,7 @@ def entries(
     prices: Mapping[str, Decimal],
     closing: Sequence[str] = (),
 ) -> list[Action]:
-    """Open actions for the best-ranked names, up to the position cap.
+    """Open actions for the best-ranked names, until the cash runs out.
 
     **`prices` must be live quotes, not the closes the ranking came
     from.** The two come from different feeds with different staleness:
@@ -232,15 +234,9 @@ def entries(
     stale data misreports every fill it gets.
 
     `closing` is the symbols this session is already exiting. They are
-    excluded rather than counted as free slots: the exit may not fill,
+    excluded: the exit may not fill,
     and buying into a name on the same day the book is selling it would
     cross the strategy with itself.
-
-    The cap counts positions held *after* the planned exits, because a
-    book at its cap that is exiting half of it should be able to refill.
-    That is the behaviour the backtest measured -- it replaces the whole
-    book every period -- so counting the cap any other way would make the
-    live book a different strategy.
 
     **Spending is capped at `bk.uninvested` -- cash actually on hand.**
     `closing`'s proceeds are not credited: these are DAY limit orders
@@ -256,16 +252,9 @@ def entries(
     """
     exiting = set(closing)
     held = {p.symbol for p in bk.positions}
-    remaining = len([p for p in bk.positions if p.symbol not in exiting])
-    slots = cfg.max_positions - remaining
-    if slots <= 0:
-        return []
-
     available = bk.uninvested
     actions: list[Action] = []
     for candidate in candidates:
-        if len(actions) >= slots:
-            break
         if candidate.symbol in held or candidate.symbol in exiting:
             continue
         live = prices.get(candidate.symbol)
@@ -309,7 +298,7 @@ def quote_targets(
     to come from here rather than being recomputed at the call site, or
     the shortlist rule is written down in two places and they drift.
     """
-    shortlist = [c.symbol for c in candidates[:cfg.max_positions * SHORTLIST_FACTOR]]
+    shortlist = [c.symbol for c in candidates[:SHORTLIST]]
     return list(dict.fromkeys([p.symbol for p in bk.positions] + shortlist))
 
 
@@ -351,15 +340,15 @@ def decide_all(
     ## Why `quote` is a callable and not a mapping
 
     The ranking has to exist before anyone knows which names matter, and
-    the universe is ~435 symbols against a book of 20. Quoting all of
-    them would be ~435 live calls a session to price at most 20 orders.
+    the universe is ~435 symbols against cash for about 20. Quoting all
+    of them would be ~435 live calls a session to price about 20 orders.
     So this ranks first, then quotes only the held positions and the
     shortlist it could plausibly buy into.
 
-    The shortlist is deliberately longer than the number of free slots:
+    The shortlist is deliberately longer than the cash can buy:
     candidates get dropped for having no quote, for gapping below the
     cost floor, and for already being held, and a shortlist of exactly
-    N would under-fill the book every time any of those happened.
+    that many would under-fill the book every time any of those happened.
 
     Returns the prices as well as the actions because the caller needs
     them to mark the book to market for the kill switch, and re-quoting

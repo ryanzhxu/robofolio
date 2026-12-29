@@ -2,7 +2,7 @@
 
 Every setting is read from `ROBOFOLIO_*` environment variables, with
 defaults for the project's fixed constants (allocation, per-position size,
-position cap, drawdown limit) and for the two service base URLs named in
+drawdown limit) and for the two service base URLs named in
 the design doc. `account_id`, `db_path`, and `healthcheck_url` have no
 meaningful project-wide default and fall back to an empty value.
 
@@ -36,7 +36,6 @@ class Config:
     account_id: str
     allocation_usd: Decimal
     per_position_usd: Decimal
-    max_positions: int
     drawdown_limit: Decimal
     gateway_base: str
     signals_base: str
@@ -89,7 +88,6 @@ def load_config(env: Mapping[str, str]) -> Config:
         account_id=env.get("ROBOFOLIO_ACCOUNT_ID", ""),
         allocation_usd=Decimal(env.get("ROBOFOLIO_ALLOCATION_USD", "10000")),
         per_position_usd=Decimal(env.get("ROBOFOLIO_PER_POSITION_USD", "2000")),
-        max_positions=int(env.get("ROBOFOLIO_MAX_POSITIONS", "5")),
         drawdown_limit=Decimal(env.get("ROBOFOLIO_DRAWDOWN_LIMIT", "0.10")),
         gateway_base=env.get("ROBOFOLIO_GATEWAY_BASE", "https://localhost:5000/v1/api"),
         # `or` rather than a get-default: an empty value means "not set".
@@ -113,6 +111,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         # The value is measured, not chosen for roundness. Over 435 names
         # on 2026-11-16 the ten qualifying candidates sat 1.2%-2.8% above
         # their nearest support, and the count against the 5-position cap
+        # (removed 2026-12-29; cash now binds at about the same number)
         # goes: 2.0% -> 3 candidates (below the cap, so it would cost
         # fills), 2.2% -> 6, 2.5% -> 7, 3.0% -> 10. 2.5% is therefore the
         # tightest band that still fills the book on a day like that one,

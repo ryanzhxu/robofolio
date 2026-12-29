@@ -37,7 +37,8 @@ Both strategies are built, deployed, and placing real paper orders.
 | Runs at | 10:00 ET daily | 10:20 ET weekdays |
 | `ROBOFOLIO_DRY_RUN` | `false` — real paper orders | `false` since 2026-12-01 |
 | Healthcheck UUID | `02c63f77…` | `0123759c…` (distinct, by design) |
-| Allocation | $10,000 / 5 positions | $100,000 / 20 positions |
+| Allocation | $10,000, $2,000 a position | $100,000, $5,000 a position |
+| Position limit | none since 2026-12-29; cash is the limit | none since 2026-12-29; cash is the limit |
 | Market data | Finnhub (IBKR unentitled) | Finnhub (IBKR `DPB`, 15-min) |
 
 Both parent live accounts are unfunded and unused. **Do not close them** —
@@ -1039,7 +1040,7 @@ of the two run times — the design pairs `signal` at 10:00 with `trend` at
 dry-run.
 
 The quant box additionally sets `ROBOFOLIO_ALLOCATION_USD=100000`,
-`PER_POSITION_USD=5000`, `MAX_POSITIONS=20` and its own
+`PER_POSITION_USD=5000` and its own
 `ROBOFOLIO_DB_PATH`, now in `~/.env.quant`. It must never share a DB
 path with the signal book — one book per strategy, or position
 reconciliation halts both. The allocation matches what the backtest

@@ -52,8 +52,8 @@ def assess_set(held: Iterable[str], screened: Iterable[str]) -> list[str]:
     no longer surfaces it.
 
     **The order is load-bearing, not cosmetic.** The screener returns its
-    results ranked by `opportunity_score`, and with 20 candidates against a
-    5-position cap either the cap or the settled-cash guard binds on
+    results ranked by `opportunity_score`, and with 20 candidates against
+    cash for about five the settled-cash guard binds on
     essentially every active day -- so the order of this list is what
     decides which opens actually get taken. Sorting it would replace the
     designed selection rule with one based on how a ticker is spelled, and
@@ -236,8 +236,6 @@ def decide(
     if signal.assessment == "buy_now":
         if held:
             return Action(symbol, "none", 0, None, "already held")
-        if len(bk.positions) >= cfg.max_positions:
-            return Action(symbol, "none", 0, None, "at position cap")
         if price < cfg.min_share_price:
             # A cost control, not a view on the company. At ~$2,000 a
             # position the commission floor is already ~5bp a side; on a

@@ -21,7 +21,6 @@ def cfg(**overrides):
         account_id="U123456",
         allocation_usd=Decimal("10000"),
         per_position_usd=Decimal("2000"),
-        max_positions=5,
         drawdown_limit=Decimal("0.10"),
         gateway_base="https://localhost:5000/v1/api",
         signals_base="https://finance-api.rxlab.workers.dev",
@@ -124,9 +123,9 @@ class TestDecide(unittest.TestCase):
         a = decide.decide(sig("AAPL", "buy_now"), book_holding("AAPL"), cfg(), Decimal("305.00"))
         self.assertEqual(a.kind, "none")
 
-    def test_buy_now_is_a_noop_at_the_position_cap(self):
-        a = decide.decide(sig("NEW", "buy_now"), book_with_n_positions(5), cfg(), Decimal("10.00"))
-        self.assertEqual(a.kind, "none")
+    def test_buy_now_opens_however_many_positions_are_held(self):
+        a = decide.decide(sig("NEW", "buy_now"), book_with_n_positions(50), cfg(), Decimal("10.00"))
+        self.assertEqual(a.kind, "open")
 
     def test_buy_now_is_skipped_when_one_share_costs_more_than_the_allocation(self):
         a = decide.decide(sig("BRK-B", "buy_now"), empty_book(), cfg(), Decimal("2500.00"))
