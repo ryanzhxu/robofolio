@@ -193,7 +193,7 @@ def _execute(deps: run.Deps, cfg: Config, today: datetime.date) -> run.RunOutcom
     deps.log(f"book: {bk.uninvested} uninvested, holding {book.held_symbols(bk) or 'nothing'}")
 
     if not cfg.dry_run:
-        bk = run._settle_late_fills(deps, bk)
+        bk = run._settle_late_fills(deps, cfg, bk)
         outcome = run._preflight(deps, cfg, bk, today)
         if outcome is not None:
             return outcome
