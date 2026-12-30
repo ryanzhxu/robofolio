@@ -42,7 +42,9 @@ MIN_MENTIONS = 10
 # Real tickers that are nearly always something else in a Reddit comment:
 # "0 DTE options", "AGI by 2030", "CD rates", "8am ET".
 JARGON = frozenset("AGI AI ALL ARE CD DD DTE EOD ET IT ON OP OR SO".split())
-_TICKER = re.compile(r"[A-Z]{1,5}([.-][A-Z])?")
+# No share classes: IBKR reports "BRK.B" back as "BRK B", so holding one
+# would halt every book on the account at the next reconciliation.
+_TICKER = re.compile(r"[A-Z]{1,5}")
 
 # Wider than the other arms' 0.2%: a stock the crowd has just found moves
 # while the order is in flight. It caps the price; it is not the price paid.

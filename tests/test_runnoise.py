@@ -29,9 +29,9 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(runnoise.plan_stocks([("BB", 9, 0)], {}).buy, ())
         self.assertEqual(runnoise.plan_stocks([("BB", 10, 0)], {}).buy, ("BB",))
 
-    def test_slang_and_malformed_tickers_are_never_bought(self):
-        rows = [("DTE", 90, 1), ("AGI", 90, 1), ("A&token=x", 90, 1), ("", 90, 1), ("BRK.B", 90, 1)]
-        self.assertEqual(runnoise.plan_stocks(rows, {}).buy, ("BRK.B",))
+    def test_slang_malformed_and_share_class_tickers_are_never_bought(self):
+        rows = [(t, 90, 1) for t in ("DTE", "AGI", "A&token=x", "", "BRK.B", "BRK-B", "BRK B", "MU")]
+        self.assertEqual(runnoise.plan_stocks(rows, {}).buy, ("MU",))
 
     def test_a_holding_is_sold_below_half_its_peak_and_kept_at_half(self):
         self.assertEqual(runnoise.plan_stocks([("MU", 50, 50)], {"MU": 100}).sell, ())
