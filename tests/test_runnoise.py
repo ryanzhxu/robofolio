@@ -266,6 +266,29 @@ class TestArms(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
 
 
+class TestWire(unittest.TestCase):
+    """2026-12-30: spy-hold ran seconds after noise-stock's twelve fills, was
+    shown the holdings from before them, and refused to trade."""
+
+    def test_positions_are_refreshed_before_every_read_and_a_failure_is_survived(self):
+        calls = []
+
+        def post(url, _payload):
+            calls.append(url)
+            raise OSError("down")
+
+        cfg = replace(config.load_config({}), account_id="U1", gateway_base="g", book="spy-hold")
+        base = mock.Mock(live_positions=lambda: calls.append("read") or {"MU": 1})
+        deps = run.Deps(**{f: getattr(base, f) for f in (
+            "conn", "authenticated", "accounts", "live_positions", "fills", "screen", "entry",
+            "quote", "live_quote", "place_order")}, log=lambda _m: None)
+        with mock.patch.object(run, "_wire", return_value=deps), \
+                mock.patch.object(broker.refresh_positions, "__kwdefaults__", {"poster": post}):
+            wired = runnoise._wire(None, cfg)
+            self.assertEqual(wired.live_positions(), {"MU": 1})
+            self.assertEqual(calls, ["g/portfolio/U1/positions/invalidate", "read"])
+
+
 class TestMain(unittest.TestCase):
     def main(self, argv, env):
         with mock.patch.dict(os.environ, env, clear=True), \

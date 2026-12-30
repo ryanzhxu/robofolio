@@ -266,8 +266,14 @@ def _wire(conn: sqlite3.Connection, cfg: Config) -> run.Deps:
     def unused(*_args, **_kwargs):
         raise AssertionError("the noise books must not use the signals service")
 
+    def live_positions():
+        # The book before this one may have traded seconds ago.
+        run._safely(deps, "refreshing positions",
+                    lambda: broker.refresh_positions(cfg.gateway_base, cfg.account_id), None)
+        return deps.live_positions()
+
     return replace(
-        deps, screen=unused, entry=unused,
+        deps, screen=unused, entry=unused, live_positions=live_positions,
         live_quote=runquant._throttled(deps.live_quote, time.sleep),
         log=lambda message: run._stdout_log(f"{cfg.book}: {message}"),
     )
