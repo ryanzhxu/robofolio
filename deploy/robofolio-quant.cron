@@ -125,12 +125,19 @@
 # needs no credential, so it is given none.
 10 0,18 * * * cd $HOME/robofolio && python3 -m runner.crypto >> $HOME/robofolio/crypto.log 2>&1
 
-# --- the noise books: 15:50 UTC, every day ------------------------------
+# --- the noise books: 15:50 UTC, and 21:10 on weekdays ------------------
 #
-# Simulated money, no broker; see runner/noise.py. Clear of the quant run
-# at :20 and the supervisor at :40, and inside market hours all year
-# (10:50 ET in winter, 11:50 in summer). The stock books skip days the
-# market is shut; the coins trade every day. The env files are sourced for
-# the Finnhub key alone.
-50 15 * * * cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 -m runner.noise >> $HOME/robofolio/noise.log 2>&1
+# See runner/runnoise.py (stocks, real paper orders on this box's IBKR
+# account) and runner/noise.py (coins, simulated, every day). 15:50 is
+# clear of the quant run at :20 and the supervisor at :40, and inside
+# market hours all year. 21:10 is after the close all year and books late
+# fills, so the quant run finds the shared account in agreement next
+# morning. Before the digest at 21:25.
+#
+# ~/.env.quant must list both stock books in ROBOFOLIO_PEER_DB_PATHS, or
+# runnoise refuses to run:
+#   ROBOFOLIO_PEER_DB_PATHS=/home/ubuntu/robofolio/noise/noise-stock.db,/home/ubuntu/robofolio/noise/spy-hold.db
+50 15 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 -m runner.runnoise >> $HOME/robofolio/noise.log 2>&1
+10 21 * * 1-5 cd $HOME/robofolio && set -a && . $HOME/.env && . $HOME/.env.quant && set +a && python3 -m runner.runnoise --settle >> $HOME/robofolio/noise.log 2>&1
+50 15 * * * cd $HOME/robofolio && python3 -m runner.noise >> $HOME/robofolio/noise.log 2>&1
 # <<< robofolio quant managed block <<<

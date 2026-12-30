@@ -64,7 +64,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from deploy import arm_summary  # noqa: E402
-from runner import broker, calendar, crypto, finnhub, noise, notify, store  # noqa: E402
+from runner import broker, calendar, crypto, finnhub, noise, notify, runnoise, store  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 HOME = Path.home() / "robofolio"
@@ -1025,7 +1025,7 @@ def local_arm(cfg) -> dict:
         conn.close()
 
 
-def simulated_arms(books=crypto.BOOKS, root: Path = crypto.ROOT) -> list[dict]:
+def box_arms(books=crypto.BOOKS, root: Path = crypto.ROOT) -> list[dict]:
     """The BTC or noise books, which run on this box beside the quant book.
 
     Same row shape and same guards as `local_arm`. The supervisor log is
@@ -1244,8 +1244,8 @@ def main() -> int:
     # complete; see its docstring.
     arms = (
         collect_arms(local_arm(cfg), cfg.peer_arms)
-        + simulated_arms()
-        + simulated_arms(noise.BOOKS, noise.ROOT)
+        + box_arms()
+        + box_arms((*runnoise.BOOKS, noise.COINS), noise.ROOT)
     )
 
     equity = state["equity"]
