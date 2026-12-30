@@ -17,6 +17,7 @@ import re
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from dataclasses import dataclass
 from decimal import Decimal
 from unittest import mock
@@ -1727,7 +1728,7 @@ class TestSettleLateFills(RunTest):
 
     def settle(self):
         cfg = self.cfg(dry_run=False)
-        return run._settle_late_fills(self.deps(), run.load_book(self.conn, cfg))
+        return run._settle_late_fills(self.deps(), cfg, run.load_book(self.conn, cfg))
 
     def fill_row(self, ref):
         return self.conn.execute(
@@ -1748,6 +1749,57 @@ class TestSettleLateFills(RunTest):
         self.assertEqual(self.held_symbols_in_db(), ())
         self.assertEqual(self.uninvested_in_db(), Decimal("10157.54"))
         self.assertEqual(self.fill_row(ref), (21, "245.65", "broker", "1.11", "287.22"))
+
+    def late_sale(self):
+        self.hold("MRNA", 21, "231.92", uninvested="5000")
+        ref = self.record("MRNA", "SELL", 0, "245.64772", "limit_fallback", entry="231.92")
+        self.execution(ref, "MRNA", "SELL", "21", "245.65", "1.11")
+        self.world.positions = {}
+        self.candidate("AAPL", "wait_for_pullback", Decimal("100"))
+
+    def test_an_empty_first_reply_is_asked_again(self):
+        """2026-12-30: the first reply lacked the sales and the run halted."""
+        self.late_sale()
+        replies = [[], []]
+
+        def fills():
+            return replies.pop() if replies else list(self.world.executions)
+
+        outcome = run.execute(self.deps(fills=fills), self.cfg(dry_run=False), TODAY)
+        self.assertEqual(outcome.status, "ok", outcome.detail)
+        self.assertEqual(self.uninvested_in_db(), Decimal("10157.54"))
+
+    def test_a_reply_missing_only_the_late_sale_is_asked_again(self):
+        self.late_sale()
+        other = replace(self.world.executions[0], symbol="NET", order_ref="2026-11-11-NET-SELL")
+        replies = [[other]]
+
+        def fills():
+            return replies.pop() if replies else list(self.world.executions)
+
+        outcome = run.execute(self.deps(fills=fills), self.cfg(dry_run=False), TODAY)
+        self.assertEqual(outcome.status, "ok", outcome.detail)
+
+    def test_a_mismatch_nothing_explains_still_halts_after_the_budget(self):
+        self.hold("MRNA", 21, "231.92", uninvested="5000")
+        self.world.positions = {}
+        slept = []
+        outcome = run.execute(
+            self.deps(fills=lambda: [], sleep=slept.append), self.cfg(dry_run=False), TODAY
+        )
+        self.assertEqual(outcome.status, "halted")
+        self.assertEqual(len(slept), run._SETTLE_ATTEMPTS - 1)
+        self.assertGreaterEqual(min(slept), 5)
+
+    def test_agreement_on_the_first_reply_costs_no_wait(self):
+        self.hold("ALK", 141, "35.23", uninvested="5000")
+        ref = self.record("ALK", "BUY", 141, "35.23", "broker", commission="1.00")
+        self.execution(ref, "ALK", "BUY", "141", "35.23")
+        self.world.positions = {"ALK": 141}
+        slept = []
+        cfg = self.cfg(dry_run=False)
+        run._settle_late_fills(self.deps(sleep=slept.append), cfg, run.load_book(self.conn, cfg))
+        self.assertEqual(slept, [])
 
     def test_settling_twice_moves_cash_once(self):
         self.hold("MRNA", 21, "231.92", uninvested="5000")
@@ -1804,7 +1856,7 @@ class TestSettleLateFills(RunTest):
             raise OSError("connection reset")
 
         cfg = self.cfg(dry_run=False)
-        bk = run._settle_late_fills(self.deps(fills=boom), run.load_book(self.conn, cfg))
+        bk = run._settle_late_fills(self.deps(fills=boom), cfg, run.load_book(self.conn, cfg))
         self.assertEqual(bk.positions[0].quantity, 21)
 
     def test_a_dry_run_never_settles(self):

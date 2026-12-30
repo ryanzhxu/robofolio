@@ -257,7 +257,7 @@ def _execute(deps: Deps, cfg: Config, today: datetime.date) -> RunOutcome:
     # 4 and 5 are live-only. In dry-run the broker holds nothing by
     # definition, so asserting against it would halt on day two.
     if not cfg.dry_run:
-        bk = _settle_late_fills(deps, bk)
+        bk = _settle_late_fills(deps, cfg, bk)
         outcome = _preflight(deps, cfg, bk, today)
         if outcome is not None:
             return outcome
@@ -497,7 +497,48 @@ def _peer_positions(paths: Iterable[str]) -> tuple[dict[str, int], str | None]:
     return peers, None
 
 
-def _settle_late_fills(deps: Deps, bk: Book) -> Book:
+def _settle_late_fills(deps: Deps, cfg: Config, bk: Book) -> Book:
+    """Settle against the broker, asking again while the answer looks short.
+
+    On 2026-12-30 the one call here came back without two sales the broker
+    listed when asked again later that day. Nothing failed and nothing was
+    logged; the book simply stayed wrong and the run halted. So one reply
+    is not trusted: ask again until there are executions and the book
+    agrees with the broker, or the budget runs out and `_preflight` halts.
+    """
+    for attempt in range(_SETTLE_ATTEMPTS):
+        if attempt:
+            deps.sleep(_EXECUTION_POLL_WAIT_SECONDS)
+        executions = broker.fills_by_ref(
+            _safely(deps, "broker executions before reconciling", deps.fills, [])
+        )
+        bk = _apply_executions(deps, bk, executions)
+        if executions and _agrees_with_broker(deps, cfg, bk):
+            return bk
+        deps.log(
+            f"settling, attempt {attempt + 1} of {_SETTLE_ATTEMPTS}: the broker reports "
+            f"{len(executions)} order(s) with executions"
+        )
+    return bk
+
+
+def _believed_positions(bk: Book, peers: dict[str, int]) -> dict[str, int]:
+    believed = {p.symbol: p.quantity for p in bk.positions}
+    for symbol, quantity in peers.items():
+        believed[symbol] = believed.get(symbol, 0) + quantity
+    return believed
+
+
+def _agrees_with_broker(deps: Deps, cfg: Config, bk: Book) -> bool:
+    """The comparison `_preflight` halts on, asked without halting."""
+    live = _safely(deps, "broker positions while settling", deps.live_positions, None)
+    peers, unreadable = _peer_positions(cfg.peer_db_paths)
+    if live is None or unreadable is not None:
+        return False
+    return {s: q for s, q in live.items() if q != 0} == _believed_positions(bk, peers)
+
+
+def _apply_executions(deps: Deps, bk: Book, executions: dict[str, broker.Fill]) -> Book:
     """Book what filled after an earlier run stopped looking.
 
     A DAY limit order can fill at any point in the session, and the run
@@ -516,9 +557,6 @@ def _settle_late_fills(deps: Deps, bk: Book) -> Book:
     correction the book cannot absorb is refused, and `_preflight` still
     compares the result with the broker's positions.
     """
-    executions = broker.fills_by_ref(
-        _safely(deps, "broker executions before reconciling", deps.fills, [])
-    )
     recorded = store.recorded_fills(deps.conn)
     corrections = []
     for ref, fill in sorted(executions.items()):
@@ -618,10 +656,7 @@ def _preflight(deps: Deps, cfg: Config, bk: Book, today: datetime.date) -> RunOu
     peers, unreadable = _peer_positions(cfg.peer_db_paths)
     if unreadable is not None:
         return _stop(deps, today, "halted", unreadable)
-    believed = dict(own)
-    for symbol, quantity in peers.items():
-        believed[symbol] = believed.get(symbol, 0) + quantity
-    if reported != believed:
+    if reported != _believed_positions(bk, peers):
         return _stop(
             deps,
             today,
@@ -1048,6 +1083,10 @@ def _confirm_fills(
 # faster risks a 429 and a lockout of the whole session.
 _EXECUTION_POLL_ATTEMPTS = 25
 _EXECUTION_POLL_WAIT_SECONDS = 5.0
+
+# How many times to ask before reconciling. A quiet week, with nothing to
+# report, costs the whole budget -- under half a minute, once a day.
+_SETTLE_ATTEMPTS = 6
 
 
 def _await_executions(deps: Deps, refs: list[str]) -> dict[str, broker.Fill]:
