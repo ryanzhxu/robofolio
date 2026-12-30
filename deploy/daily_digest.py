@@ -64,7 +64,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from deploy import arm_summary  # noqa: E402
-from runner import broker, calendar, crypto, finnhub, notify, store  # noqa: E402
+from runner import broker, calendar, crypto, finnhub, noise, notify, store  # noqa: E402
 from runner.config import load_config  # noqa: E402
 
 HOME = Path.home() / "robofolio"
@@ -1025,15 +1025,15 @@ def local_arm(cfg) -> dict:
         conn.close()
 
 
-def crypto_arms(root: Path = crypto.ROOT) -> list[dict]:
-    """The BTC paper books, which run on this box beside the quant book.
+def simulated_arms(books=crypto.BOOKS, root: Path = crypto.ROOT) -> list[dict]:
+    """The BTC or noise books, which run on this box beside the quant book.
 
     Same row shape and same guards as `local_arm`. The supervisor log is
     withheld because its verdict is about the quant book: passing it
     through would print another book's FAIL against each of these.
     """
     rows = []
-    for book in crypto.BOOKS:
+    for book in books:
         try:
             conn = sqlite3.connect(f"file:{book.db_path(root)}?mode=ro", uri=True)
             try:
@@ -1242,7 +1242,11 @@ def main() -> int:
     # it is an operator step in ~/.env.<arm>. `collect_arms` reports that
     # state rather than quietly mailing a single-arm digest that looks
     # complete; see its docstring.
-    arms = collect_arms(local_arm(cfg), cfg.peer_arms) + crypto_arms()
+    arms = (
+        collect_arms(local_arm(cfg), cfg.peer_arms)
+        + simulated_arms()
+        + simulated_arms(noise.BOOKS, noise.ROOT)
+    )
 
     equity = state["equity"]
     headline = f"equity {_fmt(equity)}" if equity is not None else "equity unknown"
