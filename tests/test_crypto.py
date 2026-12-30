@@ -192,7 +192,7 @@ class TestRun(unittest.TestCase):
 
     def test_the_email_shows_each_book_without_the_quant_books_checks(self):
         self.go(FakeKraken([100] * 201))
-        arms = daily_digest.simulated_arms(root=self.root)
+        arms = daily_digest.box_arms(root=self.root)
         self.assertEqual([a["book"] for a in arms], ["btc-200d", "btc-20d", "btc-hold"])
         self.assertTrue(all(daily_digest._plausible_arm(a) for a in arms))
         self.assertEqual({a["supervisor_outcome"] for a in arms}, {None})
@@ -202,7 +202,7 @@ class TestRun(unittest.TestCase):
         self.assertEqual(daily_digest.arms_alarm(arms, "2026-12-30"), "")
 
     def test_a_book_that_never_ran_is_flagged_in_the_email(self):
-        arms = daily_digest.simulated_arms(root=self.root)
+        arms = daily_digest.box_arms(root=self.root)
         self.assertIn("3 ARM(S) STALE", daily_digest.arms_alarm(arms, "2026-12-30"))
 
 
