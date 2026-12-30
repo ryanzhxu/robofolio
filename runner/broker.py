@@ -114,6 +114,19 @@ def live_positions(
     return positions
 
 
+def refresh_positions(
+    base: str, account_id: str, *, poster: Callable[..., Any] = http.post_json
+) -> None:
+    """Drop the gateway's cached copy of the positions list.
+
+    Measured 2026-12-30: 80 seconds after twelve fills `live_positions`
+    still answered with the two holdings from before them, and all
+    fourteen in the same second this was called. It changes nothing on
+    the account.
+    """
+    poster(f"{base}/portfolio/{account_id}/positions/invalidate", {})
+
+
 @dataclass(frozen=True)
 class Trade:
     symbol: str
