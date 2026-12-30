@@ -1070,6 +1070,28 @@ the daily email.
   `state` table and lower `high_water_mark` to current equity.
 - **Log:** `~/robofolio/crypto.log`.
 
+### The noise books
+
+`runner/noise.py`, on the quant box, 15:50 UTC every day. An experiment in
+trading on crowd chatter alone, three $10,000 simulated books:
+
+| Book | Buys, $1,000 each until cash runs out | Sells | Compare with |
+|---|---|---|---|
+| `noise-stock` | Reddit mentions at least 10 and doubled in a day (ApeWisdom), biggest jump first | mentions under half their peak | `spy-hold` |
+| `noise-crypto` | on CoinGecko's trending list and traded on Kraken | leaves the list | `btc-hold` |
+| `spy-hold` | SPY, once | never | |
+
+- **No orders are sent anywhere.** Fills are written at live prices (Finnhub;
+  Kraken bid/ask) plus 0.1% slippage and $1 an order for stocks, 0.8% for coins.
+  It is kept off the IBKR account so it cannot upset another arm's
+  reconciliation.
+- **Not backtested.** No free history of either source was found.
+- **Incomplete data trades nothing.** The book reads `degraded` in the email.
+- **Loss limit:** 60% from the peak, sticky, sells to cash; `spy-hold` has none.
+  Cleared the same way as the BTC books.
+- **Records:** `~/robofolio/noise/*.db`, tables `holdings` and `fills`.
+  **Log:** `~/robofolio/noise.log`.
+
 ## The throwaway bits
 
 `deploy/price_probe.py`, `deploy/latency_probe.py` and
